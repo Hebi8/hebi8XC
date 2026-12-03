@@ -527,6 +527,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM session_state WHERE node = ? AND gone = 0 AND purged = 0 AND pending_forget = 0`, node); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -605,15 +609,15 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 				if hasCopy {
-					// Retain metadata and cached copy with gone=1.
-					if _, err := tx.ExecContext(ctx, `UPDATE sessions SET rev = ? WHERE node = ? AND key = ?`, c.Rev, node, c.Key); err != nil {
-						return err
-					}
+					// Retain metadata at its last live revision (do not overwrite
+					// sessions.rev with the tombstone rev) so content.rev < sessions.rev
+					// remains detectable as stale.
 					if _, err := tx.ExecContext(ctx, `
 						INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
 						VALUES (?, ?, 1, 0, ?, ?, '')
 						ON CONFLICT(node, key) DO UPDATE SET
-						  gone = 1, purged = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch`,
+						  gone = 1, purged = 0, archive_rev = excluded.archive_rev,
+						  node_epoch = CASE WHEN session_state.gone = 1 AND session_state.node_epoch <> '' THEN session_state.node_epoch ELSE excluded.node_epoch END`,
 						node, c.Key, ar, epoch); err != nil {
 						return err
 					}
@@ -654,7 +658,7 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0`, node, c.Key); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0 AND pending_forget = 0`, node, c.Key); err != nil {
 				return err
 			}
 			continue
@@ -679,7 +683,7 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 				node, c.Key, ar, epoch); err != nil {
 				return err
 			}
-		} else if isGone {
+		} else {
 			if _, err := tx.ExecContext(ctx, `UPDATE session_state SET gone = 0, node_epoch = ? WHERE node = ? AND key = ?`,
 				epoch, node, c.Key); err != nil {
 				return err
@@ -711,6 +715,14 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		  synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE nodes.synced_at END`,
 		node, name, epoch, cursor, synced); err != nil {
 		return err
+	}
+	if epoch != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO node_direct(node, epoch) VALUES (?, ?)
+			ON CONFLICT(node) DO UPDATE SET epoch = excluded.epoch`,
+			node, epoch); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -878,8 +890,9 @@ func (s *Store) Feeds(ctx context.Context) (map[string]Feed, error) {
 type Cached struct {
 	StructureLevel *int
 	Format         int
-	Rev            int64 // revision of the session the copy was made from
-	Complete       bool  // false if the copy stops before the end of the session
+	Rev            int64  // revision of the session the copy was made from
+	Epoch          string // origin feed epoch the copy was made from, if recorded
+	Complete       bool   // false if the copy stops before the end of the session
 	FetchedAt      time.Time
 	gen            int64
 }
@@ -887,8 +900,13 @@ type Cached struct {
 // Cached returns the copy of a session's messages. ok is false if there is none.
 func (s *Store) Cached(ctx context.Context, node, key string) (c Cached, ok bool, err error) {
 	var fetched int64
-	err = s.db.QueryRowContext(ctx, `SELECT c.gen,c.rev,c.complete,c.fetched_at,c.format,cs.level FROM content c LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev WHERE c.node=? AND c.key=?`,
-		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.StructureLevel)
+	err = s.db.QueryRowContext(ctx, `
+		SELECT c.gen, c.rev, c.complete, c.fetched_at, c.format, cs.level, COALESCE(ss.copy_epoch, '')
+		FROM content c
+		LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev
+		LEFT JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
+		WHERE c.node=? AND c.key=?`,
+		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.StructureLevel, &c.Epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cached{}, false, nil
 	}
@@ -963,18 +981,21 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 			  LEFT JOIN nodes n ON n.node = s.node
 			  LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
 			  WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0
-			    AND (? = '' OR COALESCE(ss.node_epoch, '') = '' OR ss.node_epoch = ? OR COALESCE(n.epoch, '') = '' OR n.epoch = ?)
+			    AND (? = '' OR COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) = ''
+			         OR COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) = ?)
 			) OR EXISTS(
 			  SELECT 1 FROM archived_self a
 			  WHERE a.node = ? AND a.key = ?
 			    AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = a.node AND ss.key = a.key AND ss.purged = 1)
 			    AND (? = '' OR a.node_epoch = '' OR a.node_epoch = ?)
 			) THEN 1 ELSE 0 END`,
-			node, key, epoch, epoch, epoch, node, key, epoch, epoch).Scan(&listed)
+			node, key, epoch, epoch, node, key, epoch, epoch).Scan(&listed)
 	} else {
 		err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions s JOIN nodes n ON n.node = s.node
 			LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-			WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0 AND n.epoch = ?`,
+			WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0
+			  AND COALESCE(ss.gone, 0) = 0
+			  AND COALESCE(NULLIF(ss.node_epoch, ''), n.epoch) = ?`,
 			node, key, epoch).Scan(&listed)
 	}
 	if err != nil {
@@ -1033,6 +1054,16 @@ func (s *Store) CachedMessages(ctx context.Context, node, key string, c Cached, 
 	if err != nil {
 		return nil, false, err
 	}
+	out, more, err := scanMessages(rows, limit, budget)
+	if err != nil {
+		return nil, false, err
+	}
+	s.touchCopyMeta(ctx, node, key)
+	return out, more, nil
+}
+
+func scanMessages(rows *sql.Rows, limit, budget int) ([]Message, bool, error) {
+	defer rows.Close()
 	var out []Message
 	size := 0
 	more := false
@@ -1040,15 +1071,12 @@ func (s *Store) CachedMessages(ctx context.Context, node, key string, c Cached, 
 		var m Message
 		var calls, usage string
 		if err := rows.Scan(&m.ID, &m.Seq, &m.Sidechain, &m.Role, &m.Time, &m.Text, &m.Truncated, &m.Kind, &m.Thinking, &calls, &usage, &m.Model, &m.CallsDropped); err != nil {
-			rows.Close()
 			return nil, false, err
 		}
 		if err := json.Unmarshal([]byte(calls), &m.Calls); err != nil {
-			rows.Close()
 			return nil, false, err
 		}
 		if err := json.Unmarshal([]byte(usage), &m.Usage); err != nil {
-			rows.Close()
 			return nil, false, err
 		}
 		size += MessageSize(m)
@@ -1058,12 +1086,9 @@ func (s *Store) CachedMessages(ctx context.Context, node, key string, c Cached, 
 		}
 		out = append(out, m)
 	}
-	rerr := rows.Err()
-	rows.Close()
-	if rerr != nil {
-		return nil, false, rerr
+	if err := rows.Err(); err != nil {
+		return nil, false, err
 	}
-	s.touchCopyMeta(ctx, node, key)
 	return out, more, nil
 }
 

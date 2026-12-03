@@ -121,8 +121,32 @@ func TestArchiveFlagsPeersNodeStateAndForgetCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &fres); err != nil || fres.Ref != "desk/claude:keep" || len(fres.Errors) != 0 {
 		t.Fatalf("h8c forget --json = %s (%v)", raw, err)
 	}
-	// Repeating forget reports not found.
-	if err := h8cFails(t, laptop, "forget", "desk/claude:keep"); !strings.Contains(err.Error(), "no such session") {
-		t.Fatalf("second forget = %v", err)
+	// Repeating explicit NODE/KEY forget succeeds so manual retries can re-send to peers.
+	if out := h8c(t, laptop, "forget", "desk/claude:keep"); strings.TrimSpace(out) != "forgot desk/claude:keep" {
+		t.Fatalf("second explicit forget output = %q", out)
+	}
+	// Omitting NODE on an already-purged key or naming an unknown key reports not found.
+	if err := h8cFails(t, laptop, "forget", "claude:keep"); !strings.Contains(err.Error(), "no such session") {
+		t.Fatalf("second key-only forget = %v", err)
+	}
+	if err := h8cFails(t, laptop, "forget", "desk/claude:unknown"); !strings.Contains(err.Error(), "no such session") {
+		t.Fatalf("unknown key forget = %v", err)
+	}
+
+	// Add a third session, take desk offline, and verify CLI reports queued retry note.
+	deskWake.Put(waketest.Session{Key: "claude:later", Agent: "claude", Title: "Forget offline", Project: "app",
+		Path: "/home/alice/src/app", UpdatedAt: now - 10_000},
+		waketest.Message{Role: "user", Text: "hello later", Time: now - 10_000})
+	d.Sessions().Round(ctx)
+	a.Sessions().Round(ctx)
+	l.Sessions().Round(ctx)
+
+	d.Close()
+	delete(running, desk)
+	// Force laptop to mark desk offline via a round failure on its closed listener.
+	l.Round(ctx)
+	outLater := h8c(t, laptop, "forget", "desk/claude:later")
+	if !strings.Contains(outLater, "forgot desk/claude:later") || !strings.Contains(outLater, "queued to retry when reachable: desk") {
+		t.Fatalf("offline forget CLI output = %q", outLater)
 	}
 }

@@ -464,5 +464,8 @@ func forgetSession(dir string, args []string, out io.Writer) error {
 	for _, e := range res.Errors {
 		fmt.Fprintf(out, "warning: %s\n", e)
 	}
+	if len(res.Pending) > 0 {
+		fmt.Fprintf(out, "note: queued to retry when reachable: %s\n", strings.Join(res.Pending, ", "))
+	}
 	return nil
 }

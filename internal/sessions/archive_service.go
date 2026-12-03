@@ -18,53 +18,46 @@ var errArchiveNotNewer = errors.New("archive copy is not newer than local cache"
 
 // ForgetResult is the answer of POST /v1/sessions/forget on the control socket.
 type ForgetResult struct {
-	Ref    string   `json:"ref"`
-	NodeID string   `json:"node_id"`
-	Node   string   `json:"node"`
-	Key    string   `json:"key"`
-	Errors []string `json:"errors,omitempty"`
+	Ref     string   `json:"ref"`
+	NodeID  string   `json:"node_id"`
+	Node    string   `json:"node"`
+	Key     string   `json:"key"`
+	Pending []string `json:"pending,omitempty"`
+	Errors  []string `json:"errors,omitempty"`
 }
 
-func (s *Service) beginReading(node, key string) {
-	s.mu.Lock()
-	if s.reading == nil {
-		s.reading = make(map[[2]string]int)
-	}
-	s.reading[[2]string{node, key}]++
-	s.mu.Unlock()
-}
-
-func (s *Service) endReading(node, key string) {
-	s.mu.Lock()
-	k := [2]string{node, key}
-	if s.reading[k]--; s.reading[k] <= 0 {
-		delete(s.reading, k)
-	}
-	s.mu.Unlock()
-}
-
-// evictCopies trims cached remote message copies on light nodes to CopyCacheBytes,
-// preserving any copy currently locked or being read, plus (keepNode, keepKey).
+// evictCopies trims cached remote message copies on light nodes to CopyCacheBytes.
+// Each candidate is exclusively try-locked around its SQLite DELETE so concurrent
+// readers and copy writers can never have their active generation deleted mid-flight.
 func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
 	if s.Archive || s.CopyCacheBytes <= 0 {
 		return
 	}
-	skip := make(map[[2]string]bool)
-	if keepNode != "" && keepKey != "" {
-		skip[[2]string{keepNode, keepKey}] = true
-	}
-	s.mu.Lock()
-	for name := range s.copying {
-		if node, key, ok := strings.Cut(name, "\x00"); ok {
-			skip[[2]string{node, key}] = true
-		}
-	}
-	for k := range s.reading {
-		skip[k] = true
-	}
-	s.mu.Unlock()
-	if _, err := s.Store.EvictCopies(ctx, s.CopyCacheBytes, skip); err != nil {
+	total, list, err := s.Store.EvictionPlan(ctx, s.CopyCacheBytes)
+	if err != nil {
 		s.Log.Warn("evicting cached copies failed", "err", err)
+		return
+	}
+	for _, c := range list {
+		if total <= s.CopyCacheBytes || ctx.Err() != nil {
+			break
+		}
+		if c.Node == keepNode && c.Key == keepKey {
+			continue
+		}
+		unlock, ok := s.tryLockEvict(c.Node, c.Key)
+		if !ok {
+			continue
+		}
+		freed, evicted, err := s.Store.EvictOneCopy(ctx, c.Node, c.Key)
+		unlock()
+		if err != nil {
+			s.Log.Warn("evicting cached copies failed", "err", err)
+			return
+		}
+		if evicted {
+			total -= freed
+		}
 	}
 }
 
@@ -111,7 +104,7 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 		return
 	}
-	epochMismatch := cand.CopyEpoch != "" && cand.NodeEpoch != "" && cand.CopyEpoch != cand.NodeEpoch
+	epochMismatch := cand.NodeEpoch != "" && have.Epoch != cand.NodeEpoch
 	fresh := cached && have.Rev >= cand.Rev && !epochMismatch
 
 	s.mu.Lock()
@@ -169,49 +162,14 @@ func (s *Service) ArchiveChanges(ctx context.Context, after int64, limit int) (a
 	return archiveChangesPage{Epoch: epoch, Changes: changes, More: more}, nil
 }
 
-// ArchiveMessages serves GET /v1/archive/messages on an archive node.
+// ArchiveMessages serves GET /v1/archive/messages on an archive node from a
+// single read-only SQLite snapshot so concurrent mirrorOne replacements cannot
+// tear generation reads.
 func (s *Service) ArchiveMessages(ctx context.Context, node, key string, after int64, limit int) (messagesPage, error) {
 	if !s.Archive || node == "" || key == "" {
 		return messagesPage{}, ErrNotFound
 	}
-	purged, err := s.Store.IsPurged(ctx, node, key)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	if purged {
-		return messagesPage{}, ErrNotFound
-	}
-	if _, _, _, ok, err := s.Store.LookupAny(ctx, node, key); err != nil {
-		return messagesPage{}, err
-	} else if !ok {
-		return messagesPage{}, ErrNotFound
-	}
-	cp, ok, err := s.Store.Cached(ctx, node, key)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	if !ok {
-		return messagesPage{}, ErrNotFound
-	}
-	msgs, more, err := s.Store.CachedMessages(ctx, node, key, cp, after, limit, PageBudget)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	if msgs == nil {
-		msgs = []Message{}
-	}
-	nodeEpoch, err := s.Store.CopyEpoch(ctx, node, key)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	return messagesPage{
-		Epoch:          nodeEpoch,
-		Rev:            cp.Rev,
-		Format:         cp.Format,
-		StructureLevel: cp.StructureLevel,
-		Messages:       msgs,
-		More:           more,
-	}, nil
+	return s.Store.ArchiveMessagesPage(ctx, node, key, after, limit, PageBudget)
 }
 
 // ArchiveSearch serves GET /v1/archive/search on an archive node.
@@ -279,10 +237,10 @@ func (s *Service) PullArchive(ctx context.Context, p Peer) error {
 
 // fetchCopyFromArchive downloads a session's messages from an archive peer into
 // the local store. Caller must hold lockCopy(targetNode, key).
-func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, targetNode, key string, have Cached, cached bool) (made Cached, err error) {
+func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, targetNode, key, targetEpoch string, have Cached, cached bool) (made Cached, archiveStale bool, err error) {
 	gen, err := s.Store.NewCopy(ctx, targetNode, key)
 	if err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	defer func() {
 		if err != nil {
@@ -294,7 +252,7 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 	var rev, after int64
 	format := 0
 	var level *int
-	size, writtenBytes, complete := 0, int64(0), false
+	size, writtenBytes, complete, sourceIncomplete := 0, int64(0), false, false
 pages:
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
@@ -302,22 +260,32 @@ pages:
 			"&key=" + url.QueryEscape(key) +
 			"&after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(MaxPage)
 		if err := s.Fetch(ctx, archivePeer, path, &pg); err != nil {
-			return Cached{}, err
+			return Cached{}, false, err
 		}
 		if len(pg.Messages) > MaxPage {
-			return Cached{}, errors.New("the answer is not a page of a session")
+			return Cached{}, false, errors.New("the answer is not a page of a session")
+		}
+		if pg.Incomplete {
+			sourceIncomplete = true
+		}
+		if pg.Stale {
+			archiveStale = true
 		}
 		if n == 0 {
 			copyEpoch = pg.Epoch
 			rev = pg.Rev
 			format = pg.Format
 			level = pg.StructureLevel
-			if cached && (rev < have.Rev || (rev == have.Rev && format <= have.Format && (have.StructureLevel != nil || level == nil))) {
-				return Cached{}, errArchiveNotNewer
+			if targetEpoch != "" && copyEpoch != "" && copyEpoch != targetEpoch {
+				return Cached{}, false, ErrFeedChanged
+			}
+			if cached && (copyEpoch == "" || have.Epoch == copyEpoch) &&
+				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) && format <= have.Format && (have.StructureLevel != nil || level == nil))) {
+				return Cached{}, false, errArchiveNotNewer
 			}
 		} else {
 			if copyEpoch != "" && pg.Epoch != "" && pg.Epoch != copyEpoch {
-				return Cached{}, ErrFeedChanged
+				return Cached{}, false, ErrFeedChanged
 			}
 			format = min(format, pg.Format)
 			if level == nil || pg.StructureLevel == nil {
@@ -331,14 +299,14 @@ pages:
 		keep := pg.Messages[:0]
 		for _, m := range pg.Messages {
 			if m.ID <= after {
-				return Cached{}, errors.New("the session does not go forward")
+				return Cached{}, false, errors.New("the session does not go forward")
 			}
 			after = m.ID
 			m = clampMessage(m)
 			ms := MessageSize(m)
 			if size += ms; size > maxCopyBytes {
 				if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
-					return Cached{}, err
+					return Cached{}, false, err
 				}
 				break pages
 			}
@@ -346,21 +314,21 @@ pages:
 			keep = append(keep, m)
 		}
 		if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
-			return Cached{}, err
+			return Cached{}, false, err
 		}
 		if !pg.More || len(pg.Messages) == 0 {
-			complete = true
+			complete = !sourceIncomplete
 			break
 		}
 	}
 	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, gen, rev, complete, format, level, writtenBytes, true); err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	s.mu.Lock()
 	delete(s.probed, [2]string{targetNode, key})
 	s.mu.Unlock()
 	made, _, err = s.Store.Cached(ctx, targetNode, key)
-	return made, err
+	return made, archiveStale, err
 }
 
 // archivePeers returns online compatible archive peers (excluding excludeID),
@@ -389,9 +357,39 @@ func (s *Service) ForgetLocal(ctx context.Context, node, key string) error {
 	return s.Store.Forget(ctx, s.Self.ID, node, key, s.Archive)
 }
 
+// forgetTargets returns every peer ID that must confirm POST /v1/archive/forget
+// for a session belonging to targetNodeID: targetNodeID itself (when not self)
+// plus all known archive peers.
+func (s *Service) forgetTargets(ctx context.Context, targetNodeID string, peers []Peer) []string {
+	set := make(map[string]bool)
+	if targetNodeID != "" && targetNodeID != s.Self.ID {
+		set[targetNodeID] = true
+	}
+	for _, p := range peers {
+		if p.Archive && p.ID != "" && p.ID != s.Self.ID {
+			set[p.ID] = true
+		}
+	}
+	if curNodes, err := s.Store.ArchiveCursorNodes(ctx); err == nil {
+		for _, id := range curNodes {
+			if id != "" && id != s.Self.ID {
+				set[id] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
 // Forget resolves [node]/key, purges it locally, and forwards
-// POST /v1/archive/forget to the online target peer (if not self) and all
-// online compatible archive peers.
+// POST /v1/archive/forget to the target origin peer (if not self) and all
+// known archive peers. Explicit NODE/KEY retries are accepted even if already
+// marked purged locally; any peer that is offline or fails is persisted as
+// pending_forget=1 and retried automatically in Round(ctx).
 func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResult, error) {
 	if key == "" {
 		return ForgetResult{}, errors.New("missing session key")
@@ -400,7 +398,8 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 	if err != nil {
 		return ForgetResult{}, err
 	}
-	if nodeName == "" {
+	explicitNode := nodeName != ""
+	if !explicitNode {
 		ids, err := s.Store.ResolveKeyNodes(ctx, key)
 		if err != nil {
 			return ForgetResult{}, err
@@ -425,10 +424,21 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 	if err != nil {
 		return ForgetResult{}, err
 	}
-	if _, _, _, ok, err := s.Store.LookupAny(ctx, n.ID, key); err != nil {
+	_, _, _, ok, err := s.Store.LookupAny(ctx, n.ID, key)
+	if err != nil {
 		return ForgetResult{}, err
-	} else if !ok {
-		return ForgetResult{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
+	}
+	if !ok {
+		if explicitNode {
+			purged, err := s.Store.IsPurged(ctx, n.ID, key)
+			if err != nil {
+				return ForgetResult{}, err
+			}
+			ok = purged
+		}
+		if !ok {
+			return ForgetResult{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
+		}
 	}
 
 	unlock := s.lockCopy(n.ID, key)
@@ -439,25 +449,103 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 	}
 
 	res := ForgetResult{Ref: ref(n, nodes, key), NodeID: n.ID, Node: n.Name, Key: key}
-	if s.Post == nil {
-		return res, nil
+	allPeers := s.Peers()
+	peersByID := make(map[string]Peer, len(allPeers))
+	for _, p := range allPeers {
+		peersByID[p.ID] = p
 	}
+	targets := s.forgetTargets(ctx, n.ID, allPeers)
 	path := "/v1/archive/forget?node=" + url.QueryEscape(n.ID) + "&key=" + url.QueryEscape(key)
-	sent := make(map[string]bool)
-	for _, p := range s.Peers() {
-		if !p.Online || p.Addr == "" || p.Protocol != s.Protocol || sent[p.ID] {
-			continue
+	var pendingIDs []string
+	for _, peerID := range targets {
+		p, known := peersByID[peerID]
+		label := peerID
+		if known && p.Name != "" {
+			label = p.Name
+		} else if nd := nodes[peerID]; nd != nil && nd.Name != "" {
+			label = nd.Name
 		}
-		if (!n.Self && p.ID == n.ID) || p.Archive {
-			sent[p.ID] = true
+		if s.Post != nil && known && p.Online && p.Addr != "" && p.Protocol == s.Protocol {
 			var ack struct {
 				OK bool `json:"ok"`
 			}
 			if err := s.Post(ctx, p, path, nil, &ack); err != nil {
-				s.Log.Warn("forwarding forget to peer failed", "peer", p.Name, "node", n.ID, "key", key, "err", err)
-				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", p.Name, err))
+				s.Log.Warn("forwarding forget to peer failed", "peer", label, "node", n.ID, "key", key, "err", err)
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
+				res.Pending = append(res.Pending, label)
+				pendingIDs = append(pendingIDs, peerID)
 			}
+			continue
+		}
+		if s.Post != nil {
+			res.Pending = append(res.Pending, label)
+			pendingIDs = append(pendingIDs, peerID)
 		}
 	}
+	if err := s.Store.SetPendingForget(ctx, n.ID, key, pendingIDs); err != nil {
+		return ForgetResult{}, err
+	}
 	return res, nil
+}
+
+// retryPendingForgets delivers any queued POST /v1/archive/forget requests to
+// peers that are now online and compatible, clearing pending_forget once all
+// target peers have acknowledged.
+func (s *Service) retryPendingForgets(ctx context.Context, peers []Peer) {
+	if s.Post == nil {
+		return
+	}
+	items, err := s.Store.PendingForgets(ctx)
+	if err != nil {
+		s.say(slog.LevelWarn, "pending-forgets", "reading pending forgets failed: "+err.Error())
+		return
+	}
+	s.say(slog.LevelInfo, "pending-forgets", "")
+	if len(items) == 0 {
+		return
+	}
+	peersByID := make(map[string]Peer, len(peers))
+	for _, p := range peers {
+		peersByID[p.ID] = p
+	}
+	for _, pf := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		if pf.Peer == "" {
+			targets := s.forgetTargets(ctx, pf.Node, peers)
+			if err := s.Store.SetPendingForget(ctx, pf.Node, pf.Key, targets); err != nil {
+				continue
+			}
+			for _, peerID := range targets {
+				s.deliverPendingForget(ctx, pf.Node, pf.Key, peerID, peersByID)
+			}
+			continue
+		}
+		s.deliverPendingForget(ctx, pf.Node, pf.Key, pf.Peer, peersByID)
+	}
+}
+
+func (s *Service) deliverPendingForget(ctx context.Context, node, key, peerID string, peersByID map[string]Peer) {
+	p, ok := peersByID[peerID]
+	if !ok || !p.Online || p.Addr == "" || p.Protocol != s.Protocol {
+		return
+	}
+	if !p.Archive && peerID != node {
+		_ = s.Store.AckPendingForget(ctx, node, key, peerID)
+		return
+	}
+	path := "/v1/archive/forget?node=" + url.QueryEscape(node) + "&key=" + url.QueryEscape(key)
+	var ack struct {
+		OK bool `json:"ok"`
+	}
+	subject := "forget " + peerID + " " + node + " " + key
+	if err := s.Post(ctx, p, path, nil, &ack); err != nil {
+		s.say(slog.LevelWarn, subject, fmt.Sprintf("retrying forget %s/%s on %s failed: %v", node, key, p.Name, err))
+		return
+	}
+	s.say(slog.LevelInfo, subject, "")
+	if err := s.Store.AckPendingForget(ctx, node, key, peerID); err != nil {
+		s.Log.Warn("acknowledging pending forget failed", "peer", p.Name, "node", node, "key", key, "err", err)
+	}
 }

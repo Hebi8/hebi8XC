@@ -5,12 +5,15 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // Additive tables for Stage 1 archive mirroring, retention (gone), explicit
-// forget (purged), light-node LRU copy eviction, and archive relay cursors.
+// forget (purged), light-node LRU copy eviction, direct-epoch tracking,
+// retryable forget delivery, and archive relay cursors.
 // meta.schema stays "2" and no existing table columns change so older builds
 // can still open sessions.db cleanly on rollback.
 const archiveSchema = `
@@ -22,21 +25,31 @@ CREATE TABLE IF NOT EXISTS copy_meta (
   PRIMARY KEY (node, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS copy_meta_lru ON copy_meta(last_read_at ASC, node, key);
-CREATE TRIGGER IF NOT EXISTS copy_meta_delete AFTER DELETE ON content BEGIN
-  DELETE FROM copy_meta WHERE node=old.node AND key=old.key;
-END;
 
 CREATE TABLE IF NOT EXISTS session_state (
-  node        TEXT NOT NULL,
-  key         TEXT NOT NULL,
-  gone        INTEGER NOT NULL DEFAULT 0,
-  purged      INTEGER NOT NULL DEFAULT 0,
-  archive_rev INTEGER NOT NULL DEFAULT 0,
-  node_epoch  TEXT NOT NULL DEFAULT '',
-  copy_epoch  TEXT NOT NULL DEFAULT '',
+  node           TEXT NOT NULL,
+  key            TEXT NOT NULL,
+  gone           INTEGER NOT NULL DEFAULT 0,
+  purged         INTEGER NOT NULL DEFAULT 0,
+  archive_rev    INTEGER NOT NULL DEFAULT 0,
+  node_epoch     TEXT NOT NULL DEFAULT '',
+  copy_epoch     TEXT NOT NULL DEFAULT '',
+  pending_forget INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (node, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS session_state_archive_rev ON session_state(archive_rev) WHERE archive_rev > 0;
+
+CREATE TABLE IF NOT EXISTS pending_forget_peers (
+  node TEXT NOT NULL,
+  key  TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  PRIMARY KEY (node, key, peer)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS node_direct (
+  node  TEXT PRIMARY KEY,
+  epoch TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS archived_self (
   node         TEXT NOT NULL,
@@ -73,6 +86,65 @@ CREATE TABLE IF NOT EXISTS archive_cursors (
 ) WITHOUT ROWID;
 `
 
+// Rollback-safe triggers: if a rolled-back Phase 2/3 binary modifies content,
+// sessions, or nodes, these triggers invalidate derived archive metadata and
+// prevent forgotten sessions from re-publishing.
+const archiveTriggers = `
+DROP TRIGGER IF EXISTS copy_meta_insert;
+DROP TRIGGER IF EXISTS copy_meta_update;
+DROP TRIGGER IF EXISTS copy_meta_delete;
+DROP TRIGGER IF EXISTS session_state_archive_rev_insert;
+DROP TRIGGER IF EXISTS session_state_archive_rev_update;
+DROP TRIGGER IF EXISTS sessions_purged_insert;
+DROP TRIGGER IF EXISTS sessions_purged_update;
+DROP TRIGGER IF EXISTS node_direct_epoch_update;
+
+CREATE TRIGGER copy_meta_insert AFTER INSERT ON content BEGIN
+  DELETE FROM copy_meta WHERE node=new.node AND key=new.key;
+  UPDATE session_state SET copy_epoch='' WHERE node=new.node AND key=new.key;
+END;
+CREATE TRIGGER copy_meta_update AFTER UPDATE ON content BEGIN
+  DELETE FROM copy_meta WHERE node=old.node AND key=old.key;
+  UPDATE session_state SET copy_epoch='' WHERE node=old.node AND key=old.key;
+END;
+CREATE TRIGGER copy_meta_delete AFTER DELETE ON content BEGIN
+  DELETE FROM copy_meta WHERE node=old.node AND key=old.key;
+  UPDATE session_state SET copy_epoch='' WHERE node=old.node AND key=old.key;
+END;
+
+CREATE TRIGGER session_state_archive_rev_insert AFTER INSERT ON sessions BEGIN
+  UPDATE session_state SET archive_rev=0 WHERE node=new.node AND key=new.key;
+END;
+CREATE TRIGGER session_state_archive_rev_update AFTER UPDATE ON sessions BEGIN
+  UPDATE session_state SET archive_rev=0 WHERE node=new.node AND key=new.key;
+END;
+
+CREATE TRIGGER sessions_purged_insert AFTER INSERT ON sessions
+WHEN new.deleted = 0 AND EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = new.node AND ss.key = new.key AND ss.purged = 1)
+BEGIN
+  UPDATE sessions SET
+    deleted = 1, print = '', title = '', project = '', project_path = '',
+    branch = '', model = '', parent = '', messages = 0,
+    app = '', reader = '', tool_calls = NULL, tool_errors = NULL,
+    tokens = 'null', files = 'null', structure = 0
+  WHERE node = new.node AND key = new.key;
+END;
+CREATE TRIGGER sessions_purged_update AFTER UPDATE ON sessions
+WHEN new.deleted = 0 AND EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = new.node AND ss.key = new.key AND ss.purged = 1)
+BEGIN
+  UPDATE sessions SET
+    deleted = 1, print = '', title = '', project = '', project_path = '',
+    branch = '', model = '', parent = '', messages = 0,
+    app = '', reader = '', tool_calls = NULL, tool_errors = NULL,
+    tokens = 'null', files = 'null', structure = 0
+  WHERE node = new.node AND key = new.key;
+END;
+
+CREATE TRIGGER node_direct_epoch_update AFTER UPDATE OF epoch ON nodes WHEN new.epoch <> old.epoch BEGIN
+  DELETE FROM node_direct WHERE node=new.node;
+END;
+`
+
 func (s *Store) migrateArchive() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -82,7 +154,66 @@ func (s *Store) migrateArchive() error {
 	if _, err := tx.Exec(archiveSchema); err != nil {
 		return err
 	}
-	// Backfill copy_meta for any copies created by an earlier build.
+	// Ensure additive pending_forget column exists on stores created by an
+	// earlier Stage 1 build before pending_forget was added to session_state.
+	var hasPendingForget bool
+	cols, err := tx.Query(`PRAGMA table_info(session_state)`)
+	if err != nil {
+		return err
+	}
+	for cols.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := cols.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			cols.Close()
+			return err
+		}
+		if name == "pending_forget" {
+			hasPendingForget = true
+		}
+	}
+	cols.Close()
+	if err := cols.Err(); err != nil {
+		return err
+	}
+	if !hasPendingForget {
+		if _, err := tx.Exec(`ALTER TABLE session_state ADD COLUMN pending_forget INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS session_state_pending_forget ON session_state(node, key) WHERE pending_forget = 1`); err != nil {
+		return err
+	}
+
+	var archVer string
+	_ = tx.QueryRow(`SELECT v FROM meta WHERE k = 'archive_schema'`).Scan(&archVer)
+	if archVer != "2" {
+		if _, err := tx.Exec(archiveTriggers); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k, v) VALUES ('archive_schema', '2')`); err != nil {
+			return err
+		}
+	}
+	// Backfill copy_epoch for any non-gone copy whose copy_meta was removed or
+	// absent (created by an older or rolled-back build, which always keeps
+	// content bound to nodes.epoch).
+	if _, err := tx.Exec(`
+		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
+		SELECT c.node, c.key, 0, 0, 0, n.epoch, n.epoch
+		FROM content c
+		JOIN nodes n ON n.node = c.node
+		LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
+		WHERE n.epoch <> '' AND COALESCE(ss.gone, 0) = 0
+		  AND NOT EXISTS (SELECT 1 FROM copy_meta cm WHERE cm.node = c.node AND cm.key = c.key)
+		ON CONFLICT(node, key) DO UPDATE SET
+		  copy_epoch = CASE WHEN session_state.copy_epoch = '' THEN excluded.copy_epoch ELSE session_state.copy_epoch END`); err != nil {
+		return err
+	}
+	// Backfill copy_meta for any copies created or updated by an earlier or rolled-back build.
 	if _, err := tx.Exec(`
 		INSERT OR IGNORE INTO copy_meta(node, key, bytes, last_read_at)
 		SELECT c.node, c.key,
@@ -92,6 +223,12 @@ func (s *Store) migrateArchive() error {
 		  c.fetched_at
 		FROM content c
 		WHERE NOT EXISTS (SELECT 1 FROM copy_meta cm WHERE cm.node=c.node AND cm.key=c.key)`); err != nil {
+		return err
+	}
+	// Backfill direct_epoch for nodes that were already synced directly (cursor > 0).
+	if _, err := tx.Exec(`
+		INSERT OR IGNORE INTO node_direct(node, epoch)
+		SELECT node, epoch FROM nodes WHERE epoch <> '' AND cursor > 0`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -154,7 +291,7 @@ func (s *Store) EnsureArchiveRevs(ctx context.Context, self string) error {
 		FROM sessions s
 		LEFT JOIN nodes n ON n.node = s.node
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-		WHERE s.node <> ? AND s.deleted = 0 AND COALESCE(ss.archive_rev, 0) = 0
+		WHERE s.node <> ? AND (s.deleted = 0 OR COALESCE(ss.purged, 0) = 1) AND COALESCE(ss.archive_rev, 0) = 0
 		ORDER BY s.node, s.rev, s.key`, self)
 	if err != nil {
 		return err
@@ -331,34 +468,54 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 		if err := tx.QueryRowContext(ctx, `SELECT epoch FROM nodes WHERE node = ?`, c.Node).Scan(&nodeEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		var directEpoch string
+		if err := tx.QueryRowContext(ctx, `SELECT epoch FROM node_direct WHERE node = ?`, c.Node).Scan(&directEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		rowEpoch := stateEpoch
+		if rowEpoch == "" {
+			rowEpoch = nodeEpoch
+		}
+		epochMatchesDirect := directEpoch == "" || c.NodeEpoch == directEpoch
 
 		if c.Deleted {
 			// Normal deletion relayed by archive (archive held no copy).
-			// Only delete if not already gone and not newer locally in the same epoch.
-			if !isGone && haveRow && (c.NodeEpoch == "" || nodeEpoch == "" || c.NodeEpoch == nodeEpoch) && haveRev <= c.Rev {
+			// Never let a different-epoch archive entry touch a directly
+			// observed feed, and never delete if already gone or newer locally.
+			if epochMatchesDirect && !isGone && haveRow && (c.NodeEpoch == "" || rowEpoch == "" || c.NodeEpoch == rowEpoch) && haveRev <= c.Rev {
 				for _, table := range []string{"sessions", "content", "messages"} {
 					if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, c.Node, c.Key); err != nil {
 						return err
 					}
 				}
-				if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0`, c.Node, c.Key); err != nil {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0 AND pending_forget = 0`, c.Node, c.Key); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 
-		// Live or gone session from archive.
+		// Live or gone session from archive. Keep c.Rev (last live revision on
+		// origin) rather than CopyRev so lagging archive copies stay detectable
+		// as stale (content.rev < sessions.rev).
 		effectiveRev := c.Rev
-		if c.Gone && c.CopyRev > 0 {
-			effectiveRev = c.CopyRev
-		}
-		sameEpoch := c.NodeEpoch == "" || nodeEpoch == "" || c.NodeEpoch == nodeEpoch
+		sameEpoch := c.NodeEpoch == "" || rowEpoch == "" || c.NodeEpoch == rowEpoch
 
 		if c.Gone {
-			// Converge in both arrival orders: if we don't have a newer live row in
-			// the same epoch, retain/restore the archived metadata with gone=1.
-			if haveRow && !haveDeleted && !isGone && sameEpoch && haveRev > c.Rev {
+			if !epochMatchesDirect {
+				// Never let a lagging/different-epoch archive entry overwrite an
+				// active session or any row belonging to directEpoch. An
+				// older-epoch gone entry for a key absent from directEpoch may
+				// still be retained with its own node_epoch.
+				if haveRow && !haveDeleted && (!isGone || rowEpoch == directEpoch) {
+					continue
+				}
+				if haveRow && !haveDeleted && isGone && c.NodeEpoch != "" && rowEpoch == c.NodeEpoch && haveRev >= effectiveRev {
+					continue
+				}
+			} else if haveRow && !haveDeleted && !isGone && sameEpoch && haveRev > c.Rev {
+				// Converge in both arrival orders: if we have a newer live row
+				// in the same epoch, keep it.
 				continue
 			}
 			if err := upsert(ctx, tx, c.Node, c.Session, effectiveRev, ""); err != nil {
@@ -378,7 +535,12 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 		}
 
 		// Non-gone session relayed from archive (e.g. for an offline peer).
-		// Never overwrite a newer direct-pulled live session in the same epoch.
+		// Never let a different-epoch archive entry overwrite or inject into a
+		// directly observed feed, and never overwrite a newer live session in
+		// the same epoch.
+		if !epochMatchesDirect {
+			continue
+		}
 		if haveRow && !haveDeleted && !isGone && sameEpoch && haveRev >= c.Rev {
 			continue
 		}
@@ -444,9 +606,6 @@ func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self string, c
 		return nil
 	}
 	rev := c.Rev
-	if c.CopyRev > 0 {
-		rev = c.CopyRev
-	}
 	tokens, _ := json.Marshal(c.Session.Tokens)
 	files, _ := json.Marshal(c.Session.Files)
 	_, err = tx.ExecContext(ctx, `
@@ -633,7 +792,8 @@ func (s *Store) MirrorCandidates(ctx context.Context, node string) ([]mirrorCand
 		    OR c.rev < s.rev
 		    OR c.format < 1
 		    OR cs.level IS NULL
-		    OR (COALESCE(ss.copy_epoch, '') <> '' AND ss.copy_epoch <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
+		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
+		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 		  )
 		ORDER BY s.updated_at DESC, s.key ASC`, node)
 	if err != nil {
@@ -651,28 +811,32 @@ func (s *Store) MirrorCandidates(ctx context.Context, node string) ([]mirrorCand
 	return out, rows.Err()
 }
 
-// EvictCopies removes least-recently-read remote message copies until total
-// cached bytes <= maxBytes, skipping any (node, key) present in skip.
-// It never touches sessions feed rows or export_* tables.
-func (s *Store) EvictCopies(ctx context.Context, maxBytes int64, skip map[[2]string]bool) (evicted int, err error) {
+type evictCandidate struct {
+	Node  string
+	Key   string
+	Bytes int64
+}
+
+// EvictionPlan returns the total tracked copy bytes and LRU eviction candidates
+// when total > maxBytes. Callers coordinate per-key locks around EvictOneCopy.
+func (s *Store) EvictionPlan(ctx context.Context, maxBytes int64) (total int64, list []evictCandidate, err error) {
 	if maxBytes <= 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer tx.Rollback()
 
-	var total int64
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COALESCE(SUM(cm.bytes), 0)
 		FROM copy_meta cm
 		JOIN content c ON c.node = cm.node AND c.key = cm.key`).Scan(&total); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if total <= maxBytes {
-		return 0, nil
+		return total, nil, nil
 	}
 
 	rows, err := tx.QueryContext(ctx, `
@@ -681,43 +845,54 @@ func (s *Store) EvictCopies(ctx context.Context, maxBytes int64, skip map[[2]str
 		JOIN content c ON c.node = cm.node AND c.key = cm.key
 		ORDER BY cm.last_read_at ASC, cm.node ASC, cm.key ASC`)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	type candidate struct {
-		node, key string
-		bytes     int64
-	}
-	var list []candidate
 	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.node, &c.key, &c.bytes); err != nil {
+		var c evictCandidate
+		if err := rows.Scan(&c.Node, &c.Key, &c.Bytes); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, nil, err
 		}
 		list = append(list, c)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	return total, list, nil
+}
 
-	for _, c := range list {
-		if total <= maxBytes {
-			break
-		}
-		if skip[[2]string{c.node, c.key}] {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, c.node, c.key); err != nil {
-			return 0, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ?`, c.node, c.key); err != nil {
-			return 0, err
-		}
-		total -= c.bytes
-		evicted++
+// EvictOneCopy removes one cached copy's content and messages in a single
+// transaction. Caller must hold the per-key eviction lock for (node, key).
+// It never touches sessions feed rows or export_* tables.
+func (s *Store) EvictOneCopy(ctx context.Context, node, key string) (freed int64, evicted bool, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, err
 	}
-	return evicted, tx.Commit()
+	defer tx.Rollback()
+
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(cm.bytes, 0)
+		FROM content c
+		LEFT JOIN copy_meta cm ON cm.node = c.node AND cm.key = c.key
+		WHERE c.node = ? AND c.key = ?`, node, key).Scan(&freed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, node, key); err != nil {
+		return 0, false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ?`, node, key); err != nil {
+		return 0, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return freed, true, nil
 }
 
 // CopyBytes returns the total tracked bytes of active cached copies.
@@ -730,34 +905,149 @@ func (s *Store) CopyBytes(ctx context.Context) (int64, error) {
 	return total, err
 }
 
-// LookupAny returns a session of node (including archived_self for this node's
-// own >30-day gone sessions), its revision, and whether it is gone from origin.
-func (s *Store) LookupAny(ctx context.Context, node, key string) (sess Session, rev int64, gone, ok bool, err error) {
+type sessionMeta struct {
+	Session Session
+	Rev     int64
+	Epoch   string
+	Gone    bool
+}
+
+func (s *Store) lookupMeta(ctx context.Context, node, key string) (m sessionMeta, ok bool, err error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT `+sessionColumnsPrefixed+`, s.rev, COALESCE(ss.gone, 0)
+		SELECT `+sessionColumnsPrefixed+`, s.rev, COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')), COALESCE(ss.gone, 0)
 		FROM sessions s
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		LEFT JOIN nodes n ON n.node = s.node
 		WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0`, node, key)
-	sess, err = scanSession(row.Scan, &rev, &gone)
+	m.Session, err = scanSession(row.Scan, &m.Rev, &m.Epoch, &m.Gone)
 	if err == nil {
-		return sess, rev, gone, true, nil
+		return m, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return Session{}, 0, false, false, err
+		return sessionMeta{}, false, err
 	}
 	row = s.db.QueryRowContext(ctx, `
-		SELECT `+sessionColumnsPrefixed+`, s.rev
+		SELECT `+sessionColumnsPrefixed+`, s.rev, s.node_epoch
 		FROM archived_self s
 		WHERE s.node = ? AND s.key = ?
 		  AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = s.node AND ss.key = s.key AND ss.purged = 1)`, node, key)
-	sess, err = scanSession(row.Scan, &rev)
+	m.Session, err = scanSession(row.Scan, &m.Rev, &m.Epoch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return Session{}, 0, false, false, nil
+		return sessionMeta{}, false, nil
 	}
 	if err != nil {
-		return Session{}, 0, false, false, err
+		return sessionMeta{}, false, err
 	}
-	return sess, rev, true, true, nil
+	m.Gone = true
+	return m, true, nil
+}
+
+// LookupAny returns a session of node (including archived_self for this node's
+// own >30-day gone sessions), its revision, and whether it is gone from origin.
+func (s *Store) LookupAny(ctx context.Context, node, key string) (sess Session, rev int64, gone, ok bool, err error) {
+	m, ok, err := s.lookupMeta(ctx, node, key)
+	return m.Session, m.Rev, m.Gone, ok, err
+}
+
+// ArchiveMessagesPage reads one consistent SQLite snapshot of content,
+// copy_structure, epoch/staleness, and a messages page for /v1/archive/messages
+// on a dedicated read-only connection so concurrent mirrorOne replacements
+// cannot tear generation reads.
+func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after int64, limit, budget int) (messagesPage, error) {
+	dsn := (&url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(s.path),
+		RawQuery: "mode=ro&_pragma=busy_timeout(" + strconv.FormatInt(s.searchBusyTimeout.Milliseconds(), 10) + ")",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return messagesPage{}, err
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return messagesPage{}, err
+	}
+	defer tx.Rollback()
+
+	var purged bool
+	err = tx.QueryRowContext(ctx, `SELECT purged FROM session_state WHERE node = ? AND key = ?`, node, key).Scan(&purged)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return messagesPage{}, err
+	}
+	if purged {
+		return messagesPage{}, ErrNotFound
+	}
+
+	var liveRev int64
+	var sessionEpoch string
+	err = tx.QueryRowContext(ctx, `
+		SELECT s.rev, COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, ''))
+		FROM sessions s
+		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		LEFT JOIN nodes n ON n.node = s.node
+		WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0`, node, key).Scan(&liveRev, &sessionEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = tx.QueryRowContext(ctx, `
+			SELECT a.rev, a.node_epoch
+			FROM archived_self a
+			WHERE a.node = ? AND a.key = ?
+			  AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = a.node AND ss.key = a.key AND ss.purged = 1)`, node, key).Scan(&liveRev, &sessionEpoch)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return messagesPage{}, ErrNotFound
+	}
+	if err != nil {
+		return messagesPage{}, err
+	}
+
+	var gen, cpRev int64
+	var complete bool
+	var format int
+	var level *int
+	var copyEpoch string
+	err = tx.QueryRowContext(ctx, `
+		SELECT c.gen, c.rev, c.complete, c.format, cs.level, COALESCE(ss.copy_epoch, '')
+		FROM content c
+		LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev
+		LEFT JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
+		WHERE c.node=? AND c.key=?`, node, key).Scan(&gen, &cpRev, &complete, &format, &level, &copyEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return messagesPage{}, ErrNotFound
+	}
+	if err != nil {
+		return messagesPage{}, err
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT id, seq, sidechain, role, ts, text, truncated, kind, thinking, calls, usage, model, calls_dropped FROM messages
+		WHERE node = ? AND key = ? AND gen = ? AND id > ? ORDER BY id LIMIT ?`, node, key, gen, after, limit+1)
+	if err != nil {
+		return messagesPage{}, err
+	}
+	msgs, more, err := scanMessages(rows, limit, budget)
+	if err != nil {
+		return messagesPage{}, err
+	}
+	if msgs == nil {
+		msgs = []Message{}
+	}
+	pageEpoch := copyEpoch
+	if pageEpoch == "" {
+		pageEpoch = sessionEpoch
+	}
+	epochMismatch := sessionEpoch != "" && copyEpoch != "" && copyEpoch != sessionEpoch
+	stale := epochMismatch || cpRev < liveRev
+	return messagesPage{
+		Epoch:          pageEpoch,
+		Rev:            cpRev,
+		Format:         format,
+		StructureLevel: level,
+		Messages:       msgs,
+		More:           more,
+		Incomplete:     !complete,
+		Stale:          stale,
+	}, nil
 }
 
 // ResolveKeyNodes returns every node id that currently has key (live or archived).
@@ -852,6 +1142,113 @@ func (s *Store) IsPurged(ctx context.Context, node, key string) (bool, error) {
 		return false, nil
 	}
 	return purged, err
+}
+
+// ArchiveCursorNodes returns every archive peer id we have pulled an archive feed from.
+func (s *Store) ArchiveCursorNodes(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT archive_node FROM archive_cursors ORDER BY archive_node`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+type pendingForget struct {
+	Node string
+	Key  string
+	Peer string // empty when pending_forget=1 has no explicit peer targets
+}
+
+// SetPendingForget persists which peers still need to confirm POST /v1/archive/forget
+// for (node, key) and updates session_state.pending_forget accordingly.
+func (s *Store) SetPendingForget(ctx context.Context, node, key string, peers []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_forget_peers WHERE node = ? AND key = ?`, node, key); err != nil {
+		return err
+	}
+	for _, peer := range peers {
+		if peer == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_forget_peers(node, key, peer) VALUES (?, ?, ?)`,
+			node, key, peer); err != nil {
+			return err
+		}
+	}
+	pending := 0
+	if len(peers) > 0 {
+		pending = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, pending_forget)
+		VALUES (?, ?, 0, 1, 0, '', '', ?)
+		ON CONFLICT(node, key) DO UPDATE SET pending_forget = excluded.pending_forget`,
+		node, key, pending); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PendingForgets returns every unacknowledged forget delivery target.
+func (s *Store) PendingForgets(ctx context.Context) ([]pendingForget, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ss.node, ss.key, COALESCE(p.peer, '')
+		FROM session_state ss
+		LEFT JOIN pending_forget_peers p ON p.node = ss.node AND p.key = ss.key
+		WHERE ss.pending_forget = 1
+		ORDER BY ss.node, ss.key, p.peer`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pendingForget
+	for rows.Next() {
+		var pf pendingForget
+		if err := rows.Scan(&pf.Node, &pf.Key, &pf.Peer); err != nil {
+			return nil, err
+		}
+		out = append(out, pf)
+	}
+	return out, rows.Err()
+}
+
+// AckPendingForget records that peer confirmed POST /v1/archive/forget for (node, key),
+// clearing session_state.pending_forget when no targets remain.
+func (s *Store) AckPendingForget(ctx context.Context, node, key, peer string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_forget_peers WHERE node = ? AND key = ? AND peer = ?`,
+		node, key, peer); err != nil {
+		return err
+	}
+	var left int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_forget_peers WHERE node = ? AND key = ?`,
+		node, key).Scan(&left); err != nil {
+		return err
+	}
+	if left == 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE session_state SET pending_forget = 0 WHERE node = ? AND key = ?`,
+			node, key); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // touchCopyMeta updates copy_meta.last_read_at after reading a cached copy.

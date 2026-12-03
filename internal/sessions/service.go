@@ -67,42 +67,126 @@ type Service struct {
 	refreshed time.Time
 	said      map[string]string // last message logged per subject
 	pulling   sync.Mutex        // one feed is read at a time
-	copying   map[string]*copyLock
-	reading   map[[2]string]int
+	copying   map[[2]string]*copyLock
 	probed    map[[2]string]int64 // session revision last probed without newer structure
 }
 
-// copyLock makes the copies of one session take turns.
+// copyLock coordinates readers, copy writers, and LRU evictors for one
+// (node, key) cached copy without TOCTOU gaps.
 type copyLock struct {
-	sync.Mutex
-	waiting int
+	cond     *sync.Cond
+	readers  int
+	writer   bool
+	evicting bool
+	waiting  int // active holders + waiters
 }
 
-// lockCopy waits until no other copy of the session is under way and
-// returns the function that lets the next one in.
-func (s *Service) lockCopy(node, key string) (unlock func()) {
-	name := node + "\x00" + key
-	s.mu.Lock()
+func (s *Service) getCopyLockLocked(k [2]string) *copyLock {
 	if s.copying == nil {
-		s.copying = make(map[string]*copyLock)
+		s.copying = make(map[[2]string]*copyLock)
 	}
-	l := s.copying[name]
+	l := s.copying[k]
 	if l == nil {
-		l = new(copyLock)
-		s.copying[name] = l
+		l = &copyLock{cond: sync.NewCond(&s.mu)}
+		s.copying[k] = l
 	}
 	l.waiting++
+	return l
+}
+
+func (s *Service) putCopyLockLocked(k [2]string, l *copyLock) {
+	l.waiting--
+	if l.waiting == 0 {
+		delete(s.copying, k)
+	} else {
+		l.cond.Broadcast()
+	}
+}
+
+// lockCopy waits until no reader, copy writer, or evictor holds (node, key),
+// then acquires an exclusive copy lock and returns its unlock function.
+func (s *Service) lockCopy(node, key string) (unlock func()) {
+	k := [2]string{node, key}
+	s.mu.Lock()
+	l := s.getCopyLockLocked(k)
+	for l.writer || l.evicting || l.readers > 0 {
+		l.cond.Wait()
+	}
+	l.writer = true
 	s.mu.Unlock()
 
-	l.Lock()
 	return func() {
-		l.Unlock()
 		s.mu.Lock()
-		if l.waiting--; l.waiting == 0 {
-			delete(s.copying, name)
+		l.writer = false
+		s.putCopyLockLocked(k, l)
+		s.mu.Unlock()
+	}
+}
+
+// lockCopyForRead acquires an exclusive copy lock and returns a downgrade
+// function that atomically converts it into a shared read guard (preventing
+// eviction or concurrent generation replacement during CachedMessages), plus
+// an idempotent unlock function that releases whichever state is held.
+func (s *Service) lockCopyForRead(node, key string) (downgrade func(), unlock func()) {
+	k := [2]string{node, key}
+	s.mu.Lock()
+	l := s.getCopyLockLocked(k)
+	for l.writer || l.evicting || l.readers > 0 {
+		l.cond.Wait()
+	}
+	l.writer = true
+	s.mu.Unlock()
+
+	isWriter := true
+	isReader := false
+	released := false
+	downgrade = func() {
+		s.mu.Lock()
+		if !released && isWriter {
+			isWriter = false
+			l.writer = false
+			l.readers++
+			isReader = true
+			l.cond.Broadcast()
 		}
 		s.mu.Unlock()
 	}
+	unlock = func() {
+		s.mu.Lock()
+		if !released {
+			released = true
+			if isWriter {
+				l.writer = false
+			}
+			if isReader {
+				l.readers--
+			}
+			s.putCopyLockLocked(k, l)
+		}
+		s.mu.Unlock()
+	}
+	return downgrade, unlock
+}
+
+// tryLockEvict acquires an exclusive eviction lock for (node, key) without
+// blocking. It returns (nil, false) if any reader, writer, evictor, or waiter
+// currently references (node, key).
+func (s *Service) tryLockEvict(node, key string) (unlock func(), ok bool) {
+	k := [2]string{node, key}
+	s.mu.Lock()
+	if s.copying[k] != nil {
+		s.mu.Unlock()
+		return nil, false
+	}
+	l := s.getCopyLockLocked(k)
+	l.evicting = true
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		l.evicting = false
+		s.putCopyLockLocked(k, l)
+		s.mu.Unlock()
+	}, true
 }
 
 // say logs a message about a subject unless it is the one logged last.
@@ -127,6 +211,7 @@ func (s *Service) say(level slog.Level, subject, msg string) {
 func (s *Service) Round(ctx context.Context) {
 	s.SyncLocal(ctx)
 	peers := s.Peers()
+	s.retryPendingForgets(ctx, peers)
 	for _, p := range peers {
 		if !p.Online || p.Addr == "" || p.Protocol != s.Protocol || ctx.Err() != nil {
 			continue
@@ -300,6 +385,8 @@ type messagesPage struct {
 	Rev            int64     `json:"rev"`
 	Messages       []Message `json:"messages"`
 	More           bool      `json:"more"`
+	Incomplete     bool      `json:"incomplete,omitempty"`
+	Stale          bool      `json:"stale,omitempty"`
 }
 
 // fit returns how many of the items fit into PageBudget bytes of JSON, at
@@ -752,13 +839,14 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	if err != nil {
 		return Reading{}, err
 	}
-	sess, rev, gone, ok, err := s.Store.LookupAny(ctx, n.ID, key)
+	meta, ok, err := s.Store.lookupMeta(ctx, n.ID, key)
 	if err != nil {
 		return Reading{}, err
 	}
 	if !ok {
 		return Reading{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
 	}
+	sess, rev, gone := meta.Session, meta.Rev, meta.Gone
 	out := Reading{Session: entry(sess, n, nodes, gone), Rev: rev}
 
 	var msgs []Message
@@ -774,18 +862,19 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 		out.Format = messageFormat(msgs)
 		out.StructureLevel = structureLevel(sess, msgs)
 	} else {
-		s.beginReading(n.ID, key)
-		cp, err := s.copyOf(ctx, n, key, max(rev, wantRev), gone, &out)
+		downgrade, unlock := s.lockCopyForRead(n.ID, key)
+		cp, err := s.copyOfLocked(ctx, n, key, max(rev, wantRev), meta.Epoch, gone, &out)
 		if err != nil {
-			s.endReading(n.ID, key)
+			unlock()
 			return Reading{}, err
 		}
+		downgrade()
 		out.Format = cp.Format
 		out.StructureLevel = cp.StructureLevel
 		out.CopyRev = cp.Rev
 		out.Rev = cp.Rev
 		msgs, more, err = s.Store.CachedMessages(ctx, n.ID, key, cp, after, limit, PageBudget)
-		s.endReading(n.ID, key)
+		unlock()
 		if err != nil {
 			return Reading{}, err
 		}
@@ -801,31 +890,29 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	return out, nil
 }
 
-// copyOf returns the copy of a session to read from. If the origin node can
-// be reached and there is no copy, or the session has changed since it was
-// made, a new one is made first. If the origin cannot answer (offline, gone,
-// incompatible, or unreachable), online compatible archive peers are tried.
-// If that is not possible, an older copy is still better than nothing, and
-// out says so.
-func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, gone bool, out *Reading) (Cached, error) {
-	// One copy of a session at a time. Whoever waited may find the copy
-	// that was just made.
-	defer s.lockCopy(n.ID, key)()
-
+// copyOfLocked returns the copy of a session to read from. Caller must hold
+// the exclusive copy lock for (n.ID, key). If the origin node can be reached
+// and there is no copy, or the session has changed (or switched feed epoch)
+// since it was made, a new one is made first. If the origin cannot answer
+// (offline, gone, incompatible, or unreachable), online compatible archive
+// peers are tried. If that is not possible, an older copy is still better than
+// nothing, and out says so.
+func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int64, targetEpoch string, gone bool, out *Reading) (Cached, error) {
 	have, cached, err := s.Store.Cached(ctx, n.ID, key)
 	if err != nil {
 		return Cached{}, err
 	}
 	// A copy that stops short of the end was cut at the size limit. While
-	// the session is the same, making it again would end the same way.
-	// On an archive node, a held copy of a gone session is the final copy.
-	fresh := cached && (have.Rev >= rev || (s.Archive && gone))
+	// the session is the same (same epoch and rev), making it again would end
+	// the same way.
+	epochMatch := targetEpoch == "" || have.Epoch == targetEpoch
+	fresh := cached && epochMatch && have.Rev >= rev
 
 	why, code := "is offline", CodeOffline
 	s.mu.Lock()
 	probedRev, probed := s.probed[[2]string{n.ID, key}]
 	s.mu.Unlock()
-	needsFormat := (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != rev) && !(s.Archive && gone && cached)
+	needsFormat := cached && (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != rev) && !(s.Archive && gone)
 	if !fresh || needsFormat {
 		allPeers := s.Peers()
 		originProbedNoChange := false
@@ -879,17 +966,18 @@ func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, go
 		}
 		if !originProbedNoChange {
 			for _, ap := range s.archivePeers(allPeers, n.ID) {
-				made, err := s.fetchCopyFromArchive(ctx, ap, n.ID, key, have, cached)
+				made, archiveStale, err := s.fetchCopyFromArchive(ctx, ap, n.ID, key, targetEpoch, have, cached)
 				if err == nil {
 					out.From = "archive"
 					at := made.FetchedAt.UTC()
 					out.CachedAt = &at
 					out.Incomplete = !made.Complete
-					out.Stale = !gone && made.Rev < rev
+					madeEpochMatch := targetEpoch == "" || made.Epoch == targetEpoch
+					out.Stale = !madeEpochMatch || made.Rev < rev || archiveStale
 					return made, nil
 				}
 				if errors.Is(err, errArchiveNotNewer) {
-					if cached && have.Rev >= rev {
+					if cached && epochMatch && have.Rev >= rev {
 						s.mu.Lock()
 						if s.probed == nil {
 							s.probed = map[[2]string]int64{}
@@ -911,7 +999,7 @@ func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, go
 	out.From = "cache"
 	at := have.FetchedAt.UTC()
 	out.CachedAt = &at
-	out.Stale = !(s.Archive && gone) && have.Rev < rev
+	out.Stale = !epochMatch || have.Rev < rev
 	out.Incomplete = !have.Complete
 	if !fresh {
 		out.Note = fmt.Sprintf("%s %s; this is the copy from %s", n.Name, why, at.Local().Format(time.DateTime))

@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -281,6 +283,44 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					} else if ar, ok := queryArchive(n.ID, false); ok {
 						a.r = ar
 						a.node.Searched = "archive"
+						if ar.Partial {
+							// Merge hits/groups from concurrent local SearchCopies for
+							// keys absent from the partial archive answer so locally
+							// cached sessions are never hidden while archive catches up.
+							copied := <-copies
+							if copied.err == nil && copied.held {
+								archiveKeys := make(map[string]bool)
+								for i := range a.r.Hits {
+									a.r.Hits[i].NodeID = n.ID
+									archiveKeys[a.r.Hits[i].Key] = true
+								}
+								for i := range a.r.Sessions {
+									a.r.Sessions[i].NodeID = n.ID
+									archiveKeys[a.r.Sessions[i].Key] = true
+								}
+								added := false
+								for _, h := range copied.r.Hits {
+									if archiveKeys[h.Key] {
+										continue
+									}
+									h.NodeID = n.ID
+									a.r.Hits = append(a.r.Hits, h)
+									added = true
+								}
+								for _, g := range copied.r.Sessions {
+									if archiveKeys[g.Key] {
+										continue
+									}
+									g.NodeID = n.ID
+									a.r.Sessions = append(a.r.Sessions, g)
+									added = true
+								}
+								if added {
+									a.r.More = a.r.More || copied.r.More
+									a.r = FinishSearch(a.r, q)
+								}
+							}
+						}
 					} else {
 						if peerFailed {
 							a.node.Note = JoinNote(a.node.Note, "peer search unavailable")
@@ -377,6 +417,43 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 // Around walks bounded pages, retaining only the requested preceding window.
 // ID is a cursor, not an array index: Wake IDs may contain large gaps.
 func (s *Service) Around(ctx context.Context, node, key string, id int64, before, after int, rev *int64) (Reading, error) {
+	nodes, err := s.nodes(ctx)
+	if err != nil {
+		return Reading{}, err
+	}
+	if node == "" {
+		ids, e := s.Store.ResolveKeyNodes(ctx, key)
+		if e != nil {
+			return Reading{}, e
+		}
+		if len(ids) == 0 {
+			return Reading{}, fmt.Errorf("%w: key %q", ErrNotFound, key)
+		}
+		if len(ids) > 1 {
+			refs := make([]string, 0, len(ids))
+			for _, id := range ids {
+				n := nodes[id]
+				if n == nil {
+					n = &Node{ID: id}
+				}
+				refs = append(refs, ref(n, nodes, key))
+			}
+			return Reading{}, fmt.Errorf("several nodes have this key; use one of: %s", strings.Join(refs, ", "))
+		}
+		node = ids[0]
+	}
+	n, err := resolve(nodes, node)
+	if err != nil {
+		return Reading{}, err
+	}
+	meta, ok, err := s.Store.lookupMeta(ctx, n.ID, key)
+	if err != nil {
+		return Reading{}, err
+	}
+	if !ok {
+		return Reading{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
+	}
+
 	window := []Message{}
 	tail := []Message{}
 	var cursor int64
@@ -389,8 +466,35 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 	remaining := after
 	var firstRev int64
 	var firstFrom string
-	out := Reading{Messages: []Message{}}
+	out := Reading{Session: entry(meta.Session, n, nodes, meta.Gone), Rev: meta.Rev, Messages: []Message{}}
+
+	var useCached bool
+	var cp Cached
+	var releaseRead func()
+	if !n.Self || meta.Gone {
+		useCached = true
+		downgrade, unlock := s.lockCopyForRead(n.ID, key)
+		cp, err = s.copyOfLocked(ctx, n, key, max(meta.Rev, wantRev), meta.Epoch, meta.Gone, &out)
+		if err != nil {
+			unlock()
+			return Reading{}, err
+		}
+		downgrade()
+		releaseRead = unlock
+		defer unlock()
+		out.Format = cp.Format
+		out.StructureLevel = cp.StructureLevel
+		out.CopyRev = cp.Rev
+		out.Rev = cp.Rev
+		firstRev = cp.Rev
+		firstFrom = out.From
+	}
+
 	finish := func(partial bool) (Reading, error) {
+		if releaseRead != nil {
+			releaseRead()
+			s.evictCopies(ctx, n.ID, key)
+		}
 		if !found && len(window) == 0 {
 			window = tail
 		}
@@ -407,21 +511,39 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		return fitAround(out, id), nil
 	}
 	for scanned := 0; scanned < SearchCandidates; {
-		pg, err := s.read(ctx, node, key, cursor, MaxPage, wantRev)
-		if err != nil {
-			if ctx.Err() != nil {
-				return finish(true)
+		var pageMsgs []Message
+		var pageNext int64
+		if useCached {
+			msgs, more, e := s.Store.CachedMessages(ctx, n.ID, key, cp, cursor, MaxPage, PageBudget)
+			if e != nil {
+				if ctx.Err() != nil {
+					return finish(true)
+				}
+				return out, e
 			}
-			return out, err
+			pageMsgs = msgs
+			if more && len(msgs) > 0 {
+				pageNext = msgs[len(msgs)-1].ID
+			}
+		} else {
+			pg, e := s.read(ctx, n.ID, key, cursor, MaxPage, wantRev)
+			if e != nil {
+				if ctx.Err() != nil {
+					return finish(true)
+				}
+				return out, e
+			}
+			out = pg
+			if cursor == 0 {
+				firstRev = pg.Rev
+				firstFrom = pg.From
+			} else if firstRev != pg.Rev {
+				moved = true
+			}
+			pageMsgs = pg.Messages
+			pageNext = pg.Next
 		}
-		out = pg
-		if cursor == 0 {
-			firstRev = pg.Rev
-			firstFrom = pg.From
-		} else if firstRev != pg.Rev {
-			moved = true
-		}
-		for _, m := range pg.Messages {
+		for _, m := range pageMsgs {
 			if scanned >= SearchCandidates {
 				out.Next = cursor
 				return finish(true)
@@ -455,7 +577,7 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 			window = append(window, m)
 			remaining--
 		}
-		if pg.Next == 0 {
+		if pageNext == 0 {
 			out.Next = 0
 			return finish(false)
 		}

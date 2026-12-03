@@ -168,9 +168,6 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		if err != nil || !held {
 			return out, held, err
 		}
-		if contentCount == 0 {
-			return out, true, nil
-		}
 	}
 
 	where := []string{"s.node=?", "s.deleted=0", "COALESCE(ss.purged,0)=0"}
@@ -196,7 +193,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		scopeWhere = append(scopeWhere, "s.created_at<=?")
 		scopeArgs = append(scopeArgs, q.Until)
 	}
-	if opts.archive && !opts.goneOnly {
+	if opts.archive {
 		var unmirrored int
 		var newest int64
 		err = tx.QueryRowContext(ctx, `
@@ -208,13 +205,9 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			WHERE `+strings.Join(scopeWhere, " AND ")+`
 			  AND (
 			    c.node IS NULL
-			    OR (
-			      COALESCE(ss.gone, 0) = 0
-			      AND (
-			        c.rev < s.rev
-			        OR (COALESCE(ss.copy_epoch, '') <> '' AND ss.copy_epoch <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
-			      )
-			    )
+			    OR c.rev < s.rev
+			    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
+			        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 			  )`, scopeArgs...).Scan(&unmirrored, &newest)
 		if err != nil {
 			return out, held, err
