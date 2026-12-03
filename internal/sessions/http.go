@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Hebi8/hebi8XC/internal/link"
 )
 
 // PeerRoutes adds what this node offers other nodes: its feed and the
@@ -94,6 +96,93 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 		}
 		answer(w, map[string]bool{"ok": true}, nil)
 	})
+	mux.HandleFunc("GET /v1/archive/push/state", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := s.pushCaller(w, r)
+		if !ok {
+			return
+		}
+		rep, err := s.PushState(r.Context(), caller)
+		answerPush(w, rep, err)
+	})
+	mux.HandleFunc("POST /v1/archive/push/sessions", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := s.pushCaller(w, r)
+		if !ok {
+			return
+		}
+		var req pushSessionsRequest
+		if err := decodePushJSON(w, r, &req); err != nil {
+			return
+		}
+		rep, err := s.AcceptPushSessions(r.Context(), caller, req)
+		answerPush(w, rep, err)
+	})
+	mux.HandleFunc("POST /v1/archive/push/messages", func(w http.ResponseWriter, r *http.Request) {
+		caller, ok := s.pushCaller(w, r)
+		if !ok {
+			return
+		}
+		var req pushMessagesRequest
+		if err := decodePushJSON(w, r, &req); err != nil {
+			return
+		}
+		rep, err := s.AcceptPushMessages(r.Context(), caller, req)
+		answerPush(w, rep, err)
+	})
+}
+
+func (s *Service) pushCaller(w http.ResponseWriter, r *http.Request) (Peer, bool) {
+	if !s.Archive {
+		http.NotFound(w, r)
+		return Peer{}, false
+	}
+	if s.PeerByKey == nil {
+		http.Error(w, "say hello first", http.StatusConflict)
+		return Peer{}, false
+	}
+	key := link.PeerKey(r)
+	if len(key) == 0 {
+		http.Error(w, "say hello first", http.StatusConflict)
+		return Peer{}, false
+	}
+	caller, ok := s.PeerByKey(key)
+	if !ok || caller.ID == "" {
+		http.Error(w, "say hello first", http.StatusConflict)
+		return Peer{}, false
+	}
+	if caller.ID == s.Self.ID || (caller.Protocol != 0 && s.Protocol != 0 && caller.Protocol != s.Protocol) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return Peer{}, false
+	}
+	return caller, true
+}
+
+func decodePushJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	err := json.NewDecoder(r.Body).Decode(dst)
+	if err == nil {
+		return nil
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return err
+	}
+	http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+	return err
+}
+
+func answerPush(w http.ResponseWriter, v any, err error) {
+	var bad pushBadRequestError
+	switch {
+	case err == nil:
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(v)
+	case errors.As(err, &bad):
+		http.Error(w, bad.Error(), http.StatusBadRequest)
+	case errors.Is(err, ErrFeedChanged):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		answer(w, v, err)
+	}
 }
 
 // ControlRoutes adds what the node's own tools ask it: the sessions of the

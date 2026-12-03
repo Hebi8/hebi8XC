@@ -279,3 +279,58 @@ func TestDroppedConnectionIsNotARefusal(t *testing.T) {
 		t.Errorf("err = %v, want a plain connection failure", err)
 	}
 }
+
+func TestArchivePushBodyLimit(t *testing.T) {
+	a, b, stranger := newSide(t), newSide(t), newSide(t)
+	a.trust(t, b)
+	b.trust(t, a)
+	stranger.trust(t, b)
+
+	medium := strings.Repeat("p", MaxMessage*2)
+	oversized := strings.Repeat("p", MaxPushMessage+1024)
+
+	var received atomic.Int64
+	addr := b.serve(t, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /v1/archive/push/test", func(w http.ResponseWriter, r *http.Request) {
+			var in string
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
+			received.Store(int64(len(in)))
+			json.NewEncoder(w).Encode("ok")
+		})
+		mux.HandleFunc("POST /other", func(w http.ResponseWriter, r *http.Request) {
+			var in string
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			json.NewEncoder(w).Encode("ok")
+		})
+	})
+
+	var out string
+	if err := a.call(t, addr, "POST", "/v1/archive/push/test", medium, &out); err != nil || out != "ok" {
+		t.Fatalf("push route rejected body between MaxMessage and MaxPushMessage: out=%q err=%v", out, err)
+	}
+	if received.Load() != int64(len(medium)) {
+		t.Fatalf("received %d bytes, want %d", received.Load(), len(medium))
+	}
+	if err := a.call(t, addr, "POST", "/other", medium, &out); err == nil {
+		t.Fatal("non-push route accepted body over MaxMessage")
+	}
+	if err := a.call(t, addr, "POST", "/v1/archive/push/test", oversized, &out); err == nil {
+		t.Fatal("push route accepted body over MaxPushMessage")
+	}
+	if err := stranger.call(t, addr, "POST", "/v1/archive/push/test", "small", &out); !errors.Is(err, ErrRejected) {
+		t.Fatalf("untrusted caller on push route: err = %v, want ErrRejected", err)
+	}
+	received.Store(0)
+	if err := stranger.call(t, addr, "POST", "/v1/archive/push/test", medium, &out); err == nil {
+		t.Fatal("untrusted caller succeeded on push route with large body")
+	}
+	if received.Load() != 0 {
+		t.Fatalf("untrusted caller reached push handler and delivered %d bytes", received.Load())
+	}
+}

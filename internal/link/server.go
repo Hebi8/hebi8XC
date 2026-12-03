@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/roster"
@@ -21,6 +22,12 @@ func PeerKey(r *http.Request) ed25519.PublicKey {
 	return key
 }
 
+// WithPeerKey attaches a peer public key to ctx. NewServer always sets it from
+// the verified TLS client certificate; this helper exists for in-process tests.
+func WithPeerKey(ctx context.Context, key ed25519.PublicKey) context.Context {
+	return context.WithValue(ctx, peerKeyCtx{}, key)
+}
+
 // NewServer returns an HTTP server that only lets roster members reach h.
 // Start it with ServeTLS(listener, "", "").
 func NewServer(a *Auth, h http.Handler) (*http.Server, error) {
@@ -32,14 +39,15 @@ func NewServer(a *Auth, h http.Handler) (*http.Server, error) {
 		Handler:           a.requireTrusted(h),
 		TLSConfig:         cfg,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second, // headers and body
+		ReadTimeout:       30 * time.Second, // headers and body
 		ErrorLog:          log.New(handshakeFilter{os.Stderr}, "", log.LstdFlags),
 	}, nil
 }
 
 // requireTrusted re-checks the roster on every request, so removing a key
 // also cuts off connections that were opened while it was still trusted. It
-// also caps the request body at MaxMessage.
+// also caps the request body at MaxMessage (or MaxPushMessage for archive push
+// endpoints).
 func (a *Auth) requireTrusted(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, err := peerKey(*r.TLS)
@@ -47,8 +55,12 @@ func (a *Auth) requireTrusted(next http.Handler) http.Handler {
 			http.Error(w, "untrusted", http.StatusForbidden)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, MaxMessage)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), peerKeyCtx{}, key)))
+		limit := int64(MaxMessage)
+		if strings.HasPrefix(r.URL.Path, "/v1/archive/push/") {
+			limit = MaxPushMessage
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		next.ServeHTTP(w, r.WithContext(WithPeerKey(r.Context(), key)))
 	})
 }
 

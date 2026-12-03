@@ -214,7 +214,7 @@ func New(cfg Config) (*Node, error) {
 	})
 	if svc := cfg.Sessions; svc != nil {
 		svc.Protocol = Protocol
-		svc.Peers, svc.Fetch, svc.Post = n.sessionPeers, n.fetchFromPeer, n.postToPeer
+		svc.Peers, svc.PeerByKey, svc.Fetch, svc.Post = n.sessionPeers, n.peerByKey, n.fetchFromPeer, n.postToPeer
 		svc.PeerRoutes(peerMux)
 		svc.ControlRoutes(ctlMux)
 	}
@@ -243,15 +243,43 @@ func (n *Node) sessionPeers() []sessions.Peer {
 	list := n.cfg.Table.List()
 	out := make([]sessions.Peer, len(list))
 	for i, p := range list {
-		out[i] = sessions.Peer{ID: p.ID, Name: p.Name, Online: p.Online, Protocol: p.Speaks(), Version: p.Version, Archive: p.Archive}
-		var last time.Time
-		for _, a := range p.Addrs {
-			if out[i].Addr == "" || a.LastOK.After(last) {
-				out[i].Addr, last = a.Addr, a.LastOK
-			}
+		out[i] = peerForSessions(p)
+	}
+	return out
+}
+
+func peerForSessions(p peers.Peer) sessions.Peer {
+	out := sessions.Peer{ID: p.ID, Name: p.Name, Online: p.Online, Protocol: p.Speaks(), Version: p.Version, Archive: p.Archive}
+	var last time.Time
+	for _, a := range p.Addrs {
+		if out.Addr == "" || a.LastOK.After(last) {
+			out.Addr, last = a.Addr, a.LastOK
 		}
 	}
 	return out
+}
+
+// peerByKey resolves an mTLS-authenticated peer public key to its compatible
+// peer record.
+func (n *Node) peerByKey(key ed25519.PublicKey) (sessions.Peer, bool) {
+	if len(key) == 0 {
+		return sessions.Peer{}, false
+	}
+	want := sshkey.Marshal(key)
+	var best *peers.Peer
+	for _, p := range n.cfg.Table.List() {
+		if p.Key != want || p.Speaks() != Protocol {
+			continue
+		}
+		if best == nil || (p.Online && !best.Online) || (p.Online == best.Online && p.LastSeen.After(best.LastSeen)) {
+			cp := p
+			best = &cp
+		}
+	}
+	if best == nil {
+		return sessions.Peer{}, false
+	}
+	return peerForSessions(*best), true
 }
 
 // sessionFetchTimeout bounds one request of the session module to a peer.
@@ -316,18 +344,28 @@ func (n *Node) noteReadable() {
 	}
 }
 
+// pushContinueDelay is how long sessionsLoop waits before continuing when
+// outbound archive push has more sessions pending for an archive peer.
+const pushContinueDelay = 500 * time.Millisecond
+
 // sessionsLoop runs the rounds of the session module: at start, every
-// sessions.Interval, and as soon as a peer becomes readable.
+// sessions.Interval, shortly after a round with more archive push work pending,
+// and as soon as a peer becomes readable.
 func (n *Node) sessionsLoop(ctx context.Context) {
 	ticker := time.NewTicker(sessions.Interval)
 	defer ticker.Stop()
 	for {
 		n.cfg.Sessions.Round(ctx)
+		var cont <-chan time.Time
+		if n.cfg.Sessions.PushMore() {
+			cont = n.after(pushContinueDelay)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		case <-n.sessionsKick:
+		case <-cont:
 		}
 	}
 }

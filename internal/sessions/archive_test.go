@@ -1197,7 +1197,7 @@ func TestForgetDurableRetryAndManualExplicitRetry(t *testing.T) {
 		if failArch && p.ID == "a1" {
 			return errors.New("temporary archive outage")
 		}
-		return net.post(ctx, p, path, in, out)
+		return laptop.post(ctx, p, path, in, out)
 	}
 	res2, err := laptop.Forget(ctx, "desk", "claude:s2")
 	if err != nil || len(res2.Errors) != 1 || !slices.Equal(res2.Pending, []string{"archive"}) {
@@ -1691,7 +1691,7 @@ func TestForgetTransactionalPendingAndNonArchivePeerPreserved(t *testing.T) {
 			if err != nil || len(pfs) != 2 {
 				t.Errorf("pending_forget_peers before RPCs = %+v (%v), want 2 targets", pfs, err)
 			}
-			err = net.post(c, p, path, in, out)
+			err = laptop.post(c, p, path, in, out)
 			cancel() // cancel right as a1 succeeds, before AckPendingForget and before d1 RPC!
 			return err
 		}
@@ -1708,7 +1708,7 @@ func TestForgetTransactionalPendingAndNonArchivePeerPreserved(t *testing.T) {
 	if err != nil || len(pfs) != 1 || pfs[0].Peer != "d1" || pfs[0].Key != "claude:midcancel" {
 		t.Fatalf("PendingForgets after mid-RPC cancel = %+v (%v), want only d1", pfs, err)
 	}
-	laptop.Post = net.post
+	laptop.Post = laptop.post
 	laptop.Round(ctx)
 	if _, _, _, ok, _ := desk.Store.LookupAny(ctx, "d1", "claude:midcancel"); ok {
 		t.Fatal("desk was not purged on Round after mid-RPC cancel")

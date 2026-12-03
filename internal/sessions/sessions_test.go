@@ -1,7 +1,9 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Hebi8/hebi8XC/internal/link"
 )
 
 var ctx = context.Background()
@@ -106,6 +110,7 @@ type machine struct {
 	src      *memSource
 	net      *network
 	dir      string
+	pub      ed25519.PublicKey
 	online   bool
 	protocol int // the protocol version this machine speaks
 }
@@ -124,7 +129,11 @@ func newNetwork(t *testing.T) *network {
 
 func (n *network) machine(id, name string) *machine {
 	n.t.Helper()
-	m := &machine{t: n.t, src: newSource(), net: n, dir: n.t.TempDir(), online: true, protocol: 1}
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	m := &machine{t: n.t, src: newSource(), net: n, dir: n.t.TempDir(), pub: pub, online: true, protocol: 1}
 	n.machines[id] = m
 	m.open(id, name)
 	return m
@@ -139,16 +148,34 @@ func (m *machine) open(id, name string) {
 	}
 	m.t.Cleanup(func() { store.Close() })
 	m.Service = &Service{
-		Self:     Peer{ID: id, Name: name},
-		Protocol: m.protocol,
-		Store:    store,
-		Source:   m.src,
-		Peers:    func() []Peer { return m.net.peersOf(id) },
-		Fetch:    m.net.fetch,
-		Post:     m.net.post,
-		Now:      func() time.Time { return m.net.now },
-		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Self:      Peer{ID: id, Name: name},
+		Protocol:  m.protocol,
+		Store:     store,
+		Source:    m.src,
+		Peers:     func() []Peer { return m.net.peersOf(id) },
+		PeerByKey: func(key ed25519.PublicKey) (Peer, bool) { return m.net.peerByKey(id, key) },
+		Fetch:     m.fetch,
+		Post:      m.post,
+		Now:       func() time.Time { return m.net.now },
+		Log:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+}
+
+func (m *machine) fetch(ctx context.Context, p Peer, path string, out any) error {
+	return m.net.fetchAs(m.Self.ID, ctx, p, path, out)
+}
+
+func (m *machine) post(ctx context.Context, p Peer, path string, in, out any) error {
+	return m.net.postAs(m.Self.ID, ctx, p, path, in, out)
+}
+
+func (n *network) peerByKey(selfID string, key ed25519.PublicKey) (Peer, bool) {
+	for id, m := range n.machines {
+		if id != selfID && len(m.pub) > 0 && m.pub.Equal(key) {
+			return Peer{ID: id, Name: m.Self.Name, Online: m.online, Addr: id, Protocol: m.protocol, Archive: m.Archive}, true
+		}
+	}
+	return Peer{}, false
 }
 
 func (n *network) peersOf(id string) []Peer {
@@ -164,6 +191,10 @@ func (n *network) peersOf(id string) []Peer {
 var errOffline = errors.New("connection refused")
 
 func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error {
+	return n.fetchAs("", ctx, p, path, out)
+}
+
+func (n *network) fetchAs(callerID string, ctx context.Context, p Peer, path string, out any) error {
 	n.requests = append(n.requests, path)
 	if n.before != nil {
 		n.before(path)
@@ -175,6 +206,9 @@ func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error
 	u, err := url.Parse(path)
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(u.Path, "/v1/archive/push/") {
+		return n.servePeerHTTP(callerID, ctx, m, http.MethodGet, path, nil, out)
 	}
 	q := u.Query()
 	after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
@@ -217,6 +251,10 @@ func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error
 }
 
 func (n *network) post(ctx context.Context, p Peer, path string, in, out any) error {
+	return n.postAs("", ctx, p, path, in, out)
+}
+
+func (n *network) postAs(callerID string, ctx context.Context, p Peer, path string, in, out any) error {
 	n.requests = append(n.requests, "POST "+path)
 	if n.before != nil {
 		n.before("POST " + path)
@@ -228,6 +266,9 @@ func (n *network) post(ctx context.Context, p Peer, path string, in, out any) er
 	u, err := url.Parse(path)
 	if err != nil {
 		return err
+	}
+	if strings.HasPrefix(u.Path, "/v1/archive/push/") {
+		return n.servePeerHTTP(callerID, ctx, m, http.MethodPost, path, in, out)
 	}
 	q := u.Query()
 	var answer any
@@ -247,6 +288,32 @@ func (n *network) post(ctx context.Context, p Peer, path string, in, out any) er
 		return err
 	}
 	return json.Unmarshal(raw, out)
+}
+
+func (n *network) servePeerHTTP(callerID string, ctx context.Context, target *machine, method, path string, in, out any) error {
+	mux := http.NewServeMux()
+	target.PeerRoutes(mux)
+	var body io.Reader
+	if in != nil {
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		if len(raw) > link.MaxPushMessage {
+			return &link.StatusError{Status: http.StatusRequestEntityTooLarge, Message: "request body too large"}
+		}
+		body = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, body).WithContext(ctx)
+	if caller := n.machines[callerID]; caller != nil && len(caller.pub) > 0 {
+		req = req.WithContext(link.WithPeerKey(req.Context(), caller.pub))
+	}
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		return &link.StatusError{Status: w.Code, Message: strings.TrimSpace(w.Body.String())}
+	}
+	return json.Unmarshal(w.Body.Bytes(), out)
 }
 
 // sync lets every machine that is online look at its own sessions, and

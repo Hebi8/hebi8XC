@@ -43,6 +43,11 @@ var ErrRejected = errors.New("peer is trusted but refused this node")
 // MaxMessage bounds the JSON body of a request or reply between nodes.
 const MaxMessage = 64 << 10
 
+// MaxPushMessage bounds the JSON request body of outbound archive push calls
+// (/v1/archive/push/...), which carry up to a PageBudget of feed entries or
+// messages.
+const MaxPushMessage = 2 << 20
+
 // tlsConfig serves both directions: a server ignores InsecureSkipVerify and a
 // client ignores ClientAuth.
 func (a *Auth) tlsConfig() (*tls.Config, error) {

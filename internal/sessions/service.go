@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,9 @@ type Service struct {
 	Refresh func(ctx context.Context) (string, error)
 	// Peers lists the other nodes.
 	Peers func() []Peer
+	// PeerByKey resolves the mTLS-verified Ed25519 public key of a calling peer
+	// to its compatible Peer record.
+	PeerByKey func(ed25519.PublicKey) (Peer, bool)
 	// Fetch gets path from the peer at addr and decodes the JSON answer
 	// into out. It fails if the node that answers is not the peer.
 	Fetch func(ctx context.Context, peer Peer, path string, out any) error
@@ -62,14 +66,16 @@ type Service struct {
 	Now               func() time.Time
 	Log               *slog.Logger
 
-	mu        sync.Mutex
-	unshared  string // why the sessions of this machine are not shared; "" if they are
-	refreshed time.Time
-	said      map[string]string // last message logged per subject
-	pulling   sync.Mutex        // one feed is read at a time
-	evictMu   sync.Mutex        // serialize copy eviction passes
-	copying   map[[2]string]*copyLock
-	probed    map[[2]string]int64 // session revision last probed without newer structure
+	mu         sync.Mutex
+	unshared   string // why the sessions of this machine are not shared; "" if they are
+	refreshed  time.Time
+	said       map[string]string // last message logged per subject
+	pulling    sync.Mutex        // one feed is read at a time
+	evictMu    sync.Mutex        // serialize copy eviction passes
+	copying    map[[2]string]*copyLock
+	probed     map[[2]string]int64     // session revision last probed without newer structure
+	pushDrafts map[[2]string]pushDraft // in-flight multi-page archive push copies
+	pushMore   bool                    // last Round left more archive push work pending
 }
 
 // copyLock coordinates readers, copy writers, and LRU evictors for one
@@ -223,6 +229,22 @@ func (s *Service) Round(ctx context.Context) {
 			s.say(slog.LevelInfo, "pull "+p.ID, "")
 		}
 	}
+	pushMore := false
+	if s.Source != nil && s.localNote() == "" && s.Post != nil {
+		for _, p := range s.archivePeers(peers, s.Self.ID) {
+			if ctx.Err() != nil {
+				break
+			}
+			more, err := s.PushArchive(ctx, p)
+			if err != nil {
+				s.say(slog.LevelWarn, "push "+p.ID, fmt.Sprintf("archive push to %s failed: %v", p.Name, err))
+			} else {
+				s.say(slog.LevelInfo, "push "+p.ID, "")
+				pushMore = pushMore || more
+			}
+		}
+	}
+	s.setPushMore(pushMore)
 	if s.Archive {
 		s.mirror(ctx)
 		return
@@ -1022,6 +1044,7 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 	if err != nil {
 		return Cached{}, err
 	}
+	s.deletePushDraft([2]string{p.ID, key})
 	gen, err := s.Store.NewCopy(ctx, p.ID, key)
 	if err != nil {
 		return Cached{}, err

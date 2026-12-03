@@ -240,6 +240,7 @@ func (s *Service) PullArchive(ctx context.Context, p Peer) error {
 // fetchCopyFromArchive downloads a session's messages from an archive peer into
 // the local store. Caller must hold lockCopy(targetNode, key).
 func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, targetNode, key, targetEpoch string, have Cached, cached bool) (made Cached, archiveStale bool, err error) {
+	s.deletePushDraft([2]string{targetNode, key})
 	gen, err := s.Store.NewCopy(ctx, targetNode, key)
 	if err != nil {
 		return Cached{}, false, err
@@ -356,6 +357,7 @@ func (s *Service) ForgetLocal(ctx context.Context, node, key string) error {
 		return ErrNotFound
 	}
 	defer s.lockCopy(node, key)()
+	s.deletePushDraft([2]string{node, key})
 	return s.Store.Forget(ctx, s.Self.ID, node, key, s.Archive)
 }
 
@@ -454,6 +456,7 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 	}
 
 	unlock := s.lockCopy(n.ID, key)
+	s.deletePushDraft([2]string{n.ID, key})
 	err = s.Store.forget(ctx, s.Self.ID, n.ID, key, s.Archive, s.Post != nil, targets)
 	unlock()
 	if err != nil {

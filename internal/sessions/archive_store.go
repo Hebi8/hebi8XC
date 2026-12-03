@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Additive tables for Stage 1 archive mirroring, retention (gone), explicit
@@ -1446,4 +1447,134 @@ func estimateCopyBytes(ctx context.Context, tx *sql.Tx, node, key string, gen in
 		                    length(CAST(calls AS blob)) + length(CAST(usage AS blob)) + 64), 0)
 		FROM messages WHERE node = ? AND key = ? AND gen = ?`, node, key, gen).Scan(&n)
 	return n, err
+}
+
+// MaxRev returns the highest feed revision on record for node, or 0 if none.
+func (s *Store) MaxRev(ctx context.Context, node string) (int64, error) {
+	var rev int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev), 0) FROM sessions WHERE node = ?`, node).Scan(&rev)
+	return rev, err
+}
+
+type pushCandidateRow struct {
+	Key            string
+	Rev            int64
+	CopyEpoch      string
+	NodeEpoch      string
+	HasCopy        bool
+	CopyRev        int64
+	Format         int
+	StructureLevel *int
+}
+
+// PushState reads the archive's feed progress and unmirrored/stale/probe-due
+// candidate sessions for node from one consistent read transaction, ordered
+// newest updated_at first.
+func (s *Store) PushState(ctx context.Context, node string) (feed Feed, rows []pushCandidateRow, err error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Feed{}, nil, err
+	}
+	defer tx.Rollback()
+
+	var synced int64
+	err = tx.QueryRowContext(ctx, `SELECT name, epoch, cursor, synced_at FROM nodes WHERE node = ?`, node).
+		Scan(&feed.Name, &feed.Epoch, &feed.Cursor, &synced)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Feed{}, nil, err
+	}
+	if synced > 0 {
+		feed.SyncedAt = time.UnixMilli(synced)
+	}
+
+	qrows, err := tx.QueryContext(ctx, `
+		SELECT s.key, s.rev,
+		       COALESCE(ss.copy_epoch, ''),
+		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')),
+		       CASE WHEN c.node IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE(c.rev, 0),
+		       COALESCE(c.format, 0),
+		       cs.level
+		FROM sessions s
+		LEFT JOIN content c ON c.node = s.node AND c.key = s.key
+		LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
+		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		LEFT JOIN nodes n ON n.node = s.node
+		WHERE s.node = ? AND s.deleted = 0
+		  AND COALESCE(ss.gone, 0) = 0 AND COALESCE(ss.purged, 0) = 0
+		  AND (
+		    c.node IS NULL
+		    OR c.rev < s.rev
+		    OR c.format < 1
+		    OR cs.level IS NULL
+		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
+		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
+		  )
+		ORDER BY s.updated_at DESC, s.key ASC`, node)
+	if err != nil {
+		return Feed{}, nil, err
+	}
+	defer qrows.Close()
+	for qrows.Next() {
+		var r pushCandidateRow
+		if err := qrows.Scan(&r.Key, &r.Rev, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+			return Feed{}, nil, err
+		}
+		rows = append(rows, r)
+	}
+	if err := qrows.Err(); err != nil {
+		return Feed{}, nil, err
+	}
+	return feed, rows, nil
+}
+
+// isLiveInEpoch reports whether (node, key) is currently a live, non-gone,
+// non-purged session belonging to epoch on record.
+func (s *Store) isLiveInEpoch(ctx context.Context, node, key, epoch string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sessions s
+		JOIN nodes n ON n.node = s.node
+		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		WHERE s.node = ? AND s.key = ? AND s.deleted = 0
+		  AND COALESCE(ss.purged, 0) = 0
+		  AND COALESCE(ss.gone, 0) = 0
+		  AND COALESCE(NULLIF(ss.node_epoch, ''), n.epoch) = ?`,
+		node, key, epoch).Scan(&count)
+	return count > 0, err
+}
+
+// stagedCopyValid reports whether the committed generation for (node, key) is
+// still gen-1 and the previously written message lastID for staged generation
+// gen is still intact.
+func (s *Store) stagedCopyValid(ctx context.Context, node, key string, gen, lastID int64) (bool, error) {
+	var inUse int64
+	err := s.db.QueryRowContext(ctx, `SELECT gen FROM content WHERE node = ? AND key = ?`, node, key).Scan(&inUse)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if inUse != gen-1 {
+		return false, nil
+	}
+	if lastID > 0 {
+		var exists bool
+		err = s.db.QueryRowContext(ctx, `
+			SELECT EXISTS(SELECT 1 FROM messages WHERE node = ? AND key = ? AND gen = ? AND id = ?)`,
+			node, key, gen, lastID).Scan(&exists)
+		if err != nil || !exists {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// DropStagedCopy deletes staged messages for gen only if gen is not the active
+// generation in content.
+func (s *Store) DropStagedCopy(ctx context.Context, node, key string, gen int64) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM messages
+		WHERE node = ? AND key = ? AND gen = ?
+		  AND NOT EXISTS (SELECT 1 FROM content c WHERE c.node = messages.node AND c.key = messages.key AND c.gen = messages.gen)`,
+		node, key, gen)
+	return err
 }
