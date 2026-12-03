@@ -160,8 +160,7 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
-// Epoch names this store's feed. A node whose store was lost starts a new
-// feed with a new epoch, and its peers read it from the beginning.
+// Epoch names this store's identity for local export and archive feeds.
 func (s *Store) Epoch() (string, error) {
 	var epoch string
 	err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'epoch'`).Scan(&epoch)
@@ -174,6 +173,45 @@ func (s *Store) Epoch() (string, error) {
 		_, err = s.db.Exec(`INSERT INTO meta(k, v) VALUES ('epoch', ?)`, epoch)
 	}
 	return epoch, err
+}
+
+// FeedEpoch names this store's session feed for peers. It falls back to
+// meta["epoch"] until RotateFeedEpoch writes an additive meta["feed_epoch"]
+// (e.g. after restoring an older sessions.db backup), leaving meta["epoch"]
+// untouched for local export and rollback compatibility.
+func (s *Store) FeedEpoch() (string, error) {
+	var epoch string
+	err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'feed_epoch'`).Scan(&epoch)
+	if err == nil && epoch != "" {
+		return epoch, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	return s.Epoch()
+}
+
+// RotateFeedEpoch writes a fresh random meta["feed_epoch"] distinct from the
+// current FeedEpoch without touching meta["epoch"].
+func (s *Store) RotateFeedEpoch(ctx context.Context) (string, error) {
+	cur, err := s.FeedEpoch()
+	if err != nil {
+		return "", err
+	}
+	for {
+		raw := make([]byte, 8)
+		if _, err := rand.Read(raw); err != nil {
+			return "", err
+		}
+		next := hex.EncodeToString(raw)
+		if next == cur {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `INSERT OR REPLACE INTO meta(k, v) VALUES ('feed_epoch', ?)`, next); err != nil {
+			return "", err
+		}
+		return next, nil
+	}
 }
 
 // fingerprint covers everything about a session that a peer may
@@ -411,10 +449,10 @@ var ErrFull = errors.New("the node lists more sessions than are kept")
 // started a new feed; everything known about the old one is dropped first.
 // done says the page was the last one, so the copy is complete as of now.
 func (s *Store) ApplyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done bool) error {
-	return s.applyRemote(ctx, node, name, epoch, page, cursor, done, false, false)
+	return s.applyRemote(ctx, node, name, epoch, page, cursor, done, false)
 }
 
-func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done, archive, forceReset bool) error {
+func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done, archive bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -427,9 +465,9 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	reset := have != epoch || forceReset
-	// While an archive node is receiving a new or reset epoch across multiple
-	// pages (synced_at == 0 until done), hold back archive_rev for live and
+	reset := have != epoch
+	// While an archive node is receiving a new epoch across multiple pages
+	// (synced_at == 0 until done), hold back archive_rev for live and
 	// unmirrored tombstone rows and flush them atomically once done == true so
 	// downstream light nodes never read early pages with a zero/stale
 	// OriginSyncedAt and permanently skip them.

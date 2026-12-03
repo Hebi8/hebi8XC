@@ -1,12 +1,14 @@
 package sessions
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"time"
 
@@ -15,12 +17,12 @@ import (
 
 const (
 	pushDraftTTL  = 10 * time.Minute
-	maxPushDrafts = 256
 	maxPushResets = 8
 )
 
-// Variables so deterministic tests can exercise batching and pacing bounds.
+// Variables so deterministic tests can exercise batching, draft cap, and pacing bounds.
 var (
+	maxPushDrafts          = 256
 	maxPushBatch           = 64
 	maxPushPerRound        = 50
 	maxPushBatchesPerRound = 4
@@ -30,11 +32,6 @@ var (
 type pushCursor struct {
 	UpdatedAt int64  `json:"updated_at"`
 	Key       string `json:"key"`
-}
-
-type pushCursorEntry struct {
-	cursor  pushCursor
-	savedAt time.Time
 }
 
 func cursorAfter(a, b pushCursor) bool {
@@ -68,7 +65,6 @@ type pushStateReply struct {
 type pushSessionsRequest struct {
 	Epoch   string   `json:"epoch"`
 	After   int64    `json:"after"`
-	Reset   bool     `json:"reset,omitempty"`
 	Changes []Change `json:"changes"`
 	More    bool     `json:"more"`
 }
@@ -98,6 +94,8 @@ type pushMessagesReply struct {
 	AlreadyFresh bool  `json:"already_fresh,omitempty"`
 }
 
+// pushDraft is immutable once stored in s.pushDrafts so pointer identity
+// prevents ABA races during two-phase TTL/cap sweeps.
 type pushDraft struct {
 	gen          int64
 	page         int
@@ -111,9 +109,9 @@ type pushDraft struct {
 	updatedAt    time.Time
 }
 
-type expiredDraft struct {
-	key [2]string
-	gen int64
+type draftCand struct {
+	key   [2]string
+	draft *pushDraft
 }
 
 type pushBadRequestError struct {
@@ -151,25 +149,21 @@ func (s *Service) setPushMore(more bool) {
 }
 
 func (s *Service) getPushCursor(peerID string) *pushCursor {
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entry, ok := s.pushCursors[peerID]
-	if !ok || now.Sub(entry.savedAt) >= Interval {
-		delete(s.pushCursors, peerID)
+	c, ok := s.pushCursors[peerID]
+	if !ok {
 		return nil
 	}
-	c := entry.cursor
 	return &c
 }
 
 func (s *Service) setPushCursor(peerID string, c pushCursor) {
-	now := s.now()
 	s.mu.Lock()
 	if s.pushCursors == nil {
-		s.pushCursors = make(map[string]pushCursorEntry)
+		s.pushCursors = make(map[string]pushCursor)
 	}
-	s.pushCursors[peerID] = pushCursorEntry{cursor: c, savedAt: now}
+	s.pushCursors[peerID] = c
 	s.mu.Unlock()
 }
 
@@ -201,100 +195,147 @@ func (s *Service) updatePushProbed(node, key string, rev int64, format int, leve
 	}
 }
 
-func (s *Service) sweepPushDraftsLocked(now time.Time) []expiredDraft {
-	var expired []expiredDraft
-	for k, d := range s.pushDrafts {
-		if now.Sub(d.updatedAt) > pushDraftTTL {
-			delete(s.pushDrafts, k)
-			expired = append(expired, expiredDraft{key: k, gen: d.gen})
-		}
-	}
-	return expired
+func (s *Service) sweepExpiredPushDrafts(ctx context.Context) {
+	s.sweepPushDrafts(ctx, [2]string{})
 }
 
-// dropDrafts removes uncommitted staged message rows for expired or evicted
-// drafts. When the caller already holds lockCopy for heldKey, that key is
-// dropped directly; all other keys use non-blocking tryLockEvict so active
-// writers and readers are never disturbed.
-func (s *Service) dropDrafts(ctx context.Context, heldKey [2]string, drafts []expiredDraft) {
-	if len(drafts) == 0 || s.Store == nil {
+// sweepPushDrafts performs a two-phase sweep of TTL-expired drafts:
+//  1. Collect expired draft candidates under s.mu without removing them yet.
+//  2. For each candidate, acquire tryLockEvict (unless caller already holds
+//     lockCopy for heldKey), re-verify under s.mu that the exact same draft
+//     pointer is still present and expired, delete it, and drop its staged
+//     SQLite rows while holding the lock. Busy keys stay in s.pushDrafts so a
+//     later sweep (or NewCopy) cleans them up.
+func (s *Service) sweepPushDrafts(ctx context.Context, heldKey [2]string) {
+	now := s.now()
+	s.mu.Lock()
+	var cands []draftCand
+	for k, d := range s.pushDrafts {
+		if now.Sub(d.updatedAt) > pushDraftTTL {
+			cands = append(cands, draftCand{key: k, draft: d})
+		}
+	}
+	s.mu.Unlock()
+	if len(cands) == 0 {
 		return
 	}
 	dropCtx := context.WithoutCancel(ctx)
-	for _, d := range drafts {
-		if heldKey[0] != "" && d.key == heldKey {
-			_ = s.Store.DropStagedCopy(dropCtx, d.key[0], d.key[1], d.gen)
-			continue
+	for _, c := range cands {
+		var unlock func()
+		if heldKey[0] == "" || c.key != heldKey {
+			var ok bool
+			unlock, ok = s.tryLockEvict(c.key[0], c.key[1])
+			if !ok {
+				continue
+			}
 		}
-		unlock, ok := s.tryLockEvict(d.key[0], d.key[1])
-		if !ok {
-			continue
+		s.mu.Lock()
+		cur := s.pushDrafts[c.key]
+		drop := cur == c.draft && now.Sub(cur.updatedAt) > pushDraftTTL
+		if drop {
+			delete(s.pushDrafts, c.key)
 		}
-		_ = s.Store.DropStagedCopy(dropCtx, d.key[0], d.key[1], d.gen)
-		unlock()
+		s.mu.Unlock()
+		if drop && s.Store != nil {
+			_ = s.Store.DropStagedCopy(dropCtx, c.key[0], c.key[1], c.draft.gen)
+		}
+		if unlock != nil {
+			unlock()
+		}
 	}
-}
-
-func (s *Service) sweepExpiredPushDrafts(ctx context.Context) {
-	now := s.now()
-	s.mu.Lock()
-	expired := s.sweepPushDraftsLocked(now)
-	s.mu.Unlock()
-	s.dropDrafts(ctx, [2]string{}, expired)
 }
 
 // hasActivePushDraft reports whether a non-expired multi-page push draft is
 // staged for (node, key). Caller must hold lockCopy(node, key).
 func (s *Service) hasActivePushDraft(ctx context.Context, node, key string) bool {
 	k := [2]string{node, key}
+	s.sweepPushDrafts(ctx, k)
 	now := s.now()
 	s.mu.Lock()
-	expired := s.sweepPushDraftsLocked(now)
-	_, ok := s.pushDrafts[k]
+	d, ok := s.pushDrafts[k]
+	active := ok && now.Sub(d.updatedAt) <= pushDraftTTL
 	s.mu.Unlock()
-	s.dropDrafts(ctx, k, expired)
-	return ok
+	return active
 }
 
 func (s *Service) getPushDraft(ctx context.Context, k [2]string) (pushDraft, bool) {
+	s.sweepPushDrafts(ctx, k)
 	now := s.now()
 	s.mu.Lock()
-	expired := s.sweepPushDraftsLocked(now)
-	d, ok := s.pushDrafts[k]
-	if ok {
-		d.level = cloneIntPtr(d.level)
+	defer s.mu.Unlock()
+	dp, ok := s.pushDrafts[k]
+	if !ok || now.Sub(dp.updatedAt) > pushDraftTTL {
+		return pushDraft{}, false
 	}
-	s.mu.Unlock()
-	s.dropDrafts(ctx, k, expired)
-	return d, ok
+	d := *dp
+	d.level = cloneIntPtr(d.level)
+	return d, true
 }
 
+// savePushDraft stores d for k (caller must hold lockCopy(k[0], k[1])),
+// sweeping expired drafts and safely cap-evicting oldest idle drafts using
+// the same two-phase tryLockEvict protocol.
 func (s *Service) savePushDraft(ctx context.Context, k [2]string, d pushDraft) {
-	now := s.now()
+	s.sweepPushDrafts(ctx, k)
+
 	s.mu.Lock()
-	if s.pushDrafts == nil {
-		s.pushDrafts = make(map[[2]string]pushDraft)
-	}
-	removed := s.sweepPushDraftsLocked(now)
-	if _, exists := s.pushDrafts[k]; !exists {
-		for len(s.pushDrafts) >= maxPushDrafts {
-			var oldestKey [2]string
-			var oldestTime time.Time
-			var oldestGen int64
-			first := true
-			for dk, dv := range s.pushDrafts {
-				if first || dv.updatedAt.Before(oldestTime) {
-					oldestKey, oldestTime, oldestGen, first = dk, dv.updatedAt, dv.gen, false
-				}
+	var evict []draftCand
+	if _, exists := s.pushDrafts[k]; !exists && len(s.pushDrafts) >= maxPushDrafts {
+		evict = make([]draftCand, 0, len(s.pushDrafts))
+		for dk, dv := range s.pushDrafts {
+			if dk != k {
+				evict = append(evict, draftCand{key: dk, draft: dv})
 			}
-			delete(s.pushDrafts, oldestKey)
-			removed = append(removed, expiredDraft{key: oldestKey, gen: oldestGen})
 		}
 	}
-	d.level = cloneIntPtr(d.level)
-	s.pushDrafts[k] = d
 	s.mu.Unlock()
-	s.dropDrafts(ctx, k, removed)
+
+	if len(evict) > 0 {
+		slices.SortFunc(evict, func(a, b draftCand) int {
+			if a.draft.updatedAt.Before(b.draft.updatedAt) {
+				return -1
+			}
+			if a.draft.updatedAt.After(b.draft.updatedAt) {
+				return 1
+			}
+			if c := cmp.Compare(a.key[0], b.key[0]); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.key[1], b.key[1])
+		})
+		dropCtx := context.WithoutCancel(ctx)
+		for _, c := range evict {
+			s.mu.Lock()
+			need := len(s.pushDrafts) >= maxPushDrafts
+			s.mu.Unlock()
+			if !need {
+				break
+			}
+			unlock, ok := s.tryLockEvict(c.key[0], c.key[1])
+			if !ok {
+				continue
+			}
+			s.mu.Lock()
+			drop := len(s.pushDrafts) >= maxPushDrafts && s.pushDrafts[c.key] == c.draft
+			if drop {
+				delete(s.pushDrafts, c.key)
+			}
+			s.mu.Unlock()
+			if drop && s.Store != nil {
+				_ = s.Store.DropStagedCopy(dropCtx, c.key[0], c.key[1], c.draft.gen)
+			}
+			unlock()
+		}
+	}
+
+	d.level = cloneIntPtr(d.level)
+	cp := d
+	s.mu.Lock()
+	if s.pushDrafts == nil {
+		s.pushDrafts = make(map[[2]string]*pushDraft)
+	}
+	s.pushDrafts[k] = &cp
+	s.mu.Unlock()
 }
 
 // discardPushDraft abandons any unfinished draft for k and drops its staged
@@ -306,8 +347,8 @@ func (s *Service) discardPushDraft(ctx context.Context, k [2]string) {
 		delete(s.pushDrafts, k)
 	}
 	s.mu.Unlock()
-	if ok {
-		s.dropDrafts(ctx, k, []expiredDraft{{key: k, gen: d.gen}})
+	if ok && s.Store != nil {
+		_ = s.Store.DropStagedCopy(context.WithoutCancel(ctx), k[0], k[1], d.gen)
 	}
 }
 
@@ -407,7 +448,7 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushSessionsReply{}, pushBadRequestError{"invalid caller"}
 	}
-	if req.Epoch == "" || req.After < 0 || len(req.Changes) > MaxPage || (req.Reset && req.After != 0) {
+	if req.Epoch == "" || req.After < 0 || len(req.Changes) > MaxPage {
 		return pushSessionsReply{}, pushBadRequestError{"the request is not a valid page of a session feed"}
 	}
 	next := req.After
@@ -428,12 +469,11 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	if err != nil {
 		return pushSessionsReply{}, err
 	}
-	forceReset := false
 	if req.Epoch != feed.Epoch {
 		s.deletePushDraftsForNode(caller.ID)
 		if req.After != 0 {
 			if feed.Cursor != 0 || feed.Epoch != "" {
-				if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, nil, 0, false, true, false); err != nil {
+				if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, nil, 0, false, true); err != nil {
 					return pushSessionsReply{}, err
 				}
 				if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
@@ -443,15 +483,12 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 			}
 			return pushSessionsReply{Epoch: feed.Epoch, Cursor: 0, Reset: true}, nil
 		}
-	} else if req.Reset {
-		s.deletePushDraftsForNode(caller.ID)
-		forceReset = true
 	} else if req.After != feed.Cursor {
 		return pushSessionsReply{Epoch: feed.Epoch, Cursor: feed.Cursor, Reset: true}, nil
 	}
 
 	done := !req.More || len(req.Changes) == 0
-	if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, req.Changes, next, done, true, forceReset); err != nil {
+	if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, req.Changes, next, done, true); err != nil {
 		return pushSessionsReply{}, err
 	}
 	if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
@@ -581,6 +618,14 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		}
 		return pushMessagesReply{}, ErrFeedChanged
 	}
+	// Every source determines More via lookahead, so an empty continuation page
+	// means the session vanished or truncated on origin mid-push; abort instead
+	// of committing a truncated copy.
+	if len(req.Messages) == 0 {
+		s.deletePushDraft(draftKey)
+		s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		return pushMessagesReply{}, ErrFeedChanged
+	}
 	live, _, err := s.Store.liveInEpoch(ctx, caller.ID, req.Key, draft.epoch)
 	if err != nil {
 		return pushMessagesReply{}, err
@@ -634,10 +679,10 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		level = &v
 	}
 
-	done := !req.More || len(req.Messages) == 0 || cutAtMax || req.Page == maxCopyPages-1
+	done := !req.More || cutAtMax || req.Page == maxCopyPages-1
 	if done {
 		s.deletePushDraft(draftKey)
-		complete := !cutAtMax && (!req.More || len(req.Messages) == 0)
+		complete := !cutAtMax && !req.More
 		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, draft.gen, draft.rev, complete, format, level, writtenBytes, false); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
@@ -671,7 +716,7 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 	if s.Source == nil || s.Post == nil {
 		return false, nil
 	}
-	localEpoch, err := s.Store.Epoch()
+	localEpoch, err := s.Store.FeedEpoch()
 	if err != nil {
 		return false, err
 	}
@@ -690,19 +735,25 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 		return false, err
 	}
 
+	// If Archive holds the same feed epoch with a cursor higher than our local
+	// max revision, this node's sessions.db regressed (e.g. restored from an
+	// older backup). Rotate additive meta["feed_epoch"] (leaving meta["epoch"]
+	// untouched for local export) so Archive and downstream light nodes perform
+	// a clean cross-epoch transition without same-epoch revision collisions.
+	if state.Epoch == localEpoch && localMaxRev < state.Cursor {
+		rotated, err := s.Store.RotateFeedEpoch(ctx)
+		if err != nil {
+			return false, err
+		}
+		localEpoch = rotated
+	}
+
 	feedPushed := false
-	needReset := state.Epoch == localEpoch && localMaxRev < state.Cursor
-	needFeed := state.Epoch != localEpoch || !state.Synced || state.Cursor < localMaxRev || needReset
+	needFeed := state.Epoch != localEpoch || !state.Synced || state.Cursor < localMaxRev
 	if needFeed {
 		cursor := state.Cursor
-		sendReset := false
 		if state.Epoch != localEpoch {
 			cursor = 0
-			cur = nil
-			s.clearPushCursor(p.ID)
-		} else if needReset {
-			cursor = 0
-			sendReset = true
 			cur = nil
 			s.clearPushCursor(p.ID)
 		}
@@ -723,11 +774,9 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 			req := pushSessionsRequest{
 				Epoch:   pg.Epoch,
 				After:   cursor,
-				Reset:   sendReset,
 				Changes: pg.Changes,
 				More:    pg.More,
 			}
-			sendReset = false
 			var rep pushSessionsReply
 			if err := s.Post(ctx, p, "/v1/archive/push/sessions", req, &rep); err != nil {
 				if isPushUnsupported(err) {

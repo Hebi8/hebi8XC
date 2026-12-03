@@ -776,7 +776,7 @@ func purgeLocalInTx(ctx context.Context, tx *sql.Tx, self, key string) error {
 		}
 	}
 	var selfEpoch string
-	if err := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'epoch'`).Scan(&selfEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'feed_epoch'), (SELECT v FROM meta WHERE k = 'epoch'), '')`).Scan(&selfEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	var alreadyPurged bool

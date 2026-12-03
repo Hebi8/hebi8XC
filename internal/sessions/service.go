@@ -73,10 +73,10 @@ type Service struct {
 	pulling     sync.Mutex        // one feed is read at a time
 	evictMu     sync.Mutex        // serialize copy eviction passes
 	copying     map[[2]string]*copyLock
-	probed      map[[2]string]int64        // session revision last probed without newer structure
-	pushDrafts  map[[2]string]pushDraft    // in-flight multi-page archive push copies
-	pushCursors map[string]pushCursorEntry // per-archive continuation cursor for candidate pagination
-	pushMore    bool                       // last Round left more archive push work pending
+	probed      map[[2]string]int64      // session revision last probed without newer structure
+	pushDrafts  map[[2]string]*pushDraft // in-flight multi-page archive push copies
+	pushCursors map[string]pushCursor    // per-archive continuation cursor for candidate pagination
+	pushMore    bool                     // last Round left more archive push work pending
 }
 
 // copyLock coordinates readers, copy writers, and LRU evictors for one
@@ -452,7 +452,7 @@ func limitParam(text string, fallback int) int {
 // LocalChanges answers a peer that reads this node's feed: the entries
 // above revision after.
 func (s *Service) LocalChanges(ctx context.Context, after int64, limit int) (changesPage, error) {
-	epoch, err := s.Store.Epoch()
+	epoch, err := s.Store.FeedEpoch()
 	if err != nil {
 		return changesPage{}, err
 	}
@@ -473,7 +473,7 @@ func (s *Service) LocalMessages(ctx context.Context, key string, after int64, li
 	if s.Source == nil {
 		return messagesPage{}, ErrNotFound
 	}
-	epoch, err := s.Store.Epoch()
+	epoch, err := s.Store.FeedEpoch()
 	if err != nil {
 		return messagesPage{}, err
 	}
@@ -525,7 +525,7 @@ func (s *Service) Pull(ctx context.Context, p Peer) error {
 			// does not apply. applyRemote handles the reset; start over from 0.
 			if cursor != 0 {
 				cursor, epoch = 0, pg.Epoch
-				if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, nil, 0, false, s.Archive, false); err != nil {
+				if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, nil, 0, false, s.Archive); err != nil {
 					return err
 				}
 				continue
@@ -541,7 +541,7 @@ func (s *Service) Pull(ctx context.Context, p Peer) error {
 		}
 		// An answer with nothing in it that promises more would never end.
 		done := !pg.More || len(pg.Changes) == 0
-		if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, pg.Changes, next, done, s.Archive, false); err != nil {
+		if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, pg.Changes, next, done, s.Archive); err != nil {
 			return err
 		}
 		cursor = next
