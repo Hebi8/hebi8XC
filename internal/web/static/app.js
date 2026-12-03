@@ -383,7 +383,7 @@
     const flags = [];
     if (!s.online) flags.push(T.offline);
     if (s.gone) flags.push(T.archivedSession);
-    const who = el('span', flags.length ? 'who has-status' : 'who');
+    const who = el('span', 'who');
     who.append(el('span', s.online ? 'where' : 'where off', s.node || s.node_id));
     if (flags.length) who.append(el('span', s.online ? 'status' : 'status off', ` · ${flags.join(' · ')}`));
     m.append(who);

@@ -741,17 +741,35 @@ func run() int {
 		row(attic), js[string](k, `__t.note()`))
 
 	fmt.Println("# a gone session read from an archive node")
+	if err := c.view(1440, "en-US"); err != nil {
+		k.check("a wide window", false, err)
+	}
 	const archiveReadingNote = "anchor scan stopped at its budget; the returned window is partial"
 	k.c.eval(archivedReading(attic, d.Kept, "studio-laptop-long", archiveReadingNote), nil)
 	k.c.eval(`__t.press('mode-list'); __t.filter(`+q(attic)+`)`, nil)
 	k.await(`document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status') && document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status').textContent.includes('archived')`)
-	k.check("a gone session on a long offline machine name keeps its archived badge unclipped in wide view",
+	k.check("a gone session on a long offline machine name keeps its archived badge unclipped while leaving machine and agent/project visible in wide view",
 		js[bool](k, `(() => {
-			const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status');
-			return Boolean(s) && s.textContent.includes('offline') && s.textContent.includes('archived') &&
-				s.offsetWidth > 0 && s.scrollWidth <= s.clientWidth;
+			const li = document.querySelector('#list > li[data-key=`+q(d.Kept)+`]');
+			const w = li && li.querySelector('.where');
+			const s = li && li.querySelector('.status');
+			const g = li && li.querySelector('.grow');
+			return Boolean(w && s && g) &&
+				s.textContent.includes('offline') && s.textContent.includes('archived') &&
+				s.offsetWidth > 0 && s.scrollWidth <= s.clientWidth &&
+				s.getBoundingClientRect().right <= g.getBoundingClientRect().left &&
+				w.offsetWidth >= 25 && g.offsetWidth >= 30;
 		})()`),
-		js[string](k, `(() => { const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status'); return s ? s.textContent + ' ' + s.scrollWidth + '/' + s.clientWidth + ' ow=' + s.offsetWidth : 'missing'; })()`))
+		js[string](k, `(() => {
+			const li = document.querySelector('#list > li[data-key=`+q(d.Kept)+`]');
+			const m = li && li.querySelector('.m');
+			const w = li && li.querySelector('.where');
+			const s = li && li.querySelector('.status');
+			const g = li && li.querySelector('.grow');
+			const c = li && li.querySelector('.count');
+			const t = li && li.querySelector('.when');
+			return li ? 'm=' + m.clientWidth + ' where=' + (w ? w.offsetWidth : -1) + ' status=' + (s ? s.offsetWidth + '(' + s.scrollWidth + '/' + s.clientWidth + ')' : -1) + ' grow=' + (g ? g.offsetWidth : -1) + ' count=' + (c ? c.offsetWidth : -1) + ' when=' + (t ? t.offsetWidth : -1) : 'missing';
+		})()`))
 	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
 	k.await(`__t.seqs().length === 2 && document.getElementById('meta').textContent.includes('archived')`)
 	k.c.eval(`__t.edit = null`, nil)
