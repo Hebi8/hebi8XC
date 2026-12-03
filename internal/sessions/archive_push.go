@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/link"
@@ -19,27 +21,54 @@ const (
 
 // Variables so deterministic tests can exercise batching and pacing bounds.
 var (
-	maxPushBatch    = 64
-	maxPushPerRound = 50
-	pushRoundBudget = 20 * time.Second
+	maxPushBatch           = 64
+	maxPushPerRound        = 50
+	maxPushBatchesPerRound = 4
+	pushRoundBudget        = 20 * time.Second
 )
 
+type pushCursor struct {
+	UpdatedAt int64  `json:"updated_at"`
+	Key       string `json:"key"`
+}
+
+type pushCursorEntry struct {
+	cursor  pushCursor
+	savedAt time.Time
+}
+
+func cursorAfter(a, b pushCursor) bool {
+	return a.UpdatedAt < b.UpdatedAt || (a.UpdatedAt == b.UpdatedAt && a.Key > b.Key)
+}
+
+func pushStatePath(after *pushCursor) string {
+	if after == nil || after.Key == "" {
+		return "/v1/archive/push/state"
+	}
+	return "/v1/archive/push/state?after_updated_at=" + strconv.FormatInt(after.UpdatedAt, 10) +
+		"&after_key=" + url.QueryEscape(after.Key)
+}
+
 type pushCandidate struct {
-	Key string `json:"key"`
-	Rev int64  `json:"rev"`
+	Key       string `json:"key"`
+	Rev       int64  `json:"rev"`
+	UpdatedAt int64  `json:"updated_at,omitempty"`
 }
 
 type pushStateReply struct {
 	Epoch          string          `json:"epoch"`
 	Cursor         int64           `json:"cursor"`
 	Synced         bool            `json:"synced"`
+	Paged          bool            `json:"paged,omitempty"`
 	Candidates     []pushCandidate `json:"candidates"`
 	MoreCandidates bool            `json:"more_candidates,omitempty"`
+	Next           *pushCursor     `json:"next,omitempty"`
 }
 
 type pushSessionsRequest struct {
 	Epoch   string   `json:"epoch"`
 	After   int64    `json:"after"`
+	Reset   bool     `json:"reset,omitempty"`
 	Changes []Change `json:"changes"`
 	More    bool     `json:"more"`
 }
@@ -63,9 +92,10 @@ type pushMessagesRequest struct {
 }
 
 type pushMessagesReply struct {
-	OK   bool  `json:"ok"`
-	Gen  int64 `json:"gen,omitempty"`
-	Done bool  `json:"done"`
+	OK           bool  `json:"ok"`
+	Gen          int64 `json:"gen,omitempty"`
+	Done         bool  `json:"done"`
+	AlreadyFresh bool  `json:"already_fresh,omitempty"`
 }
 
 type pushDraft struct {
@@ -79,6 +109,11 @@ type pushDraft struct {
 	size         int
 	writtenBytes int64
 	updatedAt    time.Time
+}
+
+type expiredDraft struct {
+	key [2]string
+	gen int64
 }
 
 type pushBadRequestError struct {
@@ -115,6 +150,35 @@ func (s *Service) setPushMore(more bool) {
 	s.mu.Unlock()
 }
 
+func (s *Service) getPushCursor(peerID string) *pushCursor {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.pushCursors[peerID]
+	if !ok || now.Sub(entry.savedAt) >= Interval {
+		delete(s.pushCursors, peerID)
+		return nil
+	}
+	c := entry.cursor
+	return &c
+}
+
+func (s *Service) setPushCursor(peerID string, c pushCursor) {
+	now := s.now()
+	s.mu.Lock()
+	if s.pushCursors == nil {
+		s.pushCursors = make(map[string]pushCursorEntry)
+	}
+	s.pushCursors[peerID] = pushCursorEntry{cursor: c, savedAt: now}
+	s.mu.Unlock()
+}
+
+func (s *Service) clearPushCursor(peerID string) {
+	s.mu.Lock()
+	delete(s.pushCursors, peerID)
+	s.mu.Unlock()
+}
+
 func (s *Service) setProbed(node, key string, rev int64) {
 	s.mu.Lock()
 	if s.probed == nil {
@@ -137,49 +201,114 @@ func (s *Service) updatePushProbed(node, key string, rev int64, format int, leve
 	}
 }
 
-func (s *Service) sweepPushDraftsLocked(now time.Time) {
+func (s *Service) sweepPushDraftsLocked(now time.Time) []expiredDraft {
+	var expired []expiredDraft
 	for k, d := range s.pushDrafts {
 		if now.Sub(d.updatedAt) > pushDraftTTL {
 			delete(s.pushDrafts, k)
+			expired = append(expired, expiredDraft{key: k, gen: d.gen})
 		}
+	}
+	return expired
+}
+
+// dropDrafts removes uncommitted staged message rows for expired or evicted
+// drafts. When the caller already holds lockCopy for heldKey, that key is
+// dropped directly; all other keys use non-blocking tryLockEvict so active
+// writers and readers are never disturbed.
+func (s *Service) dropDrafts(ctx context.Context, heldKey [2]string, drafts []expiredDraft) {
+	if len(drafts) == 0 || s.Store == nil {
+		return
+	}
+	dropCtx := context.WithoutCancel(ctx)
+	for _, d := range drafts {
+		if heldKey[0] != "" && d.key == heldKey {
+			_ = s.Store.DropStagedCopy(dropCtx, d.key[0], d.key[1], d.gen)
+			continue
+		}
+		unlock, ok := s.tryLockEvict(d.key[0], d.key[1])
+		if !ok {
+			continue
+		}
+		_ = s.Store.DropStagedCopy(dropCtx, d.key[0], d.key[1], d.gen)
+		unlock()
 	}
 }
 
-func (s *Service) getPushDraft(k [2]string) (pushDraft, bool) {
+func (s *Service) sweepExpiredPushDrafts(ctx context.Context) {
 	now := s.now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.sweepPushDraftsLocked(now)
+	expired := s.sweepPushDraftsLocked(now)
+	s.mu.Unlock()
+	s.dropDrafts(ctx, [2]string{}, expired)
+}
+
+// hasActivePushDraft reports whether a non-expired multi-page push draft is
+// staged for (node, key). Caller must hold lockCopy(node, key).
+func (s *Service) hasActivePushDraft(ctx context.Context, node, key string) bool {
+	k := [2]string{node, key}
+	now := s.now()
+	s.mu.Lock()
+	expired := s.sweepPushDraftsLocked(now)
+	_, ok := s.pushDrafts[k]
+	s.mu.Unlock()
+	s.dropDrafts(ctx, k, expired)
+	return ok
+}
+
+func (s *Service) getPushDraft(ctx context.Context, k [2]string) (pushDraft, bool) {
+	now := s.now()
+	s.mu.Lock()
+	expired := s.sweepPushDraftsLocked(now)
 	d, ok := s.pushDrafts[k]
 	if ok {
 		d.level = cloneIntPtr(d.level)
 	}
+	s.mu.Unlock()
+	s.dropDrafts(ctx, k, expired)
 	return d, ok
 }
 
-func (s *Service) savePushDraft(k [2]string, d pushDraft) {
+func (s *Service) savePushDraft(ctx context.Context, k [2]string, d pushDraft) {
 	now := s.now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.pushDrafts == nil {
 		s.pushDrafts = make(map[[2]string]pushDraft)
 	}
-	s.sweepPushDraftsLocked(now)
+	removed := s.sweepPushDraftsLocked(now)
 	if _, exists := s.pushDrafts[k]; !exists {
 		for len(s.pushDrafts) >= maxPushDrafts {
 			var oldestKey [2]string
 			var oldestTime time.Time
+			var oldestGen int64
 			first := true
 			for dk, dv := range s.pushDrafts {
 				if first || dv.updatedAt.Before(oldestTime) {
-					oldestKey, oldestTime, first = dk, dv.updatedAt, false
+					oldestKey, oldestTime, oldestGen, first = dk, dv.updatedAt, dv.gen, false
 				}
 			}
 			delete(s.pushDrafts, oldestKey)
+			removed = append(removed, expiredDraft{key: oldestKey, gen: oldestGen})
 		}
 	}
 	d.level = cloneIntPtr(d.level)
 	s.pushDrafts[k] = d
+	s.mu.Unlock()
+	s.dropDrafts(ctx, k, removed)
+}
+
+// discardPushDraft abandons any unfinished draft for k and drops its staged
+// rows. Caller must hold lockCopy(k[0], k[1]).
+func (s *Service) discardPushDraft(ctx context.Context, k [2]string) {
+	s.mu.Lock()
+	d, ok := s.pushDrafts[k]
+	if ok {
+		delete(s.pushDrafts, k)
+	}
+	s.mu.Unlock()
+	if ok {
+		s.dropDrafts(ctx, k, []expiredDraft{{key: k, gen: d.gen}})
+	}
 }
 
 func (s *Service) deletePushDraft(k [2]string) {
@@ -208,14 +337,15 @@ func cloneIntPtr(p *int) *int {
 
 // PushState serves GET /v1/archive/push/state on an archive node for the
 // authenticated calling peer.
-func (s *Service) PushState(ctx context.Context, caller Peer) (pushStateReply, error) {
+func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor) (pushStateReply, error) {
 	if !s.Archive {
 		return pushStateReply{}, ErrNotFound
 	}
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushStateReply{}, pushBadRequestError{"invalid caller"}
 	}
-	feed, rows, err := s.Store.PushState(ctx, caller.ID)
+	s.sweepExpiredPushDrafts(ctx)
+	feed, rows, err := s.Store.PushState(ctx, caller.ID, after)
 	if err != nil {
 		return pushStateReply{}, err
 	}
@@ -250,14 +380,21 @@ func (s *Service) PushState(ctx context.Context, caller Peer) (pushStateReply, e
 			more = true
 			break
 		}
-		cands = append(cands, pushCandidate{Key: r.Key, Rev: r.Rev})
+		cands = append(cands, pushCandidate{Key: r.Key, Rev: r.Rev, UpdatedAt: r.UpdatedAt})
+	}
+	var next *pushCursor
+	if more && len(cands) > 0 {
+		last := cands[len(cands)-1]
+		next = &pushCursor{UpdatedAt: last.UpdatedAt, Key: last.Key}
 	}
 	return pushStateReply{
 		Epoch:          feed.Epoch,
 		Cursor:         feed.Cursor,
 		Synced:         !feed.SyncedAt.IsZero(),
+		Paged:          true,
 		Candidates:     cands,
 		MoreCandidates: more,
+		Next:           next,
 	}, nil
 }
 
@@ -270,7 +407,7 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushSessionsReply{}, pushBadRequestError{"invalid caller"}
 	}
-	if req.Epoch == "" || req.After < 0 || len(req.Changes) > MaxPage {
+	if req.Epoch == "" || req.After < 0 || len(req.Changes) > MaxPage || (req.Reset && req.After != 0) {
 		return pushSessionsReply{}, pushBadRequestError{"the request is not a valid page of a session feed"}
 	}
 	next := req.After
@@ -291,11 +428,12 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	if err != nil {
 		return pushSessionsReply{}, err
 	}
+	forceReset := false
 	if req.Epoch != feed.Epoch {
 		s.deletePushDraftsForNode(caller.ID)
 		if req.After != 0 {
 			if feed.Cursor != 0 || feed.Epoch != "" {
-				if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, nil, 0, false, true); err != nil {
+				if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, nil, 0, false, true, false); err != nil {
 					return pushSessionsReply{}, err
 				}
 				if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
@@ -305,12 +443,15 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 			}
 			return pushSessionsReply{Epoch: feed.Epoch, Cursor: 0, Reset: true}, nil
 		}
+	} else if req.Reset {
+		s.deletePushDraftsForNode(caller.ID)
+		forceReset = true
 	} else if req.After != feed.Cursor {
 		return pushSessionsReply{Epoch: feed.Epoch, Cursor: feed.Cursor, Reset: true}, nil
 	}
 
 	done := !req.More || len(req.Changes) == 0
-	if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, req.Changes, next, done, true); err != nil {
+	if err := s.Store.applyRemote(ctx, caller.ID, caller.Name, req.Epoch, req.Changes, next, done, true, forceReset); err != nil {
 		return pushSessionsReply{}, err
 	}
 	if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
@@ -340,8 +481,8 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	draftKey := [2]string{caller.ID, req.Key}
 
 	if req.Page == 0 {
-		s.deletePushDraft(draftKey)
-		live, err := s.Store.isLiveInEpoch(ctx, caller.ID, req.Key, req.Epoch)
+		s.discardPushDraft(ctx, draftKey)
+		live, msgCount, err := s.Store.liveInEpoch(ctx, caller.ID, req.Key, req.Epoch)
 		if err != nil {
 			return pushMessagesReply{}, err
 		}
@@ -352,14 +493,26 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		if err != nil {
 			return pushMessagesReply{}, err
 		}
+		// Never overwrite an existing non-empty copy with a 0-message push when
+		// the session on record still reports messages > 0 (e.g. origin source
+		// cleaned up the session before its next feed sync).
+		if len(req.Messages) == 0 && !req.More && cached && msgCount > 0 {
+			nonEmpty, err := s.Store.hasCopyMessages(ctx, caller.ID, req.Key, have.gen)
+			if err != nil {
+				return pushMessagesReply{}, err
+			}
+			if nonEmpty {
+				return pushMessagesReply{}, ErrFeedChanged
+			}
+		}
 		noUpgrade := req.Format <= have.Format &&
 			(have.StructureLevel != nil || req.StructureLevel == nil) &&
 			(have.StructureLevel == nil || req.StructureLevel == nil || *req.StructureLevel <= *have.StructureLevel)
 		if cached && have.Epoch == req.Epoch && (have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade)) {
-			if have.Rev == req.Rev && (have.Format < 1 || have.StructureLevel == nil) {
+			if have.Format < 1 || have.StructureLevel == nil {
 				s.setProbed(caller.ID, req.Key, req.Rev)
 			}
-			return pushMessagesReply{OK: true, Done: true}, nil
+			return pushMessagesReply{OK: true, Done: true, AlreadyFresh: true}, nil
 		}
 
 		gen, err := s.Store.NewCopy(ctx, caller.ID, req.Key)
@@ -404,7 +557,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			return pushMessagesReply{OK: true, Gen: gen, Done: true}, nil
 		}
 
-		s.savePushDraft(draftKey, pushDraft{
+		s.savePushDraft(ctx, draftKey, pushDraft{
 			gen:          gen,
 			page:         0,
 			epoch:        req.Epoch,
@@ -420,7 +573,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	}
 
 	// Continuation page (req.Page > 0).
-	draft, ok := s.getPushDraft(draftKey)
+	draft, ok := s.getPushDraft(ctx, draftKey)
 	if !ok || draft.gen != req.Gen || req.Page != draft.page+1 || draft.epoch != req.Epoch || draft.rev != req.Rev {
 		if ok && draft.gen == req.Gen {
 			s.deletePushDraft(draftKey)
@@ -428,7 +581,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		}
 		return pushMessagesReply{}, ErrFeedChanged
 	}
-	live, err := s.Store.isLiveInEpoch(ctx, caller.ID, req.Key, draft.epoch)
+	live, _, err := s.Store.liveInEpoch(ctx, caller.ID, req.Key, draft.epoch)
 	if err != nil {
 		return pushMessagesReply{}, err
 	}
@@ -500,7 +653,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	draft.size = size
 	draft.writtenBytes = writtenBytes
 	draft.updatedAt = s.now()
-	s.savePushDraft(draftKey, draft)
+	s.savePushDraft(ctx, draftKey, draft)
 	return pushMessagesReply{OK: true, Gen: draft.gen, Done: false}, nil
 }
 
@@ -527,20 +680,31 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 		return false, err
 	}
 
+	cur := s.getPushCursor(p.ID)
 	var state pushStateReply
-	if err := s.Fetch(ctx, p, "/v1/archive/push/state", &state); err != nil {
+	if err := s.Fetch(ctx, p, pushStatePath(cur), &state); err != nil {
 		if isPushUnsupported(err) {
+			s.clearPushCursor(p.ID)
 			return false, nil
 		}
 		return false, err
 	}
 
 	feedPushed := false
-	needFeed := state.Epoch != localEpoch || !state.Synced || state.Cursor < localMaxRev
+	needReset := state.Epoch == localEpoch && localMaxRev < state.Cursor
+	needFeed := state.Epoch != localEpoch || !state.Synced || state.Cursor < localMaxRev || needReset
 	if needFeed {
 		cursor := state.Cursor
+		sendReset := false
 		if state.Epoch != localEpoch {
 			cursor = 0
+			cur = nil
+			s.clearPushCursor(p.ID)
+		} else if needReset {
+			cursor = 0
+			sendReset = true
+			cur = nil
+			s.clearPushCursor(p.ID)
 		}
 		feedMore := false
 		resets := 0
@@ -553,17 +717,21 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 				return false, err
 			}
 			if pg.Epoch != localEpoch {
+				s.clearPushCursor(p.ID)
 				return true, nil
 			}
 			req := pushSessionsRequest{
 				Epoch:   pg.Epoch,
 				After:   cursor,
+				Reset:   sendReset,
 				Changes: pg.Changes,
 				More:    pg.More,
 			}
+			sendReset = false
 			var rep pushSessionsReply
 			if err := s.Post(ctx, p, "/v1/archive/push/sessions", req, &rep); err != nil {
 				if isPushUnsupported(err) {
+					s.clearPushCursor(p.ID)
 					return false, nil
 				}
 				return false, err
@@ -596,74 +764,134 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 	}
 
 	if feedPushed {
-		if err := s.Fetch(ctx, p, "/v1/archive/push/state", &state); err != nil {
+		if err := s.Fetch(ctx, p, pushStatePath(cur), &state); err != nil {
 			if isPushUnsupported(err) {
+				s.clearPushCursor(p.ID)
 				return false, nil
 			}
 			return false, err
 		}
 	}
 
-	if len(state.Candidates) == 0 {
-		return false, nil
-	}
-
-	more := state.MoreCandidates
 	pushed := 0
+	attempted := 0
 	start := s.now()
-	for _, cand := range state.Candidates {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
+	maxBatches := maxPushBatchesPerRound
+	if maxBatches < 1 {
+		maxBatches = 1
+	}
+	for batch := 0; ; batch++ {
+		if len(state.Candidates) == 0 {
+			s.clearPushCursor(p.ID)
+			return false, nil
 		}
-		if pushed >= maxPushPerRound || (pushed > 0 && pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget) {
-			more = true
-			break
-		}
-		if err := s.pushOneSession(ctx, p, cand.Key); err != nil {
-			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrFeedChanged) {
-				continue
+		for i, cand := range state.Candidates {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
 			}
-			var st *link.StatusError
-			if errors.As(err, &st) {
-				switch st.Status {
-				case http.StatusNotFound:
-					return false, nil
-				case http.StatusConflict:
+			if pushed >= maxPushPerRound || (attempted > 0 && pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget) {
+				if state.Paged {
+					nextCur := cur
+					if i > 0 {
+						prev := state.Candidates[i-1]
+						c := pushCursor{UpdatedAt: prev.UpdatedAt, Key: prev.Key}
+						nextCur = &c
+					}
+					if nextCur != nil && (cur == nil || i == 0 || cursorAfter(*nextCur, *cur)) {
+						s.setPushCursor(p.ID, *nextCur)
+						return true, nil
+					}
+				}
+				s.clearPushCursor(p.ID)
+				return pushed > 0, nil
+			}
+			attempted++
+			alreadyFresh, err := s.pushOneSession(ctx, p, cand)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrFeedChanged) {
 					continue
-				case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+				}
+				var st *link.StatusError
+				if errors.As(err, &st) {
+					switch st.Status {
+					case http.StatusNotFound:
+						s.clearPushCursor(p.ID)
+						return false, nil
+					case http.StatusConflict:
+						continue
+					case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+						s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
+						continue
+					}
+				}
+				var localErr *pushLocalError
+				if errors.As(err, &localErr) {
 					s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
 					continue
 				}
+				return false, err
 			}
-			var localErr *pushLocalError
-			if errors.As(err, &localErr) {
-				s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
-				continue
+			s.say(slog.LevelInfo, "push "+p.ID+" "+cand.Key, "")
+			if !alreadyFresh {
+				pushed++
+			}
+		}
+
+		if !state.MoreCandidates {
+			s.clearPushCursor(p.ID)
+			return false, nil
+		}
+		if !state.Paged || state.Next == nil || (cur != nil && !cursorAfter(*state.Next, *cur)) {
+			s.clearPushCursor(p.ID)
+			return pushed > 0, nil
+		}
+		nextCur := *state.Next
+		cur = &nextCur
+		if pushed >= maxPushPerRound || batch+1 >= maxBatches || (pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget) {
+			s.setPushCursor(p.ID, nextCur)
+			return true, nil
+		}
+		if err := s.Fetch(ctx, p, pushStatePath(cur), &state); err != nil {
+			if isPushUnsupported(err) {
+				s.clearPushCursor(p.ID)
+				return false, nil
 			}
 			return false, err
 		}
-		s.say(slog.LevelInfo, "push "+p.ID+" "+cand.Key, "")
-		pushed++
 	}
-	return pushed > 0 && more, nil
 }
 
-func (s *Service) pushOneSession(ctx context.Context, p Peer, key string) error {
+func (s *Service) pushOneSession(ctx context.Context, p Peer, cand pushCandidate) (bool, error) {
+	if cand.Rev > 0 {
+		_, localRev, ok, err := s.Store.Lookup(ctx, s.Self.ID, cand.Key)
+		if err != nil {
+			return false, &pushLocalError{err: err}
+		}
+		if !ok {
+			return false, ErrNotFound
+		}
+		if cand.Rev > localRev {
+			return true, nil
+		}
+	}
 	var after, gen, rev int64
 	var epoch string
 	for page := 0; page < maxCopyPages; page++ {
-		pg, err := s.LocalMessages(ctx, key, after, MaxPage)
+		pg, err := s.LocalMessages(ctx, cand.Key, after, MaxPage)
 		if err != nil {
-			return &pushLocalError{err: err}
+			return false, &pushLocalError{err: err}
 		}
 		if page == 0 {
+			if cand.Rev > pg.Rev {
+				return true, nil
+			}
 			epoch = pg.Epoch
 			rev = pg.Rev
 		} else if pg.Epoch != epoch {
-			return ErrFeedChanged
+			return false, ErrFeedChanged
 		}
 		req := pushMessagesRequest{
-			Key:            key,
+			Key:            cand.Key,
 			Page:           page,
 			Gen:            gen,
 			Epoch:          epoch,
@@ -675,13 +903,13 @@ func (s *Service) pushOneSession(ctx context.Context, p Peer, key string) error 
 		}
 		var rep pushMessagesReply
 		if err := s.Post(ctx, p, "/v1/archive/push/messages", req, &rep); err != nil {
-			return err
+			return false, err
 		}
 		if rep.Done || !pg.More || len(pg.Messages) == 0 {
-			return nil
+			return rep.AlreadyFresh, nil
 		}
 		gen = rep.Gen
 		after = pg.Messages[len(pg.Messages)-1].ID
 	}
-	return nil
+	return false, nil
 }

@@ -101,7 +101,26 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 		if !ok {
 			return
 		}
-		rep, err := s.PushState(r.Context(), caller)
+		var after *pushCursor
+		q := r.URL.Query()
+		if q.Has("after_key") || q.Has("after_updated_at") {
+			key := q.Get("after_key")
+			if key == "" {
+				answerPush(w, nil, pushBadRequestError{"after_key is required with after_updated_at"})
+				return
+			}
+			var updatedAt int64
+			if raw := q.Get("after_updated_at"); raw != "" {
+				var err error
+				updatedAt, err = strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					answerPush(w, nil, pushBadRequestError{"after_updated_at is not an integer"})
+					return
+				}
+			}
+			after = &pushCursor{UpdatedAt: updatedAt, Key: key}
+		}
+		rep, err := s.PushState(r.Context(), caller, after)
 		answerPush(w, rep, err)
 	})
 	mux.HandleFunc("POST /v1/archive/push/sessions", func(w http.ResponseWriter, r *http.Request) {

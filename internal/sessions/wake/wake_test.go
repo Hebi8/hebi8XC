@@ -62,8 +62,8 @@ func TestSessionsAreThoseOfThisMachine(t *testing.T) {
 	}
 
 	// A mirrored session cannot be read either, whoever asks for its key.
-	if msgs, _, err := x.Messages(ctx, "claude:otherbox:c3", 0, 10, sessions.PageBudget); err != nil || len(msgs) != 0 {
-		t.Errorf("messages of a mirrored session: %v, %v", msgs, err)
+	if msgs, _, err := x.Messages(ctx, "claude:otherbox:c3", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) || len(msgs) != 0 {
+		t.Errorf("messages of a mirrored session: %v, %v, want ErrNotFound", msgs, err)
 	}
 }
 
@@ -135,12 +135,52 @@ func TestMessagesInPages(t *testing.T) {
 	if all[4].Truncated || all[4].Text != "five" {
 		t.Errorf("last message = %+v", all[4])
 	}
-	if msgs, _, err := x.Messages(ctx, "claude:nope", 0, 10, sessions.PageBudget); err != nil || len(msgs) != 0 {
-		t.Errorf("unknown session: %v, %v", msgs, err)
+	if msgs, _, err := x.Messages(ctx, "claude:nope", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) || len(msgs) != 0 {
+		t.Errorf("unknown session: %v, %v, want ErrNotFound", msgs, err)
 	}
 	// A key is data, never SQL.
-	if msgs, _, err := x.Messages(ctx, "x' OR '1'='1", 0, 10, sessions.PageBudget); err != nil || len(msgs) != 0 {
-		t.Errorf("key with a quote: %v, %v", msgs, err)
+	if msgs, _, err := x.Messages(ctx, "x' OR '1'='1", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) || len(msgs) != 0 {
+		t.Errorf("key with a quote: %v, %v, want ErrNotFound", msgs, err)
+	}
+}
+
+func TestDeletedSessionReturnsErrNotFound(t *testing.T) {
+	for _, structured := range []bool{false, true} {
+		name := "stock"
+		if structured {
+			name = "structured"
+		}
+		t.Run(name, func(t *testing.T) {
+			db := waketest.New(t, t.TempDir())
+			db.Put(waketest.Session{Key: "claude:keep", Agent: "claude", UpdatedAt: 1000},
+				waketest.Message{Role: "user", Text: "stay"})
+			db.Put(waketest.Session{Key: "claude:gone", Agent: "claude", UpdatedAt: 2000},
+				waketest.Message{Role: "user", Text: "before cleanup"},
+				waketest.Message{Role: "assistant", Text: "reply"})
+			if structured {
+				db.Structure("claude:keep", 1, sessions.Message{Text: "stay"})
+				db.Structure("claude:gone", 1, sessions.Message{Text: "before cleanup"})
+				db.Structure("claude:gone", 2, sessions.Message{Text: "reply"})
+			}
+
+			x := wake.Open(db.Path)
+			defer x.Close()
+			if msgs, _, err := x.Messages(ctx, "claude:gone", 0, 10, sessions.PageBudget); err != nil || len(msgs) != 2 {
+				t.Fatalf("initial read = %d, %v", len(msgs), err)
+			}
+
+			// Simulate Wake 30-day cleanup removing the session row.
+			db.Exec(`DELETE FROM messages WHERE session_key = 'claude:gone'`)
+			db.Exec(`DELETE FROM sessions WHERE key = 'claude:gone'`)
+
+			if msgs, more, err := x.Messages(ctx, "claude:gone", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) || len(msgs) != 0 || more {
+				t.Fatalf("after cleanup: msgs=%v more=%v err=%v, want ErrNotFound", msgs, more, err)
+			}
+			// Returning ErrNotFound must not break reading surviving sessions.
+			if msgs, _, err := x.Messages(ctx, "claude:keep", 0, 10, sessions.PageBudget); err != nil || len(msgs) != 1 || msgs[0].Text != "stay" {
+				t.Fatalf("surviving session after ErrNotFound = %+v, %v", msgs, err)
+			}
+		})
 	}
 }
 

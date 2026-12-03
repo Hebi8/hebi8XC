@@ -359,7 +359,10 @@ func (s *Store) EnsureArchiveRevs(ctx context.Context, self string) error {
 		FROM sessions s
 		LEFT JOIN nodes n ON n.node = s.node
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-		WHERE s.node <> ? AND (s.deleted = 0 OR ss.node IS NOT NULL) AND COALESCE(ss.archive_rev, 0) = 0
+		WHERE s.node <> ?
+		  AND (s.deleted = 0 OR ss.node IS NOT NULL)
+		  AND COALESCE(ss.archive_rev, 0) = 0
+		  AND (n.node IS NULL OR n.synced_at > 0 OR COALESCE(ss.gone, 0) = 1 OR COALESCE(ss.purged, 0) = 1)
 		ORDER BY s.node, s.rev, s.key`, self)
 	if err != nil {
 		return err
@@ -1459,6 +1462,7 @@ func (s *Store) MaxRev(ctx context.Context, node string) (int64, error) {
 type pushCandidateRow struct {
 	Key            string
 	Rev            int64
+	UpdatedAt      int64
 	CopyEpoch      string
 	NodeEpoch      string
 	HasCopy        bool
@@ -1469,8 +1473,8 @@ type pushCandidateRow struct {
 
 // PushState reads the archive's feed progress and unmirrored/stale/probe-due
 // candidate sessions for node from one consistent read transaction, ordered
-// newest updated_at first.
-func (s *Store) PushState(ctx context.Context, node string) (feed Feed, rows []pushCandidateRow, err error) {
+// newest updated_at first, optionally paginated strictly after after.
+func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (feed Feed, rows []pushCandidateRow, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Feed{}, nil, err
@@ -1487,8 +1491,8 @@ func (s *Store) PushState(ctx context.Context, node string) (feed Feed, rows []p
 		feed.SyncedAt = time.UnixMilli(synced)
 	}
 
-	qrows, err := tx.QueryContext(ctx, `
-		SELECT s.key, s.rev,
+	query := `
+		SELECT s.key, s.rev, s.updated_at,
 		       COALESCE(ss.copy_epoch, ''),
 		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')),
 		       CASE WHEN c.node IS NOT NULL THEN 1 ELSE 0 END,
@@ -1509,15 +1513,22 @@ func (s *Store) PushState(ctx context.Context, node string) (feed Feed, rows []p
 		    OR cs.level IS NULL
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
-		  )
-		ORDER BY s.updated_at DESC, s.key ASC`, node)
+		  )`
+	args := []any{node}
+	if after != nil && after.Key != "" {
+		query += ` AND (s.updated_at < ? OR (s.updated_at = ? AND s.key > ?))`
+		args = append(args, after.UpdatedAt, after.UpdatedAt, after.Key)
+	}
+	query += ` ORDER BY s.updated_at DESC, s.key ASC`
+
+	qrows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return Feed{}, nil, err
 	}
 	defer qrows.Close()
 	for qrows.Next() {
 		var r pushCandidateRow
-		if err := qrows.Scan(&r.Key, &r.Rev, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+		if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
 			return Feed{}, nil, err
 		}
 		rows = append(rows, r)
@@ -1528,20 +1539,36 @@ func (s *Store) PushState(ctx context.Context, node string) (feed Feed, rows []p
 	return feed, rows, nil
 }
 
-// isLiveInEpoch reports whether (node, key) is currently a live, non-gone,
-// non-purged session belonging to epoch on record.
-func (s *Store) isLiveInEpoch(ctx context.Context, node, key, epoch string) (bool, error) {
-	var count int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM sessions s
+// liveInEpoch reports whether (node, key) is currently a live, non-gone,
+// non-purged session belonging to epoch on record, along with its recorded
+// message count.
+func (s *Store) liveInEpoch(ctx context.Context, node, key, epoch string) (live bool, msgCount int64, err error) {
+	err = s.db.QueryRowContext(ctx, `
+		SELECT s.messages FROM sessions s
 		JOIN nodes n ON n.node = s.node
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
 		WHERE s.node = ? AND s.key = ? AND s.deleted = 0
 		  AND COALESCE(ss.purged, 0) = 0
 		  AND COALESCE(ss.gone, 0) = 0
 		  AND COALESCE(NULLIF(ss.node_epoch, ''), n.epoch) = ?`,
-		node, key, epoch).Scan(&count)
-	return count > 0, err
+		node, key, epoch).Scan(&msgCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	return true, msgCount, nil
+}
+
+// hasCopyMessages reports whether generation gen of (node, key) currently
+// holds at least one message row.
+func (s *Store) hasCopyMessages(ctx context.Context, node, key string, gen int64) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM messages WHERE node = ? AND key = ? AND gen = ?)`,
+		node, key, gen).Scan(&exists)
+	return exists, err
 }
 
 // stagedCopyValid reports whether the committed generation for (node, key) is

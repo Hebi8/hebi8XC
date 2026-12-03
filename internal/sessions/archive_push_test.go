@@ -508,7 +508,7 @@ func TestPushArchiveLegacyTextOnlyNoLoop(t *testing.T) {
 	if err != nil || !rep.Done {
 		t.Fatalf("AcceptPushMessages(nil level) = %+v, %v", rep, err)
 	}
-	st, err := arch.PushState(ctx, deskCaller)
+	st, err := arch.PushState(ctx, deskCaller, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -807,7 +807,9 @@ func TestPushArchiveConflictsDraftTTLAndCursorReset(t *testing.T) {
 		t.Fatalf("committed copy corrupted after rejected stale page 1: %+v, %v", gotPg, err)
 	}
 
-	// Draft TTL expiry: stage page 0 of claude:b, advance clock past pushDraftTTL, page 1 rejected!
+	// Draft TTL expiry: stage page 0 of claude:b and claude:c, advance clock past
+	// pushDraftTTL -> expired drafts are rejected and their uncommitted SQLite
+	// staged message rows are deleted while committed copies remain intact.
 	b0, err := arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
 		Key: "claude:b", Page: 0, Epoch: deskEpoch, Rev: 2, Format: 1, StructureLevel: &lvl,
 		Messages: []Message{{ID: 1, Seq: 1, Role: "user", Kind: "text", Text: "b1"}},
@@ -815,6 +817,31 @@ func TestPushArchiveConflictsDraftTTLAndCursorReset(t *testing.T) {
 	})
 	if err != nil || b0.Done {
 		t.Fatalf("stage b page 0 = %+v, %v", b0, err)
+	}
+	desk.src.put("claude:c", "Session C", 3000, "c1", "c2")
+	desk.src.messages["claude:c"][0].Kind = "text"
+	desk.src.messages["claude:c"][1].Kind = "text"
+	desk.SyncLocal(ctx)
+	if err := arch.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	c0, err := arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
+		Key: "claude:c", Page: 0, Epoch: deskEpoch, Rev: 3, Format: 1, StructureLevel: &lvl,
+		Messages: []Message{{ID: 1, Seq: 1, Role: "user", Kind: "text", Text: "c1"}},
+		More:     true,
+	})
+	if err != nil || c0.Done {
+		t.Fatalf("stage c page 0 = %+v, %v", c0, err)
+	}
+	countStaged := func(key string, gen int64) int {
+		var n int
+		if err := arch.Store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE node='d1' AND key=? AND gen=?`, key, gen).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if countStaged("claude:b", b0.Gen) != 1 || countStaged("claude:c", c0.Gen) != 1 {
+		t.Fatalf("expected staged rows before expiry: b=%d c=%d", countStaged("claude:b", b0.Gen), countStaged("claude:c", c0.Gen))
 	}
 	net.now = net.now.Add(pushDraftTTL + time.Minute)
 	_, err = arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
@@ -824,5 +851,532 @@ func TestPushArchiveConflictsDraftTTLAndCursorReset(t *testing.T) {
 	})
 	if !errors.Is(err, ErrFeedChanged) {
 		t.Fatalf("expired draft page 1 err = %v, want ErrFeedChanged", err)
+	}
+	if countStaged("claude:b", b0.Gen) != 0 || countStaged("claude:c", c0.Gen) != 0 {
+		t.Fatalf("expired draft staged SQLite rows not cleaned up: b=%d c=%d", countStaged("claude:b", b0.Gen), countStaged("claude:c", c0.Gen))
+	}
+	// Committed copy of claude:a must remain intact after expired draft sweep.
+	gotPg, err = arch.ArchiveMessages(ctx, "d1", "claude:a", 0, 10)
+	if err != nil || len(gotPg.Messages) != 2 {
+		t.Fatalf("committed copy claude:a harmed by draft cleanup: %+v, %v", gotPg, err)
+	}
+}
+
+type failSetSource struct {
+	Source
+	fail map[string]error
+}
+
+func (f *failSetSource) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]Message, bool, error) {
+	if err, ok := f.fail[key]; ok {
+		return nil, false, err
+	}
+	return f.Source.Messages(ctx, key, after, limit, budget)
+}
+
+// Regression 1: Source cleanup racing between feed push and transcript push
+// must not overwrite archive's existing non-empty copy with 0 messages, both
+// when Source.Messages returns ErrNotFound and via the AcceptPushMessages guard.
+func TestPushArchiveCleanupRacePreservesNonEmptyCopy(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	desk.src.put("claude:raced", "Raced session", 2000, "msg one", "msg two")
+	desk.src.messages["claude:raced"][0].Kind = "text"
+	desk.src.messages["claude:raced"][1].Kind = "text"
+	desk.Round(ctx)
+
+	pgBefore, err := arch.ArchiveMessages(ctx, "d1", "claude:raced", 0, 10)
+	if err != nil || len(pgBefore.Messages) != 2 {
+		t.Fatalf("initial archive copy = %+v, %v", pgBefore, err)
+	}
+
+	// Origin updates session (rev 2, messages=3), pushes feed rev 2, and right
+	// before LocalMessages runs the source removes the session (returning ErrNotFound).
+	desk.src.add("claude:raced", "msg three")
+	desk.src.messages["claude:raced"][2].Kind = "text"
+	failSrc := &failSetSource{Source: desk.src, fail: map[string]error{}}
+	desk.Source = failSrc
+	net.before = func(path string) {
+		if path == "POST /v1/archive/push/sessions" {
+			// Source deletes session after SyncLocal already recorded rev 2.
+			desk.src.remove("claude:raced")
+			failSrc.fail["claude:raced"] = ErrNotFound
+		}
+	}
+	desk.Round(ctx)
+	net.before = nil
+
+	// Existing 2-message copy on archive must still be intact.
+	pgAfterRace, err := arch.ArchiveMessages(ctx, "d1", "claude:raced", 0, 10)
+	if err != nil || len(pgAfterRace.Messages) != 2 || pgAfterRace.Messages[0].Text != "msg one" {
+		t.Fatalf("copy overwritten during source cleanup race: %+v, %v", pgAfterRace, err)
+	}
+
+	// Belt-and-suspenders guard: even if an origin sends an empty page=0, more=false
+	// for a session that still has messages > 0 on record and a non-empty cached copy,
+	// AcceptPushMessages refuses it with ErrFeedChanged.
+	deskEpoch, _ := desk.Store.Epoch()
+	caller := Peer{ID: "d1", Name: "desk", Protocol: 1}
+	_, err = arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
+		Key: "claude:raced", Page: 0, Epoch: deskEpoch, Rev: 2, Messages: []Message{}, More: false,
+	})
+	if !errors.Is(err, ErrFeedChanged) {
+		t.Fatalf("empty push over non-empty copy err = %v, want ErrFeedChanged", err)
+	}
+	pgAfterGuard, err := arch.ArchiveMessages(ctx, "d1", "claude:raced", 0, 10)
+	if err != nil || len(pgAfterGuard.Messages) != 2 {
+		t.Fatalf("copy overwritten despite empty-push guard: %+v, %v", pgAfterGuard, err)
+	}
+
+	// Next round SyncLocal observes deletion -> archive preserves copy as gone=1.
+	delete(failSrc.fail, "claude:raced")
+	desk.Round(ctx)
+	meta, ok, err := arch.Store.lookupMeta(ctx, "d1", "claude:raced")
+	if err != nil || !ok || !meta.Gone {
+		t.Fatalf("expected raced session preserved as gone=1: meta=%+v ok=%v err=%v", meta, ok, err)
+	}
+	pgGone, err := arch.ArchiveMessages(ctx, "d1", "claude:raced", 0, 10)
+	if err != nil || len(pgGone.Messages) != 2 {
+		t.Fatalf("gone copy lost messages: %+v, %v", pgGone, err)
+	}
+
+	// Legitimately empty session (messages=0) still pushes cleanly.
+	desk.src.put("claude:empty", "Empty session", 3000)
+	desk.Round(ctx)
+	if _, ok, err := arch.Store.Cached(ctx, "d1", "claude:empty"); err != nil || !ok {
+		t.Fatalf("legitimately empty session failed to push: ok=%v err=%v", ok, err)
+	}
+}
+
+// Regression 2: Multi-page cross-epoch feed push must clear nodes.synced_at
+// until done==true and hold back live archive_rev entries so a light node
+// pulling archive between Page 1 and Page 2 never skips Page 1 permanently.
+func TestPushArchiveMultiPageEpochRebuildNoLightSkip(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	desk.src.put("claude:old", "E1 mirrored", 1000, "e1 old body")
+	desk.src.messages["claude:old"][0].Kind = "text"
+	desk.src.put("claude:e1only", "E1 live", 1500, "e1 live body")
+	desk.src.messages["claude:e1only"][0].Kind = "text"
+
+	// t = 90: archive syncs E1 via push.
+	net.now = time.UnixMilli(90_000)
+	desk.Round(ctx)
+	// t = 100: laptop syncs E1 directly from desk (node_direct[d1] = (E1, 100_000)).
+	net.now = time.UnixMilli(100_000)
+	laptop.Round(ctx)
+	// Now disconnect desk from laptop so laptop only talks to archive.
+	laptop.Peers = func() []Peer {
+		return []Peer{{ID: "a1", Name: "archive", Online: arch.online, Addr: "a1", Protocol: 1, Archive: true}}
+	}
+
+	// t = 200: desk rebuilds with epoch E2 spanning 2 feed pages (p1 on page 1, p2 on page 2).
+	net.now = time.UnixMilli(200_000)
+	caller := Peer{ID: "d1", Name: "desk", Protocol: 1}
+	e2 := "epoch-e2-rebuilt"
+	rep1, err := arch.AcceptPushSessions(ctx, caller, pushSessionsRequest{
+		Epoch: e2, After: 0, More: true,
+		Changes: []Change{{
+			Rev:     1,
+			Session: Session{Key: "claude:p1", Agent: "claude", Title: "E2 Page 1", UpdatedAt: 200_000, Messages: 1},
+		}},
+	})
+	if err != nil || rep1.Reset || rep1.Cursor != 1 {
+		t.Fatalf("E2 page 1 push = %+v, %v", rep1, err)
+	}
+	feedMid, err := arch.Store.Feed(ctx, "d1")
+	if err != nil || feedMid.Epoch != e2 || !feedMid.SyncedAt.IsZero() {
+		t.Fatalf("mid-rebuild archive feed = %+v, %v, want epoch=%s SyncedAt=zero", feedMid, err, e2)
+	}
+
+	// Laptop pulls archive BEFORE Page 2 arrives!
+	if err := laptop.PullArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}); err != nil {
+		t.Fatalf("mid-rebuild PullArchive: %v", err)
+	}
+	if _, _, _, ok, _ := laptop.Store.LookupAny(ctx, "d1", "claude:p1"); ok {
+		t.Fatal("laptop should not observe incomplete E2 page 1 before done=true")
+	}
+
+	// Now Page 2 arrives with More=false (done=true).
+	rep2, err := arch.AcceptPushSessions(ctx, caller, pushSessionsRequest{
+		Epoch: e2, After: 1, More: false,
+		Changes: []Change{{
+			Rev:     2,
+			Session: Session{Key: "claude:p2", Agent: "claude", Title: "E2 Page 2", UpdatedAt: 200_500, Messages: 1},
+		}},
+	})
+	if err != nil || rep2.Reset || rep2.Cursor != 2 {
+		t.Fatalf("E2 page 2 push = %+v, %v", rep2, err)
+	}
+	feedDone, err := arch.Store.Feed(ctx, "d1")
+	if err != nil || feedDone.SyncedAt.IsZero() {
+		t.Fatalf("completed E2 archive feed = %+v, %v, want non-zero SyncedAt", feedDone, err)
+	}
+
+	// Laptop pulls archive after Page 2 completes: MUST receive BOTH claude:p1 and claude:p2!
+	if err := laptop.PullArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}); err != nil {
+		t.Fatalf("post-rebuild PullArchive: %v", err)
+	}
+	for _, wantKey := range []string{"claude:p1", "claude:p2"} {
+		m, ok, err := laptop.Store.lookupMeta(ctx, "d1", wantKey)
+		if err != nil || !ok || m.Epoch != e2 || m.Gone {
+			t.Fatalf("laptop missing %s after E2 rebuild: meta=%+v ok=%v err=%v", wantKey, m, ok, err)
+		}
+	}
+	// Retained E1 gone copy claude:old must still be present on laptop.
+	oldMeta, oldOK, err := laptop.Store.lookupMeta(ctx, "d1", "claude:old")
+	if err != nil || !oldOK || !oldMeta.Gone {
+		t.Fatalf("laptop lost E1 gone session claude:old: meta=%+v ok=%v err=%v", oldMeta, oldOK, err)
+	}
+}
+
+// Regression 3: A failed reverse mirrorOne must not clobber an active
+// in-flight multi-page push draft when archive still remembers an unreachable Addr.
+func TestPushArchiveMirrorOneSkipsActivePushDraft(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	desk.src.put("codex:multi", "Multi-page", 2000, "p0", "p1")
+	desk.src.messages["codex:multi"][0].Kind = "text"
+	desk.src.messages["codex:multi"][1].Kind = "text"
+	desk.SyncLocal(ctx)
+	deskEpoch, _ := desk.Store.Epoch()
+	caller := Peer{ID: "d1", Name: "desk", Protocol: 1}
+	pg, _ := desk.LocalChanges(ctx, 0, MaxPage)
+	if _, err := arch.AcceptPushSessions(ctx, caller, pushSessionsRequest{Epoch: deskEpoch, After: 0, Changes: pg.Changes}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage Page 0 on archive.
+	lvl := 2
+	r0, err := arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
+		Key: "codex:multi", Page: 0, Epoch: deskEpoch, Rev: 1, Format: 1, StructureLevel: &lvl,
+		Messages: []Message{{ID: 1, Seq: 1, Role: "user", Kind: "text", Text: "p0"}},
+		More:     true,
+	})
+	if err != nil || r0.Done || r0.Gen <= 0 {
+		t.Fatalf("stage page 0 = %+v, %v", r0, err)
+	}
+
+	// Archive has an unreachable remembered Addr for desk; mirrorOne runs mid-push!
+	fetchAttempts := 0
+	arch.Fetch = func(context.Context, Peer, string, any) error {
+		fetchAttempts++
+		return errors.New("unreachable old callback addr")
+	}
+	arch.mirror(ctx)
+	if fetchAttempts != 0 {
+		t.Fatalf("mirrorOne dialed origin while push draft was active (%d fetches)", fetchAttempts)
+	}
+
+	// Page 1 completes cleanly without 409!
+	r1, err := arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
+		Key: "codex:multi", Page: 1, Gen: r0.Gen, Epoch: deskEpoch, Rev: 1, Format: 1, StructureLevel: &lvl,
+		Messages: []Message{{ID: 2, Seq: 2, Role: "assistant", Kind: "text", Text: "p1"}},
+		More:     false,
+	})
+	if err != nil || !r1.Done {
+		t.Fatalf("page 1 after mirror = %+v, %v", r1, err)
+	}
+	got, err := arch.ArchiveMessages(ctx, "d1", "codex:multi", 0, 10)
+	if err != nil || len(got.Messages) != 2 || got.Messages[0].Text != "p0" || got.Messages[1].Text != "p1" {
+		t.Fatalf("committed multi-page copy = %+v, %v", got, err)
+	}
+}
+
+// Regression 4: Keyset pagination on /v1/archive/push/state prevents failing
+// newest candidates from starving older sessions, both within a round and
+// across 500ms continuation rounds, and resets to head on periodic rounds.
+func TestPushArchiveKeysetPaginationAvoidsHeadStarvation(t *testing.T) {
+	origBatch, origPerRound, origBatches := maxPushBatch, maxPushPerRound, maxPushBatchesPerRound
+	t.Cleanup(func() {
+		maxPushBatch, maxPushPerRound, maxPushBatchesPerRound = origBatch, origPerRound, origBatches
+	})
+	maxPushBatch = 3
+	maxPushPerRound = 2
+	maxPushBatchesPerRound = 2
+
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	// 10 sessions s1..s10 (UpdatedAt 1000..10000). Newest 7 (s10..s4) fail locally;
+	// oldest 3 (s3, s2, s1) are healthy and sit behind > maxPushBatch broken heads.
+	broken := make(map[string]error)
+	for i := 1; i <= 10; i++ {
+		key := "claude:s" + strconv.Itoa(i)
+		desk.src.put(key, "Session "+strconv.Itoa(i), int64(i*1000), "body "+strconv.Itoa(i))
+		desk.src.messages[key][0].Kind = "text"
+		if i >= 4 {
+			broken[key] = errors.New("corrupt local session")
+		}
+	}
+	desk.Source = &failSetSource{Source: desk.src, fail: broken}
+
+	// Round 1: scans batch 1 (s10, s9, s8) and batch 2 (s7, s6, s5) within one round,
+	// hits maxPushBatchesPerRound=2, saves continuation cursor at s5, sets PushMore=true.
+	desk.Round(ctx)
+	if !desk.PushMore() {
+		t.Fatal("round 1: PushMore = false, want true to continue past broken head")
+	}
+
+	// Continuation round 2 (+500ms): resumes after s5 -> skips s4, pushes s3 & s2 (maxPushPerRound=2),
+	// saves cursor at s2, sets PushMore=true.
+	net.now = net.now.Add(500 * time.Millisecond)
+	desk.Round(ctx)
+	if !desk.PushMore() {
+		t.Fatal("round 2: PushMore = false, want true for remaining s1")
+	}
+	for _, k := range []string{"claude:s3", "claude:s2"} {
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", k); !ok {
+			t.Fatalf("round 2: %s was starved behind broken head sessions", k)
+		}
+	}
+	if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); ok {
+		t.Fatal("round 2: s1 pushed despite maxPushPerRound=2")
+	}
+
+	// Continuation round 3 (+500ms): pushes s1, reaches tail, clears cursor & PushMore=false!
+	net.now = net.now.Add(500 * time.Millisecond)
+	desk.Round(ctx)
+	if desk.PushMore() {
+		t.Fatal("round 3: PushMore = true after reaching tail")
+	}
+	if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); !ok {
+		t.Fatal("round 3: s1 was not pushed")
+	}
+
+	// Normal periodic round (+Interval): resets to head; heal s10 and verify it is retried!
+	delete(broken, "claude:s10")
+	net.now = net.now.Add(Interval)
+	desk.Round(ctx)
+	if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s10"); !ok {
+		t.Fatal("periodic round did not reset cursor to head to retry healed s10")
+	}
+
+	// Finish walking remaining 6 broken sessions (s9..s4): must terminate with PushMore=false!
+	rounds := 0
+	for desk.PushMore() && rounds < 5 {
+		net.now = net.now.Add(500 * time.Millisecond)
+		desk.Round(ctx)
+		rounds++
+	}
+	if desk.PushMore() {
+		t.Fatalf("all-broken tail walk did not terminate after %d continuation rounds", rounds)
+	}
+}
+
+// Regression 5: A single large Change (> 2 MiB, <= 8 MiB, e.g. 500 long escaped
+// file paths) must push cleanly without wedging the feed with HTTP 413.
+func TestPushArchiveSingleLargeChangeOver2MiB(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	// Build 500 distinct long paths containing quotes/backslashes whose JSON
+	// representation exceeds 2 MiB while staying under 8 MiB (MaxPushMessage).
+	longSeg := strings.Repeat(`a\"`, 1000) // ~3000 raw bytes -> ~5000 JSON-escaped bytes
+	files := make([]string, 500)
+	for i := range files {
+		files[i] = "/home/alice/proj/" + strconv.Itoa(i) + "/" + longSeg
+	}
+	desk.src.put("codex:bigchange", "Huge file list", 2000, "big change body")
+	sBig := desk.src.sessions["codex:bigchange"]
+	sBig.Files = files
+	sBig.Structure = 2
+	desk.src.sessions["codex:bigchange"] = sBig
+	desk.src.messages["codex:bigchange"][0].Kind = "text"
+
+	desk.src.put("claude:afterbig", "After big", 3000, "after big body")
+	desk.src.messages["claude:afterbig"][0].Kind = "text"
+
+	desk.SyncLocal(ctx)
+	pg1, err := desk.LocalChanges(ctx, 0, MaxPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(pushSessionsRequest{Epoch: pg1.Epoch, After: 0, Changes: pg1.Changes, More: pg1.More})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= 2<<20 || len(raw) > link.MaxPushMessage {
+		t.Fatalf("test fixture single-Change push size = %d bytes, want in (2 MiB, %d]", len(raw), link.MaxPushMessage)
+	}
+
+	desk.Round(ctx)
+	for _, key := range []string{"codex:bigchange", "claude:afterbig"} {
+		if _, _, ok, err := arch.Store.Lookup(ctx, "d1", key); err != nil || !ok {
+			t.Fatalf("archive missing %s after >2 MiB Change push: ok=%v err=%v", key, ok, err)
+		}
+		if _, ok, err := arch.Store.Cached(ctx, "d1", key); err != nil || !ok {
+			t.Fatalf("archive missing transcript for %s: ok=%v err=%v", key, ok, err)
+		}
+	}
+}
+
+// Regression 6: Same-epoch cursor regression (origin restored from older
+// sessions.db backup) triggers reset:true reconciliation with zero 500ms loops,
+// and already_fresh/cand.Rev>localRev never spins against older unpaginated peers.
+func TestPushArchiveSameEpochCursorRegressionNoLoop(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	// Step 1: desk has s1 (rev 1), take backup of desk's sessions.db at rev 1.
+	desk.src.put("claude:s1", "S1 backup", 1000, "s1 backup body")
+	desk.src.messages["claude:s1"][0].Kind = "text"
+	s1BackupSess := desk.src.sessions["claude:s1"]
+	s1BackupMsgs := slices.Clone(desk.src.messages["claude:s1"])
+	desk.Round(ctx)
+
+	origEpoch, err := desk.Store.Epoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close briefly to copy a clean SQLite backup snapshot of desk at rev=1.
+	desk.Store.Close()
+	backupDB, err := os.ReadFile(filepath.Join(desk.dir, "sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	desk.Peers = func() []Peer {
+		return []Peer{{ID: "a1", Name: "archive", Online: arch.online, Addr: "a1", Protocol: 1, Archive: true}}
+	}
+
+	// Step 2: advance desk to rev 4 (add s2 mirrored, s3 unmirrored, edit s1) and push to archive.
+	desk.src.put("claude:s2", "S2 mirrored", 2000, "s2 mirrored body")
+	desk.src.messages["claude:s2"][0].Kind = "text"
+	desk.src.put("claude:s3", "S3 unmirrored", 3000, "s3 unmirrored body")
+	desk.src.messages["claude:s3"][0].Kind = "text"
+	desk.src.add("claude:s1", "s1 newer edit")
+	desk.src.messages["claude:s1"][1].Kind = "text"
+	desk.Source = &failKeySource{Source: desk.src, failKey: "claude:s3"} // keep s3 unmirrored on archive
+	desk.Round(ctx)
+
+	feedBefore, err := arch.Store.Feed(ctx, "d1")
+	if err != nil || feedBefore.Epoch != origEpoch || feedBefore.Cursor != 4 {
+		t.Fatalf("archive feed before backup restore = %+v, %v, want epoch=%s cursor=4", feedBefore, err, origEpoch)
+	}
+
+	// Step 3: restore desk's older sessions.db backup (SAME epoch, localMaxRev=1 < archive cursor=4)
+	// and restore desk's source to match the backup (only s1).
+	desk.Store.Close()
+	for _, suf := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(filepath.Join(desk.dir, "sessions.db"+suf))
+	}
+	if err := os.WriteFile(filepath.Join(desk.dir, "sessions.db"), backupDB, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	desk.src.remove("claude:s2")
+	desk.src.remove("claude:s3")
+	desk.src.sessions["claude:s1"] = s1BackupSess
+	desk.src.messages["claude:s1"] = s1BackupMsgs
+	desk.open("d1", "desk")
+	desk.Peers = func() []Peer {
+		return []Peer{{ID: "a1", Name: "archive", Online: arch.online, Addr: "a1", Protocol: 1, Archive: true}}
+	}
+
+	var sawResetReq bool
+	origPost := desk.Post
+	desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
+		if path == "/v1/archive/push/sessions" {
+			if req, ok := in.(pushSessionsRequest); ok && req.Reset && req.After == 0 {
+				sawResetReq = true
+			}
+		}
+		return origPost(ctx, p, path, in, out)
+	}
+
+	desk.Round(ctx)
+	if !sawResetReq {
+		t.Fatal("origin did not send reset:true feed push on same-epoch cursor regression")
+	}
+	if desk.PushMore() {
+		t.Fatal("PushMore = true after same-epoch reset reconciliation")
+	}
+
+	feedAfter, err := arch.Store.Feed(ctx, "d1")
+	if err != nil || feedAfter.Epoch != origEpoch || feedAfter.Cursor != 1 || feedAfter.SyncedAt.IsZero() {
+		t.Fatalf("archive feed after same-epoch reset = %+v, %v, want epoch=%s cursor=1 synced", feedAfter, err, origEpoch)
+	}
+	// s2 (mirrored) must be preserved as gone=1; s3 (unmirrored) must be gone/deleted;
+	// s1's existing newer copy must remain intact.
+	s2Meta, s2OK, err := arch.Store.lookupMeta(ctx, "d1", "claude:s2")
+	if err != nil || !s2OK || !s2Meta.Gone {
+		t.Fatalf("mirrored s2 after same-epoch reset = %+v ok=%v err=%v, want Gone=true", s2Meta, s2OK, err)
+	}
+	if _, _, _, s3OK, _ := arch.Store.LookupAny(ctx, "d1", "claude:s3"); s3OK {
+		t.Fatal("unmirrored s3 survived same-epoch reset")
+	}
+	s1Pg, err := arch.ArchiveMessages(ctx, "d1", "claude:s1", 0, 10)
+	if err != nil || len(s1Pg.Messages) != 2 {
+		t.Fatalf("s1 newer copy lost during same-epoch reset: %+v, %v", s1Pg, err)
+	}
+
+	// Next round must be completely idle (zero push POSTs, PushMore=false).
+	net.requests = nil
+	desk.Round(ctx)
+	if desk.PushMore() {
+		t.Fatal("PushMore = true on idle round after same-epoch reset")
+	}
+	for _, r := range net.requests {
+		if strings.HasPrefix(r, "POST /v1/archive/push/") {
+			t.Fatalf("idle round after same-epoch reset sent POST: %v", net.requests)
+		}
+	}
+
+	// Verify AcceptPushMessages returns AlreadyFresh=true when archive holds >= req.Rev,
+	// and an origin talking to an older unpaginated archive (Paged=false, MoreCandidates=true)
+	// that returns AlreadyFresh=true or cand.Rev > localRev does NOT spin PushMore=true!
+	caller := Peer{ID: "d1", Name: "desk", Protocol: 1}
+	afRep, err := arch.AcceptPushMessages(ctx, caller, pushMessagesRequest{
+		Key: "claude:s1", Page: 0, Epoch: origEpoch, Rev: 1, Format: 1,
+		Messages: []Message{{ID: 1, Seq: 1, Role: "user", Kind: "text", Text: "s1 backup body"}},
+	})
+	if err != nil || !afRep.Done || !afRep.AlreadyFresh {
+		t.Fatalf("AcceptPushMessages stale rev = %+v, %v, want Done=true AlreadyFresh=true", afRep, err)
+	}
+
+	desk.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
+		if strings.HasPrefix(path, "/v1/archive/push/state") {
+			raw, _ := json.Marshal(pushStateReply{
+				Epoch: origEpoch, Cursor: 1, Synced: true, Paged: false, MoreCandidates: true,
+				Candidates: []pushCandidate{
+					{Key: "claude:s1", Rev: 1},  // archive replies AlreadyFresh=true
+					{Key: "claude:s1", Rev: 99}, // cand.Rev > localRev skipped locally
+				},
+			})
+			return json.Unmarshal(raw, out)
+		}
+		return desk.fetch(ctx, p, path, out)
+	}
+	desk.Post = origPost
+	net.requests = nil
+	desk.Round(ctx)
+	if desk.PushMore() {
+		t.Fatal("PushMore = true when unpaginated archive returned only AlreadyFresh/higher-rev candidates")
+	}
+	var msgPosts int
+	for _, r := range net.requests {
+		if r == "POST /v1/archive/push/messages" {
+			msgPosts++
+		}
+	}
+	if msgPosts != 1 {
+		t.Fatalf("expected 1 message POST (for rev 1 only, skipping rev 99 > localRev), got %d", msgPosts)
 	}
 }

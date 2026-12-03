@@ -287,6 +287,7 @@ func TestArchivePushBodyLimit(t *testing.T) {
 	stranger.trust(t, b)
 
 	medium := strings.Repeat("p", MaxMessage*2)
+	large := strings.Repeat("p", 3<<20) // > 2 MiB, <= MaxPushMessage (8 MiB)
 	oversized := strings.Repeat("p", MaxPushMessage+1024)
 
 	var received atomic.Int64
@@ -316,6 +317,12 @@ func TestArchivePushBodyLimit(t *testing.T) {
 	}
 	if received.Load() != int64(len(medium)) {
 		t.Fatalf("received %d bytes, want %d", received.Load(), len(medium))
+	}
+	if err := a.call(t, addr, "POST", "/v1/archive/push/test", large, &out); err != nil || out != "ok" {
+		t.Fatalf("push route rejected 3 MiB body under MaxPushMessage: out=%q err=%v", out, err)
+	}
+	if received.Load() != int64(len(large)) {
+		t.Fatalf("received %d bytes, want %d", received.Load(), len(large))
 	}
 	if err := a.call(t, addr, "POST", "/other", medium, &out); err == nil {
 		t.Fatal("non-push route accepted body over MaxMessage")

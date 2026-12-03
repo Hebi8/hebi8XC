@@ -67,6 +67,7 @@ func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
 // archive node, sequentially with lockCopy. One failing session logs a warning
 // via say and never blocks mirroring the rest.
 func (s *Service) mirror(ctx context.Context) {
+	s.sweepExpiredPushDrafts(ctx)
 	if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
 		s.say(slog.LevelWarn, "archive-revs", "assigning archive revisions failed: "+err.Error())
 	} else {
@@ -101,6 +102,9 @@ func (s *Service) mirror(ctx context.Context) {
 
 func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 	defer s.lockCopy(p.ID, cand.Key)()
+	if s.hasActivePushDraft(ctx, p.ID, cand.Key) {
+		return
+	}
 	have, cached, err := s.Store.Cached(ctx, p.ID, cand.Key)
 	if err != nil {
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))

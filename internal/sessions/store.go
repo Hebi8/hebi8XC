@@ -411,10 +411,10 @@ var ErrFull = errors.New("the node lists more sessions than are kept")
 // started a new feed; everything known about the old one is dropped first.
 // done says the page was the last one, so the copy is complete as of now.
 func (s *Store) ApplyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done bool) error {
-	return s.applyRemote(ctx, node, name, epoch, page, cursor, done, false)
+	return s.applyRemote(ctx, node, name, epoch, page, cursor, done, false, false)
 }
 
-func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done, archive bool) error {
+func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page []Change, cursor int64, done, archive, forceReset bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -422,10 +422,18 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 	defer tx.Rollback()
 
 	var have string
-	err = tx.QueryRowContext(ctx, `SELECT epoch FROM nodes WHERE node = ?`, node).Scan(&have)
+	var haveSyncedAt int64
+	err = tx.QueryRowContext(ctx, `SELECT epoch, synced_at FROM nodes WHERE node = ?`, node).Scan(&have, &haveSyncedAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	reset := have != epoch || forceReset
+	// While an archive node is receiving a new or reset epoch across multiple
+	// pages (synced_at == 0 until done), hold back archive_rev for live and
+	// unmirrored tombstone rows and flush them atomically once done == true so
+	// downstream light nodes never read early pages with a zero/stale
+	// OriginSyncedAt and permanently skip them.
+	deferArchiveRev := archive && (reset || haveSyncedAt == 0)
 
 	var seq int64
 	seqDirty := false
@@ -442,11 +450,11 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		return seq, nil
 	}
 
-	if have != epoch {
+	if reset {
 		if archive {
 			if have != "" {
-				// Peer restarted its feed (e.g. lost sessions.db). Preserve any
-				// sessions we hold copies of by transitioning them to gone=1;
+				// Peer restarted its feed (e.g. lost sessions.db or restored an older backup).
+				// Preserve any sessions we hold copies of by transitioning them to gone=1;
 				// tombstone unmirrored rows so downstream nodes drop them.
 				rows, err := tx.QueryContext(ctx, `
 					SELECT s.key, s.rev,
@@ -482,11 +490,11 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					if ex.purged {
 						continue
 					}
-					ar, err := nextSeq()
-					if err != nil {
-						return err
-					}
 					if ex.hasCopy {
+						ar, err := nextSeq()
+						if err != nil {
+							return err
+						}
 						liveRev := ex.liveRev
 						if !ex.gone || liveRev == 0 {
 							liveRev = ex.rev
@@ -503,6 +511,13 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 							return err
 						}
 					} else {
+						var ar int64
+						if !deferArchiveRev {
+							ar, err = nextSeq()
+							if err != nil {
+								return err
+							}
+						}
 						if _, err := tx.ExecContext(ctx, `
 							UPDATE sessions SET deleted = 1, print = '', title = '', project = '', project_path = '',
 							       branch = '', model = '', parent = '', messages = 0,
@@ -656,9 +671,12 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 						return err
 					}
 				} else {
-					ar, err := nextSeq()
-					if err != nil {
-						return err
+					var ar int64
+					if !deferArchiveRev {
+						ar, err = nextSeq()
+						if err != nil {
+							return err
+						}
 					}
 					agent, _, _ := strings.Cut(c.Key, ":")
 					res, err := tx.ExecContext(ctx, `
@@ -709,9 +727,12 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 			return err
 		}
 		if archive {
-			ar, err := nextSeq()
-			if err != nil {
-				return err
+			var ar int64
+			if !deferArchiveRev {
+				ar, err = nextSeq()
+				if err != nil {
+					return err
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
@@ -724,6 +745,58 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		} else {
 			if _, err := tx.ExecContext(ctx, `UPDATE session_state SET gone = 0, node_epoch = ?, live_rev = ? WHERE node = ? AND key = ?`,
 				epoch, c.Rev, node, c.Key); err != nil {
+				return err
+			}
+		}
+	}
+
+	if deferArchiveRev && done {
+		// Publish all deferred rows of this newly synced/reset epoch in
+		// revision order atomically with nodes.synced_at becoming non-zero.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT s.key, s.rev, s.deleted
+			FROM sessions s
+			LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+			WHERE s.node = ? AND (s.deleted = 0 OR ss.node IS NOT NULL) AND COALESCE(ss.archive_rev, 0) = 0
+			ORDER BY s.rev, s.key`, node)
+		if err != nil {
+			return err
+		}
+		type deferredItem struct {
+			key     string
+			rev     int64
+			deleted bool
+		}
+		var deferred []deferredItem
+		for rows.Next() {
+			var it deferredItem
+			if err := rows.Scan(&it.key, &it.rev, &it.deleted); err != nil {
+				rows.Close()
+				return err
+			}
+			deferred = append(deferred, it)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, it := range deferred {
+			ar, err := nextSeq()
+			if err != nil {
+				return err
+			}
+			liveRev := it.rev
+			if it.deleted {
+				liveRev = 0
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+				VALUES (?, ?, 0, 0, ?, ?, '', ?)
+				ON CONFLICT(node, key) DO UPDATE SET
+				  archive_rev = excluded.archive_rev,
+				  node_epoch = CASE WHEN session_state.node_epoch = '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
+				  live_rev = CASE WHEN session_state.gone = 1 AND session_state.live_rev > 0 THEN session_state.live_rev ELSE excluded.live_rev END`,
+				node, it.key, ar, epoch, liveRev); err != nil {
 				return err
 			}
 		}
@@ -748,11 +821,19 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 	if done {
 		synced = now
 	}
+	clearSynced := 0
+	if reset {
+		clearSynced = 1
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO nodes(node, name, epoch, cursor, synced_at) VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(node) DO UPDATE SET name = excluded.name, epoch = excluded.epoch, cursor = excluded.cursor,
-		  synced_at = CASE WHEN excluded.synced_at > 0 THEN excluded.synced_at ELSE nodes.synced_at END`,
-		node, name, epoch, cursor, synced); err != nil {
+		  synced_at = CASE
+		    WHEN excluded.synced_at > 0 THEN excluded.synced_at
+		    WHEN ? = 1 THEN 0
+		    ELSE nodes.synced_at
+		  END`,
+		node, name, epoch, cursor, synced, clearSynced); err != nil {
 		return err
 	}
 	if epoch != "" {

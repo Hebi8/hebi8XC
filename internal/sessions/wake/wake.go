@@ -277,7 +277,7 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 	}
 	defer func() {
 		tx.Rollback()
-		if err != nil {
+		if err != nil && !errors.Is(err, sessions.ErrNotFound) {
 			x.fail(db)
 		}
 	}()
@@ -292,11 +292,23 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 	var valid bool
 	if structured != "" {
 		err = tx.QueryRowContext(ctx, "SELECT "+validStructure+" FROM sessions s "+structureJoin+" WHERE s.key=? AND s.host=''", key).Scan(&valid)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, sessions.ErrNotFound
+		}
+		if err != nil {
 			return nil, false, err
 		}
-		if err == nil && !valid {
+		if !valid {
 			x.note(key, "Wake session structure is stale; showing text only")
+		}
+	} else {
+		var exists int
+		err = tx.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE key=? AND host=''", key).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, sessions.ErrNotFound
+		}
+		if err != nil {
+			return nil, false, err
 		}
 	}
 	text, extra, join := "m.text", "0, '', '', ''", ""

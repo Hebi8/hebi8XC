@@ -3,6 +3,7 @@ package wake_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -71,8 +72,8 @@ func TestStructureAndFullText(t *testing.T) {
 	if !strings.Contains(log.String(), "session=codex:example") {
 		t.Fatal("stale log does not identify the session", log.String())
 	}
-	if _, _, err := x.Messages(ctx, "codex:missing", 0, 10, sessions.PageBudget); err != nil {
-		t.Fatal(err)
+	if _, _, err := x.Messages(ctx, "codex:missing", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) {
+		t.Fatalf("missing session: err = %v, want ErrNotFound", err)
 	}
 	if strings.Count(log.String(), "structure is stale") != 1 {
 		t.Fatal(log.String())
