@@ -24,9 +24,10 @@ func (s *Store) migrateSearch() error {
 	if err = tx.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name='search_docs'`).Scan(&exists); err != nil {
 		return err
 	}
-	var version string
+	var version, outputVersion string
 	tx.QueryRow("SELECT v FROM meta WHERE k='search_schema'").Scan(&version)
-	if version == "2" {
+	tx.QueryRow("SELECT v FROM meta WHERE k='search_output_schema'").Scan(&outputVersion)
+	if exists > 0 && version == "2" && outputVersion == "1" {
 		return nil
 	}
 	if exists == 0 {
@@ -48,6 +49,12 @@ func (s *Store) migrateSearch() error {
 	}
 	// SQLite substr(blob) caps bytes; casting drops at most a trailing partial
 	// rune at the Go reader, so each independent indexed value stays at 4 KiB.
+	insertOutput := func(from, where string) string {
+		return `
+ INSERT INTO search_docs(node,key,gen,id,field,call,text)
+ SELECT m.node,m.key,m.gen,m.id,'output',c.key,cast(substr(cast(coalesce(json_extract(c.value,'$.output'),'') AS blob),1,4096) AS text)
+ FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.output'),'')<>'';`
+	}
 	insert := func(from, where string) string {
 		return `
  INSERT INTO search_docs(node,key,gen,id,field,call,text)
@@ -56,7 +63,8 @@ func (s *Store) migrateSearch() error {
  SELECT m.node,m.key,m.gen,m.id,'thinking',-1,cast(substr(cast(m.thinking AS blob),1,4096) AS text) FROM ` + from + ` m ` + where + ` AND m.thinking<>'';
  INSERT INTO search_docs(node,key,gen,id,field,call,text)
  SELECT m.node,m.key,m.gen,m.id,'input',c.key,cast(substr(cast(coalesce(json_extract(c.value,'$.input'),'') AS blob),1,4096) AS text)
- FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.input'),'')<>'';
+ FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.input'),'')<>'';` +
+			insertOutput(from, where) + `
  INSERT INTO search_files(node,key,gen,id,call,path,op,error)
  SELECT m.node,m.key,m.gen,m.id,c.key,json_extract(f.value,'$.path'),json_extract(f.value,'$.op'),coalesce(json_extract(c.value,'$.error'),0)
  FROM ` + from + ` m,json_each(m.calls) c,json_each(c.value,'$.files') f ` + where + `;`
@@ -80,12 +88,17 @@ func (s *Store) migrateSearch() error {
 	if exists == 0 {
 		_, err = tx.Exec(insert("messages", "WHERE 1"))
 	} else {
-		_, err = tx.Exec("DELETE FROM search_docs WHERE text='' OR text IS NULL")
+		if version != "2" {
+			_, err = tx.Exec("DELETE FROM search_docs WHERE text='' OR text IS NULL")
+		}
+		if err == nil && outputVersion != "1" {
+			_, err = tx.Exec("DELETE FROM search_docs WHERE field='output';" + insertOutput("messages", "WHERE 1"))
+		}
 	}
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(k,v) VALUES ('search_schema','2')"); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(k,v) VALUES ('search_schema','2'),('search_output_schema','1')"); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -357,7 +370,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			ga = append(ga, a...)
 		}
 		if q.CallFilter() || len(q.Terms) > 0 {
-			cond, a := docMatch("d.field='input' AND d.call=tc.key")
+			cond, a := docMatch("d.field IN ('input','output') AND d.call=tc.key")
 			if q.CallFilter() {
 				body, ba := docMatch("d.field IN ('text','thinking')")
 				cond = "(" + cond + " OR " + body + ")"
@@ -414,6 +427,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		m.Thinking, _ = cutBytes(m.Thinking, 4096)
 		for i := range m.Calls {
 			m.Calls[i].Input, _ = cutBytes(m.Calls[i].Input, 4096)
+			m.Calls[i].Output, _ = cutBytes(m.Calls[i].Output, 4096)
 		}
 		through = m.Time
 		if through == 0 {

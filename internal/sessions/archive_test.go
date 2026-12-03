@@ -1354,3 +1354,50 @@ func TestSearchOfflineMergesLocalCopiesWhenArchivePartial(t *testing.T) {
 		t.Fatalf("merged grouped search keys = %v, want [claude:localonly claude:mirrored]", gotGroupKeys)
 	}
 }
+
+func TestArchiveSearchCallOutput(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	desk.src.put("codex:archout", "Archive call output", 3000, "ran deploy")
+	s := desk.src.sessions["codex:archout"]
+	s.Structure = 2
+	desk.src.sessions[s.Key] = s
+	m := &desk.src.messages[s.Key][0]
+	m.Role = "assistant"
+	m.Kind = "text"
+	m.Structure = 2
+	m.Calls = []Call{
+		{Call: "c0", Tool: "Bash", Input: "alpha deploy", Output: "ERROR: archive_out_sentinel beta", Error: true},
+		{Call: "c1", Tool: "Bash", Input: "dupkey in", Output: "dupkey out"},
+	}
+
+	desk.SyncLocal(ctx)
+	arch.Round(ctx)
+	laptop.Round(ctx)
+
+	// Desk goes offline; laptop searches via archive node.
+	desk.online = false
+	res, err := laptop.Search(ctx, SearchQuery{
+		Node: "desk", Terms: []string{"archive_out_sentinel", "beta"}, Tool: "Bash", Errors: true, Limit: 50,
+	})
+	if err != nil || len(res.Nodes) != 1 || res.Nodes[0].Searched != "archive" || res.Nodes[0].Partial ||
+		len(res.Hits) != 1 || res.Hits[0].Call == nil || *res.Hits[0].Call != 0 ||
+		!strings.Contains(res.Hits[0].Snippet, "archive_out_sentinel") {
+		t.Fatalf("archive call output search = %+v, %v", res, err)
+	}
+	// Split terms across input vs output must NOT match on archive.
+	res, err = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"alpha", "beta"}, Limit: 50})
+	if err != nil || len(res.Hits) != 0 {
+		t.Fatalf("archive split input/output false match = %+v, %v", res, err)
+	}
+	// Grouped search counts input+output match on same call once.
+	gres, err := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"dupkey"}, BySession: true, Limit: 50})
+	if err != nil || len(gres.Sessions) != 1 || gres.Sessions[0].Hits != 1 {
+		t.Fatalf("archive dupkey grouped = %+v, %v", gres, err)
+	}
+}

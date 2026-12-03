@@ -397,7 +397,8 @@ func MatchMessage(q SearchQuery, s Session, m Message) []SearchHit {
 			}
 		}
 		input := q.textMatch(c.Input)
-		if !(input || (callFilter && (body || thinking))) {
+		output := len(q.Terms) > 0 && c.Output != "" && q.textMatch(c.Output)
+		if !(input || output || (callFilter && (body || thinking))) {
 			continue
 		}
 		// With no call filter an empty query lists messages, not every call too.
@@ -410,8 +411,11 @@ func MatchMessage(q SearchQuery, s Session, m Message) []SearchHit {
 		h.Files = c.Files
 		text := c.Input
 		if !input {
-			text = m.Text
-			if !body {
+			if output {
+				text = c.Output
+			} else if body {
+				text = m.Text
+			} else {
 				text = m.Thinking
 			}
 		}

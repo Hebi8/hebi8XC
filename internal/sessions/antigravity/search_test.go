@@ -3,6 +3,7 @@ package antigravity
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8XC/internal/sessions"
@@ -32,5 +33,52 @@ func TestSearchACPTextThinkingAndFiles(t *testing.T) {
 	r, e = sessions.ScanSearch(ctx, x, sessions.SearchQuery{File: "xstore.go", Limit: 50})
 	if e != nil || len(r.Hits) != 0 {
 		t.Fatal(r, e)
+	}
+}
+
+func TestSearchACPCallOutput(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if e := os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	d := acptest.New(t, dir, "acpout")
+	d.Put(0, "user", "run tests", "", "", 1000)
+	d.Put(1, "assistant", "running commands", "", "", 2000)
+	d.Transcript(
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "run tests"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": []any{
+			map[string]any{"name": "view_file", "args": map[string]any{"AbsolutePath": "/home/alice/p/a.go", "note": "alpha"}},
+			map[string]any{"name": "run_command", "args": map[string]any{"command": "go test"}},
+			map[string]any{"name": "run_command", "args": map[string]any{"command": "bothmark in"}},
+		}},
+		map[string]any{"step_index": 2, "type": "VIEW_FILE", "content": "beta viewout", "status": "DONE"},
+		map[string]any{"step_index": 3, "type": "RUN_COMMAND", "content": "FAIL: panic trace err99", "status": "ERROR", "exit_code": 1},
+		map[string]any{"step_index": 4, "type": "RUN_COMMAND", "content": "bothmark out", "status": "DONE"},
+	)
+	x := Open(dir)
+
+	// Multi-term match in output combined with --tool and --errors.
+	r, e := sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{"panic trace", "err99"}, Tool: "run_command", Errors: true, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 1 || !strings.Contains(r.Hits[0].Snippet, "panic trace") {
+		t.Fatalf("acp output hit = %+v, %v", r, e)
+	}
+	// Cross-call filter must not match view_file output under run_command filter.
+	r, e = sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{"viewout"}, Tool: "run_command", Limit: 50})
+	if e != nil || len(r.Hits) != 0 {
+		t.Fatalf("acp cross-call false match = %+v, %v", r, e)
+	}
+	// Split terms across input vs output must not match.
+	r, e = sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{"alpha", "beta"}, Limit: 50})
+	if e != nil || len(r.Hits) != 0 {
+		t.Fatalf("acp split input/output false match = %+v, %v", r, e)
+	}
+	// Both input and output matching counts once in by-session and prefers input snippet.
+	r, e = sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{"bothmark"}, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 2 || !strings.Contains(r.Hits[0].Snippet, "bothmark in") {
+		t.Fatalf("acp both input+output = %+v, %v", r, e)
+	}
+	r, e = sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{"bothmark"}, BySession: true, Limit: 50})
+	if e != nil || len(r.Sessions) != 1 || r.Sessions[0].Hits != 1 {
+		t.Fatalf("acp both input+output by-session = %+v, %v", r, e)
 	}
 }

@@ -222,3 +222,125 @@ func TestPeerSearchFiveSecondClock(t *testing.T) {
 		}
 	})
 }
+
+func TestSearchCopiesCallOutputAndUpgradeBackfill(t *testing.T) {
+	desk, laptop, net := pair(t)
+	desk.src.put("codex:out", "Output test", 2000, "ran tool")
+	m := &desk.src.messages["codex:out"][0]
+	m.Role = "assistant"
+	m.Kind = "text"
+	m.Structure = 2
+	s := desk.src.sessions["codex:out"]
+	s.Structure = 2
+	desk.src.sessions["codex:out"] = s
+	m.Calls = []Call{
+		{Call: "c0", Tool: "read", Input: "alpha in", Output: "beta out ok"},
+		{Call: "c1", Tool: "Bash", Input: "go test", Output: "FAIL: panic trace err77 中文", Error: true},
+		{Call: "c2", Tool: "Bash", Input: "bothmark in", Output: "bothmark out"},
+		{Call: "c3", Tool: "Bash", Input: "long", Output: strings.Repeat("a", 4090) + "TAILBEYOND4K"},
+	}
+	net.sync()
+	if _, _, e := laptop.readAll("desk", "codex:out", 50); e != nil {
+		t.Fatal(e)
+	}
+	desk.online = false
+
+	// Single, multi-term, and short (<3 rune) CJK match in output.
+	for _, terms := range [][]string{{"panic trace"}, {"panic trace", "err77"}, {"中文"}, {"panic trace", "中文"}} {
+		r, e := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: terms, Tool: "Bash", Errors: true, Limit: 50})
+		if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 1 || !strings.Contains(r.Hits[0].Snippet, "panic trace") {
+			t.Fatalf("copies output terms=%v: %+v, %v", terms, r, e)
+		}
+		rg, e := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: terms, Tool: "Bash", Errors: true, BySession: true, Limit: 50})
+		if e != nil || len(rg.Sessions) != 1 || rg.Sessions[0].Hits != 1 {
+			t.Fatalf("copies output grouped terms=%v: %+v, %v", terms, rg, e)
+		}
+	}
+	// Cross-call filter enforcement.
+	r, e := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"beta"}, Tool: "Bash", Limit: 50})
+	if e != nil || len(r.Hits) != 0 {
+		t.Fatalf("copies cross-call false match = %+v, %v", r, e)
+	}
+	// Split terms across input vs output must NOT match in either mode.
+	for _, bySession := range []bool{false, true} {
+		r, e = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"alpha", "beta"}, BySession: bySession, Limit: 50})
+		if e != nil || len(r.Hits) != 0 || len(r.Sessions) != 0 {
+			t.Fatalf("copies split input/output bySession=%v = %+v, %v", bySession, r, e)
+		}
+	}
+	// Both input and output matching counts once and prefers input for snippet.
+	r, e = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"bothmark"}, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 2 || !strings.Contains(r.Hits[0].Snippet, "bothmark in") {
+		t.Fatalf("copies both input+output = %+v, %v", r, e)
+	}
+	r, e = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"bothmark"}, BySession: true, Limit: 50})
+	if e != nil || len(r.Sessions) != 1 || r.Sessions[0].Hits != 1 {
+		t.Fatalf("copies both input+output grouped = %+v, %v", r, e)
+	}
+	// Wire + copy index cap at 4 KiB: text beyond 4096 bytes is not matched.
+	r, e = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"TAILBEYOND4K"}, Limit: 50})
+	if e != nil || len(r.Hits) != 0 {
+		t.Fatalf("beyond-4k output matched = %+v, %v", r, e)
+	}
+
+	// Simulate an existing search_schema=2 store from before output indexing:
+	// drop search_output_schema, remove field='output' docs, and drop triggers
+	// as if an older binary created the DB; migrateSearch must recreate triggers
+	// and backfill existing copies.
+	if _, e := laptop.Store.db.Exec(`
+		DELETE FROM meta WHERE k='search_output_schema';
+		DELETE FROM search_docs WHERE field='output';
+		DROP TRIGGER search_messages_insert;
+		DROP TRIGGER search_messages_update;
+	`); e != nil {
+		t.Fatal(e)
+	}
+	lr, held, e := laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, Limit: 50})
+	if e != nil || !held || len(lr.Hits) != 0 {
+		t.Fatalf("pre-upgrade search expected 0 hits, got %+v held=%v err=%v", lr, held, e)
+	}
+	if e := laptop.Store.migrateSearch(); e != nil {
+		t.Fatal(e)
+	}
+	var schemaVer, searchVer, outputVer string
+	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer); e != nil || schemaVer != "2" {
+		t.Fatalf("meta.schema = %q (%v), want 2", schemaVer, e)
+	}
+	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer); e != nil || searchVer != "2" {
+		t.Fatalf("meta.search_schema = %q (%v), want 2", searchVer, e)
+	}
+	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer); e != nil || outputVer != "1" {
+		t.Fatalf("meta.search_output_schema = %q (%v), want 1", outputVer, e)
+	}
+	// Backfilled output is now searchable in both flat and grouped modes.
+	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, Limit: 50})
+	if e != nil || !held || len(lr.Hits) != 1 || lr.Hits[0].Call == nil || *lr.Hits[0].Call != 1 {
+		t.Fatalf("post-upgrade backfill hit = %+v held=%v err=%v", lr, held, e)
+	}
+	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, BySession: true, Limit: 50})
+	if e != nil || !held || len(lr.Sessions) != 1 || lr.Sessions[0].Hits != 1 {
+		t.Fatalf("post-upgrade backfill grouped = %+v held=%v err=%v", lr, held, e)
+	}
+	// Calling migrateSearch again is idempotent and keeps existing migrations happy.
+	if e := laptop.Store.migrateSearch(); e != nil {
+		t.Fatal(e)
+	}
+	if e := laptop.Store.migrateStructure(); e != nil {
+		t.Fatal(e)
+	}
+	if e := laptop.Store.migrateExport(); e != nil {
+		t.Fatal(e)
+	}
+	var outDocs int
+	if e := laptop.Store.db.QueryRow(`SELECT count(*) FROM search_docs WHERE field='output'`).Scan(&outDocs); e != nil || outDocs != 4 {
+		t.Fatalf("output docs count = %d (%v), want 4", outDocs, e)
+	}
+	// Recreated triggers keep output FTS synchronized on UPDATE (including by an older writer).
+	if _, e := laptop.Store.db.Exec(`UPDATE messages SET calls='[{"call":"c9","tool":"Bash","output":"updated_out_trigger"}]' WHERE key='codex:out'`); e != nil {
+		t.Fatal(e)
+	}
+	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"updated_out_trigger"}, Limit: 50})
+	if e != nil || !held || len(lr.Hits) != 1 || lr.Hits[0].Call == nil || *lr.Hits[0].Call != 0 {
+		t.Fatalf("post-upgrade trigger update hit = %+v held=%v err=%v", lr, held, e)
+	}
+}

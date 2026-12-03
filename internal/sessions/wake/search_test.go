@@ -136,3 +136,48 @@ func TestSQLFileFiltersAndErrors(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
+
+func TestSearchCallOutput(t *testing.T) {
+	d := waketest.New(t, t.TempDir())
+	d.Put(waketest.Session{Key: "codex:out", Agent: "codex", Project: "parser", UpdatedAt: 2000},
+		waketest.Message{Role: "assistant", Text: "checked build", Time: 2000})
+	d.Structure("codex:out", 1, sessions.Message{Calls: []sessions.Call{
+		{Call: "c0", Tool: "read", Input: "read alpha", Output: "output beta token123"},
+		{Call: "c1", Tool: "Bash", Input: "go test", Output: "FAIL: nil pointer err42", Error: true},
+		{Call: "c2", Tool: "Bash", Input: "bothmark in", Output: "bothmark out"},
+	}})
+	x := wake.Open(d.Path)
+	defer x.Close()
+
+	// Single and multi-term match within output.
+	r, e := x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"nil pointer", "err42"}, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 1 || r.Hits[0].Tool != "Bash" || !strings.Contains(r.Hits[0].Snippet, "nil pointer") {
+		t.Fatalf("multi-term output hit = %+v, %v", r, e)
+	}
+	// Combined with --tool and --errors.
+	r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"err42"}, Tool: "Bash", Errors: true, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 1 {
+		t.Fatalf("output + tool + errors = %+v, %v", r, e)
+	}
+	// Per-call filter enforcement: call 0 has token123 (read), call 1 is Bash without token123.
+	r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"token123"}, Tool: "Bash", Limit: 50})
+	if e != nil || len(r.Hits) != 0 {
+		t.Fatalf("cross-call tool/output false match = %+v, %v", r, e)
+	}
+	// Split terms across input vs output must NOT match.
+	for _, bySession := range []bool{false, true} {
+		r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"alpha", "beta"}, BySession: bySession, Limit: 50})
+		if e != nil || len(r.Hits) != 0 || len(r.Sessions) != 0 {
+			t.Fatalf("split input/output bySession=%v false match = %+v, %v", bySession, r, e)
+		}
+	}
+	// Both input and output matching counts once and prefers input for snippet.
+	r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"bothmark"}, Limit: 50})
+	if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 2 || !strings.Contains(r.Hits[0].Snippet, "bothmark in") {
+		t.Fatalf("both input+output hit = %+v, %v", r, e)
+	}
+	r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"bothmark"}, BySession: true, Limit: 50})
+	if e != nil || len(r.Sessions) != 1 || r.Sessions[0].Hits != 1 {
+		t.Fatalf("both input+output by-session = %+v, %v", r, e)
+	}
+}

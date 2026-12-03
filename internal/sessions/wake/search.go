@@ -233,9 +233,9 @@ func (x *Index) Search(ctx context.Context, q sessions.SearchQuery) (out session
 			sa = append(sa, a...)
 		}
 		if format != "" {
-			for _, field := range []string{"thinking", "input"} {
+			for _, field := range []string{"thinking", "input", "output"} {
 				alias, table := "e", "message_extras"
-				if field == "input" {
+				if field == "input" || field == "output" {
 					alias, table = "c", "tool_calls"
 				}
 				cond, a := termsSQL(alias+"."+field, q.Terms)
@@ -383,7 +383,7 @@ func (x *Index) searchBatch(ctx context.Context, tx *sql.Tx, ids []int64, valid 
 		if format == "2" {
 			files = `(SELECT coalesce(json_group_array(json_object('path',f.path,'op',f.op)),'[]') FROM tool_files f WHERE f.session_key=c.session_key AND f.seq=c.seq AND f.idx=c.idx)`
 		}
-		rows, err = tx.QueryContext(ctx, `SELECT m.id,c.call_id,c.name,coalesce(c.input,''),c.is_error,`+files+` FROM messages m JOIN tool_calls c ON c.session_key=m.session_key AND c.seq=m.seq WHERE m.id IN (`+in+`) ORDER BY m.id,c.idx`, args...)
+		rows, err = tx.QueryContext(ctx, `SELECT m.id,c.call_id,c.name,coalesce(c.input,''),coalesce(c.output,''),c.is_error,`+files+` FROM messages m JOIN tool_calls c ON c.session_key=m.session_key AND c.seq=m.seq WHERE m.id IN (`+in+`) ORDER BY m.id,c.idx`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -391,7 +391,7 @@ func (x *Index) searchBatch(ctx context.Context, tx *sql.Tx, ids []int64, valid 
 			var id int64
 			var c sessions.Call
 			var raw string
-			if err = rows.Scan(&id, &c.Call, &c.Tool, &c.Input, &c.Error, &raw); err != nil {
+			if err = rows.Scan(&id, &c.Call, &c.Tool, &c.Input, &c.Output, &c.Error, &raw); err != nil {
 				break
 			}
 			if valid[id] {
