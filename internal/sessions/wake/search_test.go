@@ -181,3 +181,25 @@ func TestSearchCallOutput(t *testing.T) {
 		t.Fatalf("both input+output by-session = %+v, %v", r, e)
 	}
 }
+
+func TestSearchCallOutputNULBytes(t *testing.T) {
+	d := waketest.New(t, t.TempDir())
+	d.Put(waketest.Session{Key: "codex:nul", Agent: "codex", Project: "parser", UpdatedAt: 2000},
+		waketest.Message{Role: "assistant", Text: "git diff -z", Time: 2000})
+	d.Structure("codex:nul", 1, sessions.Message{Calls: []sessions.Call{
+		{Call: "c0", Tool: "Bash", Input: "git diff --name-only -z", Output: "first\x00second"},
+	}})
+	x := wake.Open(d.Path)
+	defer x.Close()
+
+	for _, bySession := range []bool{false, true} {
+		r, e := x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"second"}, BySession: bySession, Limit: 50})
+		if e != nil || (bySession && (len(r.Sessions) != 1 || r.Sessions[0].Hits != 1)) || (!bySession && (len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 0)) {
+			t.Fatalf("wake NUL second (bySession=%v) = %+v, %v", bySession, r, e)
+		}
+		r, e = x.Search(context.Background(), sessions.SearchQuery{Terms: []string{"firstsecond"}, BySession: bySession, Limit: 50})
+		if e != nil || len(r.Hits) != 0 || len(r.Sessions) != 0 {
+			t.Fatalf("wake NUL firstsecond false match (bySession=%v) = %+v, %v", bySession, r, e)
+		}
+	}
+}

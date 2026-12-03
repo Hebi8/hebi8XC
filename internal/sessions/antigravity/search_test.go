@@ -82,3 +82,36 @@ func TestSearchACPCallOutput(t *testing.T) {
 		t.Fatalf("acp both input+output by-session = %+v, %v", r, e)
 	}
 }
+
+func TestSearchACPCallInputOutputBound16KiB(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if e := os.Mkdir(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	d := acptest.New(t, dir, "acpbound")
+	d.Put(0, "user", "big step", "", "", 1000)
+	d.Put(1, "assistant", "checked", "", "", 2000)
+	longIn := "IN_WITHIN_16K " + strings.Repeat("x", 16<<10) + " IN_BEYOND_16K"
+	longOut := "OUT_WITHIN_16K " + strings.Repeat("y", 16<<10) + " OUT_BEYOND_16K"
+	d.Transcript(
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "big step"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": []any{
+			map[string]any{"name": "run_command", "args": map[string]any{"command": longIn}},
+		}},
+		map[string]any{"step_index": 2, "type": "RUN_COMMAND", "content": longOut, "status": "DONE"},
+	)
+	x := Open(dir)
+
+	for _, term := range []string{"IN_WITHIN_16K", "OUT_WITHIN_16K"} {
+		r, e := sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{term}, Limit: 50})
+		if e != nil || len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 0 {
+			t.Fatalf("within-16k %s = %+v, %v", term, r, e)
+		}
+	}
+	for _, term := range []string{"IN_BEYOND_16K", "OUT_BEYOND_16K"} {
+		r, e := sessions.ScanSearch(ctx, x, sessions.SearchQuery{Terms: []string{term}, Limit: 50})
+		if e != nil || len(r.Hits) != 0 {
+			t.Fatalf("beyond-16k %s unexpectedly matched = %+v, %v", term, r, e)
+		}
+	}
+}

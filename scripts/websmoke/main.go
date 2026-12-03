@@ -276,11 +276,12 @@ func archivedSearch(attic string, partial bool, note string) string {
 		nodes: v.nodes.map(n => n.id === ` + q(attic) + ` ? { id: n.id, name: n.name, searched: 'archive', partial: ` + fmt.Sprint(partial) + `, note: ` + q(note) + ` } : n) } : v`
 }
 
-// archivedReading rewrites attic's kept session to from:"archive" and gone:true.
-func archivedReading(attic, key string) string {
+// archivedReading rewrites attic's kept session to from:"archive", online:false,
+// gone:true, optional nodeName and note, preserving cached_at so origin notes render.
+func archivedReading(attic, key, nodeName, note string) string {
 	return `__t.edit = (url, v) => {
-		if (url.includes('/sessions/messages')) return { ...v, from: 'archive', note: '', session: { ...v.session, gone: true } };
-		if (url.includes('/sessions?') || url.endsWith('/sessions')) return { ...v, sessions: (v.sessions || []).map(s => s.node_id === ` + q(attic) + ` && s.key === ` + q(key) + ` ? { ...s, gone: true } : s) };
+		if (url.includes('/sessions/messages')) return { ...v, from: 'archive', cached_at: v.cached_at || '2026-11-09T08:00:00Z', note: ` + q(note) + `, session: { ...v.session, node: ` + q(nodeName) + `, online: false, gone: true } };
+		if (url.includes('/sessions?') || url.endsWith('/sessions')) return { ...v, sessions: (v.sessions || []).map(s => s.node_id === ` + q(attic) + ` && s.key === ` + q(key) + ` ? { ...s, node: ` + q(nodeName) + `, online: false, gone: true } : s) };
 		return v;
 	}`
 }
@@ -740,16 +741,24 @@ func run() int {
 		row(attic), js[string](k, `__t.note()`))
 
 	fmt.Println("# a gone session read from an archive node")
-	k.c.eval(archivedReading(attic, d.Kept), nil)
+	const archiveReadingNote = "anchor scan stopped at its budget; the returned window is partial"
+	k.c.eval(archivedReading(attic, d.Kept, "studio-laptop-long", archiveReadingNote), nil)
 	k.c.eval(`__t.press('mode-list'); __t.filter(`+q(attic)+`)`, nil)
-	k.await(`document.querySelector('#list > li[data-key=` + q(d.Kept) + `]') && document.querySelector('#list > li[data-key=` + q(d.Kept) + `]').textContent.includes('archived')`)
+	k.await(`document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status') && document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status').textContent.includes('archived')`)
+	k.check("a gone session on a long offline machine name keeps its archived badge unclipped in wide view",
+		js[bool](k, `(() => {
+			const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status');
+			return Boolean(s) && s.textContent.includes('offline') && s.textContent.includes('archived') &&
+				s.offsetWidth > 0 && s.scrollWidth <= s.clientWidth;
+		})()`),
+		js[string](k, `(() => { const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status'); return s ? s.textContent + ' ' + s.scrollWidth + '/' + s.clientWidth + ' ow=' + s.offsetWidth : 'missing'; })()`))
 	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
 	k.await(`__t.seqs().length === 2 && document.getElementById('meta').textContent.includes('archived')`)
 	k.c.eval(`__t.edit = null`, nil)
-	k.check("a gone session shows archived in the list and heading, and archive source in notes",
-		strings.Contains(js[string](k, `document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .where').textContent`), "archived") &&
-			strings.Contains(js[string](k, `document.getElementById('meta').textContent`), "archived") &&
-			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "Read from an archive node"),
+	k.check("a gone session shows archived in the list and heading, and both archive origin and note in notes",
+		strings.Contains(js[string](k, `document.getElementById('meta').textContent`), "archived") &&
+			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "Read from an archive node") &&
+			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), archiveReadingNote),
 		js[string](k, `document.getElementById('meta').textContent`), js[string](k, `document.getElementById('notes').textContent`))
 	k.c.eval(`__t.filter(''); __t.press('mode-search')`, nil)
 
@@ -1104,13 +1113,23 @@ func run() int {
 			strings.HasSuffix(row(attic), "说明："+archiveNote) &&
 			js[string](k, `__t.note()`) == "没有找到。但这次搜索不完整，不能说明没有。",
 		row(attic), js[string](k, `__t.note()`))
-	k.c.eval(archivedReading(attic, d.Kept), nil)
+	k.c.eval(archivedReading(attic, d.Kept, "studio-laptop-long", archiveReadingNote), nil)
+	k.c.eval(`__t.press('mode-list'); __t.filter(`+q(attic)+`)`, nil)
+	k.await(`document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status') && document.querySelector('#list > li[data-key=` + q(d.Kept) + `] .status').textContent.includes('已归档')`)
+	k.check("in a narrow Chinese window a gone session on a long machine name keeps its 已归档 badge unclipped",
+		js[bool](k, `(() => {
+			const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status');
+			return Boolean(s) && s.textContent.includes('离线') && s.textContent.includes('已归档') &&
+				s.offsetWidth > 0 && s.scrollWidth <= s.clientWidth;
+		})()`),
+		js[string](k, `(() => { const s = document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .status'); return s ? s.textContent + ' ' + s.scrollWidth + '/' + s.clientWidth + ' ow=' + s.offsetWidth : 'missing'; })()`))
 	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
 	k.await(`__t.seqs().length === 2 && document.getElementById('meta').textContent.includes('已归档')`)
 	k.c.eval(`__t.edit = null`, nil)
-	k.check("a gone session read from an archive node is said in Chinese and fits the narrow window",
+	k.check("a gone session read from an archive node is said in Chinese with both archive origin and note, and fits the narrow window",
 		strings.Contains(js[string](k, `document.getElementById('meta').textContent`), "已归档") &&
 			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "从归档节点读取") &&
+			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), archiveReadingNote) &&
 			js[bool](k, `document.documentElement.scrollWidth <= document.documentElement.clientWidth`),
 		js[string](k, `document.getElementById('meta').textContent`), js[string](k, `document.getElementById('notes').textContent`))
 

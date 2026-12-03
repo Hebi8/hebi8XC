@@ -27,7 +27,7 @@ func (s *Store) migrateSearch() error {
 	var version, outputVersion string
 	tx.QueryRow("SELECT v FROM meta WHERE k='search_schema'").Scan(&version)
 	tx.QueryRow("SELECT v FROM meta WHERE k='search_output_schema'").Scan(&outputVersion)
-	if exists > 0 && version == "2" && outputVersion == "1" {
+	if exists > 0 && version == "2" && outputVersion == "2" {
 		return nil
 	}
 	if exists == 0 {
@@ -49,10 +49,28 @@ func (s *Store) migrateSearch() error {
 	}
 	// SQLite substr(blob) caps bytes; casting drops at most a trailing partial
 	// rune at the Go reader, so each independent indexed value stays at 4 KiB.
+	// Embedded NUL bytes (e.g. git -z / find -print0) are mapped to 0x1F so
+	// SQLite LIKE does not truncate at NUL and trigram FTS never bridges across NUL.
+	cleanJSONField := func(path string) string {
+		blob := `substr(cast(coalesce(json_extract(c.value,'` + path + `'),'') AS blob),1,4096)`
+		return `CASE WHEN instr(` + blob + `,x'00')=0 THEN cast(` + blob + ` AS text) ELSE (` +
+			`WITH RECURSIVE clean(out,rest) AS (` +
+			`SELECT x'',` + blob + ` UNION ALL ` +
+			`SELECT CASE WHEN instr(rest,x'00')=0 THEN out||rest ELSE out||substr(rest,1,instr(rest,x'00')-1)||x'1f' END,` +
+			`CASE WHEN instr(rest,x'00')=0 THEN x'' ELSE substr(rest,instr(rest,x'00')+1) END ` +
+			`FROM clean WHERE length(rest)>0) ` +
+			`SELECT cast(out AS text) FROM clean WHERE length(rest)=0 LIMIT 1) END`
+	}
+	insertInput := func(from, where string) string {
+		return `
+ INSERT INTO search_docs(node,key,gen,id,field,call,text)
+ SELECT m.node,m.key,m.gen,m.id,'input',c.key,` + cleanJSONField("$.input") + `
+ FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.input'),'')<>'';`
+	}
 	insertOutput := func(from, where string) string {
 		return `
  INSERT INTO search_docs(node,key,gen,id,field,call,text)
- SELECT m.node,m.key,m.gen,m.id,'output',c.key,cast(substr(cast(coalesce(json_extract(c.value,'$.output'),'') AS blob),1,4096) AS text)
+ SELECT m.node,m.key,m.gen,m.id,'output',c.key,` + cleanJSONField("$.output") + `
  FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.output'),'')<>'';`
 	}
 	insert := func(from, where string) string {
@@ -60,10 +78,8 @@ func (s *Store) migrateSearch() error {
  INSERT INTO search_docs(node,key,gen,id,field,call,text)
  SELECT m.node,m.key,m.gen,m.id,'text',-1,cast(substr(cast(m.text AS blob),1,4096) AS text) FROM ` + from + ` m ` + where + ` AND m.text<>'';
  INSERT INTO search_docs(node,key,gen,id,field,call,text)
- SELECT m.node,m.key,m.gen,m.id,'thinking',-1,cast(substr(cast(m.thinking AS blob),1,4096) AS text) FROM ` + from + ` m ` + where + ` AND m.thinking<>'';
- INSERT INTO search_docs(node,key,gen,id,field,call,text)
- SELECT m.node,m.key,m.gen,m.id,'input',c.key,cast(substr(cast(coalesce(json_extract(c.value,'$.input'),'') AS blob),1,4096) AS text)
- FROM ` + from + ` m, json_each(m.calls) c ` + where + ` AND c.type='object' AND coalesce(json_extract(c.value,'$.input'),'')<>'';` +
+ SELECT m.node,m.key,m.gen,m.id,'thinking',-1,cast(substr(cast(m.thinking AS blob),1,4096) AS text) FROM ` + from + ` m ` + where + ` AND m.thinking<>'';` +
+			insertInput(from, where) +
 			insertOutput(from, where) + `
  INSERT INTO search_files(node,key,gen,id,call,path,op,error)
  SELECT m.node,m.key,m.gen,m.id,c.key,json_extract(f.value,'$.path'),json_extract(f.value,'$.op'),coalesce(json_extract(c.value,'$.error'),0)
@@ -91,14 +107,14 @@ func (s *Store) migrateSearch() error {
 		if version != "2" {
 			_, err = tx.Exec("DELETE FROM search_docs WHERE text='' OR text IS NULL")
 		}
-		if err == nil && outputVersion != "1" {
-			_, err = tx.Exec("DELETE FROM search_docs WHERE field='output';" + insertOutput("messages", "WHERE 1"))
+		if err == nil && outputVersion != "2" {
+			_, err = tx.Exec("DELETE FROM search_docs WHERE field IN ('input','output');" + insertInput("messages", "WHERE 1") + insertOutput("messages", "WHERE 1"))
 		}
 	}
 	if err != nil {
 		return err
 	}
-	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(k,v) VALUES ('search_schema','2'),('search_output_schema','1')"); err != nil {
+	if _, err = tx.Exec("INSERT OR REPLACE INTO meta(k,v) VALUES ('search_schema','2'),('search_output_schema','2')"); err != nil {
 		return err
 	}
 	return tx.Commit()

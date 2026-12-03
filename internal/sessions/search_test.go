@@ -309,8 +309,8 @@ func TestSearchCopiesCallOutputAndUpgradeBackfill(t *testing.T) {
 	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer); e != nil || searchVer != "2" {
 		t.Fatalf("meta.search_schema = %q (%v), want 2", searchVer, e)
 	}
-	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer); e != nil || outputVer != "1" {
-		t.Fatalf("meta.search_output_schema = %q (%v), want 1", outputVer, e)
+	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer); e != nil || outputVer != "2" {
+		t.Fatalf("meta.search_output_schema = %q (%v), want 2", outputVer, e)
 	}
 	// Backfilled output is now searchable in both flat and grouped modes.
 	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, Limit: 50})
@@ -342,5 +342,36 @@ func TestSearchCopiesCallOutputAndUpgradeBackfill(t *testing.T) {
 	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"updated_out_trigger"}, Limit: 50})
 	if e != nil || !held || len(lr.Hits) != 1 || lr.Hits[0].Call == nil || *lr.Hits[0].Call != 0 {
 		t.Fatalf("post-upgrade trigger update hit = %+v held=%v err=%v", lr, held, e)
+	}
+}
+
+func TestSearchCopiesCallOutputNULBytes(t *testing.T) {
+	desk, laptop, net := pair(t)
+	desk.src.put("codex:nul", "NUL output", 2000, "git diff -z")
+	m := &desk.src.messages["codex:nul"][0]
+	m.Role = "assistant"
+	m.Kind = "text"
+	m.Structure = 2
+	s := desk.src.sessions["codex:nul"]
+	s.Structure = 2
+	desk.src.sessions["codex:nul"] = s
+	m.Calls = []Call{
+		{Call: "c0", Tool: "Bash", Input: "git diff --name-only -z", Output: "first\x00second"},
+	}
+	net.sync()
+	if _, _, e := laptop.readAll("desk", "codex:nul", 50); e != nil {
+		t.Fatal(e)
+	}
+	desk.online = false
+
+	for _, bySession := range []bool{false, true} {
+		r, e := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"second"}, BySession: bySession, Limit: 50})
+		if e != nil || (bySession && (len(r.Sessions) != 1 || r.Sessions[0].Hits != 1)) || (!bySession && (len(r.Hits) != 1 || r.Hits[0].Call == nil || *r.Hits[0].Call != 0)) {
+			t.Fatalf("copies NUL second (bySession=%v) = %+v, %v", bySession, r, e)
+		}
+		r, e = laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"firstsecond"}, BySession: bySession, Limit: 50})
+		if e != nil || len(r.Hits) != 0 || len(r.Sessions) != 0 {
+			t.Fatalf("copies NUL firstsecond false match (bySession=%v) = %+v, %v", bySession, r, e)
+		}
 	}
 }

@@ -235,10 +235,12 @@ func (x *Index) Search(ctx context.Context, q sessions.SearchQuery) (out session
 		if format != "" {
 			for _, field := range []string{"thinking", "input", "output"} {
 				alias, table := "e", "message_extras"
+				col := alias + "." + field
 				if field == "input" || field == "output" {
 					alias, table = "c", "tool_calls"
+					col = sqlNoNUL(alias + "." + field)
 				}
-				cond, a := termsSQL(alias+"."+field, q.Terms)
+				cond, a := termsSQL(col, q.Terms)
 				sa = append(sa, a...)
 				or = append(or, "(r.valid=1 AND EXISTS(SELECT 1 FROM "+table+" "+alias+" WHERE "+alias+".session_key=m.session_key AND "+alias+".seq=m.seq AND "+cond+"))")
 			}
@@ -324,6 +326,20 @@ func (x *Index) Search(ctx context.Context, q sessions.SearchQuery) (out session
 		}
 	}
 	return out, nil
+}
+
+// sqlNoNUL maps embedded NUL bytes (e.g. git -z / find -print0) to ASCII unit
+// separator (0x1F) so SQLite LIKE does not truncate at NUL and never bridges
+// tokens across it. Rows without NUL take the fast instr() branch.
+func sqlNoNUL(expr string) string {
+	return `(CASE WHEN instr(cast(coalesce(` + expr + `,'') AS blob),x'00')=0 THEN coalesce(` + expr + `,'') ELSE (` +
+		`WITH RECURSIVE clean(out,rest) AS (` +
+		`SELECT x'',cast(coalesce(` + expr + `,'') AS blob) ` +
+		`UNION ALL ` +
+		`SELECT CASE WHEN instr(rest,x'00')=0 THEN out||rest ELSE out||substr(rest,1,instr(rest,x'00')-1)||x'1f' END,` +
+		`CASE WHEN instr(rest,x'00')=0 THEN x'' ELSE substr(rest,instr(rest,x'00')+1) END ` +
+		`FROM clean WHERE length(rest)>0) ` +
+		`SELECT cast(out AS text) FROM clean WHERE length(rest)=0 LIMIT 1) END)`
 }
 
 func termsSQL(field string, terms []string) (string, []any) {

@@ -19,7 +19,12 @@ import (
 	"github.com/Hebi8/hebi8XC/internal/sessions"
 )
 
-const defaultSearchTimeout = 12 * time.Second
+const (
+	defaultSessionsTimeout = 15 * time.Second
+	defaultSearchTimeout   = 12 * time.Second
+	defaultShowTimeout     = 60 * time.Second
+	defaultEOFDrainTimeout = 5 * time.Second
+)
 
 // ControlClient is the subset of *control.Client used by the MCP server.
 type ControlClient interface {
@@ -28,18 +33,24 @@ type ControlClient interface {
 
 // Config configures an MCP Server.
 type Config struct {
-	Client        ControlClient
-	ServerVersion string
-	Now           func() time.Time
-	SearchTimeout time.Duration
+	Client          ControlClient
+	ServerVersion   string
+	Now             func() time.Time
+	SessionsTimeout time.Duration
+	SearchTimeout   time.Duration
+	ShowTimeout     time.Duration
+	EOFDrainTimeout time.Duration
 }
 
 // Server serves read-only h8c MCP tools over JSON-RPC 2.0 stdio streams.
 type Server struct {
-	client        ControlClient
-	serverVersion string
-	now           func() time.Time
-	searchTimeout time.Duration
+	client          ControlClient
+	serverVersion   string
+	now             func() time.Time
+	sessionsTimeout time.Duration
+	searchTimeout   time.Duration
+	showTimeout     time.Duration
+	eofDrainTimeout time.Duration
 }
 
 // New constructs a Server with defaults filled in.
@@ -52,15 +63,30 @@ func New(cfg Config) *Server {
 	if now == nil {
 		now = time.Now
 	}
+	sessionsTimeout := cfg.SessionsTimeout
+	if sessionsTimeout <= 0 {
+		sessionsTimeout = defaultSessionsTimeout
+	}
 	searchTimeout := cfg.SearchTimeout
 	if searchTimeout <= 0 {
 		searchTimeout = defaultSearchTimeout
 	}
+	showTimeout := cfg.ShowTimeout
+	if showTimeout <= 0 {
+		showTimeout = defaultShowTimeout
+	}
+	eofDrainTimeout := cfg.EOFDrainTimeout
+	if eofDrainTimeout <= 0 {
+		eofDrainTimeout = defaultEOFDrainTimeout
+	}
 	return &Server{
-		client:        cfg.Client,
-		serverVersion: version,
-		now:           now,
-		searchTimeout: searchTimeout,
+		client:          cfg.Client,
+		serverVersion:   version,
+		now:             now,
+		sessionsTimeout: sessionsTimeout,
+		searchTimeout:   searchTimeout,
+		showTimeout:     showTimeout,
+		eofDrainTimeout: eofDrainTimeout,
 	}
 }
 
@@ -187,6 +213,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 
 	var streamMode framingMode
 	var retErr error
+	var gotEOF bool
 
 loop:
 	for {
@@ -196,6 +223,7 @@ loop:
 			break loop
 		case fr, ok := <-frames:
 			if !ok {
+				gotEOF = true
 				break loop
 			}
 			if connCtx.Err() != nil {
@@ -203,7 +231,9 @@ loop:
 				break loop
 			}
 			if fr.err != nil {
-				if !errors.Is(fr.err, io.EOF) {
+				if errors.Is(fr.err, io.EOF) {
+					gotEOF = true
+				} else {
 					retErr = fr.err
 					cancelAll()
 				}
@@ -220,7 +250,30 @@ loop:
 		}
 	}
 
-	state.wg.Wait()
+	if gotEOF && connCtx.Err() == nil {
+		drained := make(chan struct{})
+		go func() {
+			state.wg.Wait()
+			close(drained)
+		}()
+		timer := time.NewTimer(s.eofDrainTimeout)
+		select {
+		case <-drained:
+			timer.Stop()
+		case <-connCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				retErr = ctx.Err()
+			}
+			<-drained
+		case <-timer.C:
+			cancelAll()
+			<-drained
+		}
+	} else {
+		cancelAll()
+		state.wg.Wait()
+	}
 	cancelAll()
 
 	if werr := state.getWriteErr(); werr != nil {
@@ -756,8 +809,10 @@ func (s *Server) callSessions(ctx context.Context, argsRaw []byte) (CallToolResu
 		q.Set("since", strconv.FormatInt(ms, 10))
 	}
 
+	sctx, cancel := context.WithTimeout(ctx, s.sessionsTimeout)
+	defer cancel()
 	var list sessions.Listing
-	if err := s.client.Get(ctx, "/v1/sessions?"+q.Encode(), &list); err != nil {
+	if err := s.client.Get(sctx, "/v1/sessions?"+q.Encode(), &list); err != nil {
 		return toolError(err), nil
 	}
 	if list.Nodes == nil {
@@ -1019,6 +1074,10 @@ func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, 
 		return toolError(fmt.Errorf("%q is not NODE/KEY", args.Ref)), nil
 	}
 
+	if args.Limit != nil && *args.Limit < 0 {
+		return toolError(errors.New("limit must be >= 0")), nil
+	}
+
 	q := url.Values{"key": {key}}
 	if nodeName != "" {
 		q.Set("node", nodeName)
@@ -1074,20 +1133,17 @@ func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, 
 			after = *args.After
 		}
 		limit := 50
-		if args.Limit != nil {
-			if *args.Limit < 0 {
-				return toolError(errors.New("limit must be >= 0")), nil
-			}
-			if *args.Limit > 0 {
-				limit = min(*args.Limit, sessions.MaxPage)
-			}
+		if args.Limit != nil && *args.Limit > 0 {
+			limit = min(*args.Limit, sessions.MaxPage)
 		}
 		q.Set("after", strconv.FormatInt(after, 10))
 		q.Set("limit", strconv.Itoa(limit))
 	}
 
+	sctx, cancel := context.WithTimeout(ctx, s.showTimeout)
+	defer cancel()
 	var r sessions.Reading
-	if err := s.client.Get(ctx, "/v1/sessions/messages?"+q.Encode(), &r); err != nil {
+	if err := s.client.Get(sctx, "/v1/sessions/messages?"+q.Encode(), &r); err != nil {
 		return toolError(err), nil
 	}
 	if !args.All {

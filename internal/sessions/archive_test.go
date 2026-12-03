@@ -1888,7 +1888,7 @@ func TestMigrateArchiveAdditiveColumnsFromEarlierStage1(t *testing.T) {
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer)
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer)
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='archive_schema'`).Scan(&archVer)
-	if schemaVer != "2" || searchVer != "2" || outputVer != "1" || archVer != "3" {
+	if schemaVer != "2" || searchVer != "2" || outputVer != "2" || archVer != "3" {
 		t.Fatalf("meta versions = schema:%q search:%q output:%q archive:%q", schemaVer, searchVer, outputVer, archVer)
 	}
 }

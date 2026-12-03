@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/control"
@@ -943,6 +944,7 @@ func TestShowToolAroundPagingMetaAndErrors(t *testing.T) {
 		`{"ref":"desk/claude:a1","around":10,"before":400,"following":100}`,
 		`{"ref":"desk/claude:a1","around":10,"before":-1}`,
 		`{"ref":"desk/claude:a1","around":10,"rev":-1}`,
+		`{"ref":"desk/claude:a1","around":10,"limit":-1}`,
 		`{"ref":"desk/claude:a1","rev":1}`,
 		`{"ref":"desk/claude:a1","before":2}`,
 		`{"ref":"desk/claude:a1","following":2}`,
@@ -1021,4 +1023,69 @@ func TestContentLengthFramingErrorsAndContextCancel(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("canceled Serve wrote output: %q", out.String())
 	}
+}
+
+func TestEOFDrainTimeoutCancelsHungClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var clientErr error
+		srv := New(Config{
+			EOFDrainTimeout: 5 * time.Second,
+			ShowTimeout:     60 * time.Second,
+			Client: fakeClient{fn: func(ctx context.Context, _ string, _ any) error {
+				<-ctx.Done()
+				clientErr = ctx.Err()
+				return ctx.Err()
+			}},
+		})
+		start := time.Now()
+		var out bytes.Buffer
+		err := srv.Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{"ref":"desk/codex:a"}}}`+"\n"), &out)
+		if err != nil {
+			t.Fatalf("Serve err = %v, want nil", err)
+		}
+		if !errors.Is(clientErr, context.Canceled) {
+			t.Errorf("client err = %v, want context.Canceled", clientErr)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Second {
+			t.Errorf("EOF drain elapsed = %v, want 5s", elapsed)
+		}
+		if out.Len() != 0 {
+			t.Errorf("hung call after EOF drain wrote output: %q", out.String())
+		}
+	})
+}
+
+func TestSessionsAndShowDefaultAndConfiguredTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			req  string
+			want time.Duration
+		}{
+			{"sessions", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sessions","arguments":{}}}`, defaultSessionsTimeout},
+			{"show", `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show","arguments":{"ref":"desk/codex:a"}}}`, defaultShowTimeout},
+		} {
+			var gotRemaining time.Duration
+			var gotDeadline bool
+			srv := New(Config{
+				EOFDrainTimeout: 2 * time.Minute,
+				Client: fakeClient{fn: func(ctx context.Context, _ string, _ any) error {
+					if d, ok := ctx.Deadline(); ok {
+						gotDeadline = true
+						gotRemaining = time.Until(d)
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}},
+			})
+			start := time.Now()
+			res := decodeToolResult(t, runNewlineRequests(t, srv, tc.req)[0])
+			if !res.IsError || !strings.Contains(res.Content[0].Text, context.DeadlineExceeded.Error()) {
+				t.Errorf("%s timeout result = %+v", tc.name, res)
+			}
+			if !gotDeadline || gotRemaining != tc.want || time.Since(start) != tc.want {
+				t.Errorf("%s deadline ok=%v remaining=%v elapsed=%v, want %v", tc.name, gotDeadline, gotRemaining, time.Since(start), tc.want)
+			}
+		}
+	})
 }

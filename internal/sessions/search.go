@@ -566,6 +566,14 @@ func ScanSearch(ctx context.Context, source Source, q SearchQuery) (out LocalSea
 				if q.TimeMatch(m, s) && (!q.CallFilter() || m.Role != "user") && ((m.Kind == "" && q.NeedsStructure()) || (level < 2 && q.FileFilter())) {
 					missing[s.Key] = s.UpdatedAt
 				}
+				if len(m.Calls) > 0 {
+					calls := slices.Clone(m.Calls)
+					for i := range calls {
+						calls[i].Input, _ = cutBytes(calls[i].Input, 16<<10)
+						calls[i].Output, _ = cutBytes(calls[i].Output, 16<<10)
+					}
+					m.Calls = calls
+				}
 				out.Hits = append(out.Hits, MatchMessage(q, s, m)...)
 				after = m.ID
 			}

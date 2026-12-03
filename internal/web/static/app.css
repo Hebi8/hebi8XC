@@ -181,14 +181,18 @@ summary { cursor: pointer; color: var(--dim); }
   white-space: nowrap;
 }
 #list .m span, #hits .m span { flex: none; }
+#list .m .who { display: flex; align-items: baseline; flex: 0 1 auto; min-width: 0; max-width: 45%; }
+#list .m .who.has-status { max-width: 60%; }
 #list .m .where, #hits .m .where { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+#list .m .who .where { max-width: none; }
+#list .m .status { flex: 0 0 auto; white-space: nowrap; }
 #list .m .grow, #hits .m .grow { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* A narrow list has no room for all of it in one line, and what gave way
    was the project. There it is two lines: the machine and the time, then
    the agent with the project, and the count. */
 @media (max-width: 32rem) {
   #list .m, #hits .m { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 0.6rem; }
-  #list .m .where, #hits .m .where { grid-area: 1 / 1; max-width: none; }
+  #list .m .who, #list .m .who.has-status, #hits .m .where { grid-area: 1 / 1; max-width: none; }
   #list .m .when, #hits .m .when { grid-area: 1 / 2; justify-self: end; }
   #list .m .grow, #hits .m .grow { grid-area: 2 / 1; }
   #list .m .count, #hits .m .count { grid-area: 2 / 2; justify-self: end; }

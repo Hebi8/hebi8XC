@@ -380,10 +380,13 @@
     li.tabIndex = 0;
     li.append(el('div', 't', s.title || s.key));
     const m = el('div', 'm');
-    let where = s.node || s.node_id;
-    if (!s.online) where += ` · ${T.offline}`;
-    if (s.gone) where += ` · ${T.archivedSession}`;
-    m.append(el('span', s.online ? 'where' : 'where off', where));
+    const flags = [];
+    if (!s.online) flags.push(T.offline);
+    if (s.gone) flags.push(T.archivedSession);
+    const who = el('span', flags.length ? 'who has-status' : 'who');
+    who.append(el('span', s.online ? 'where' : 'where off', s.node || s.node_id));
+    if (flags.length) who.append(el('span', s.online ? 'status' : 'status off', ` · ${flags.join(' · ')}`));
+    m.append(who);
     m.append(el('span', 'grow', [s.agent, s.project].filter(Boolean).join(' · ')));
     m.append(el('span', 'count', T.count(s.messages)));
     m.append(el('span', 'when', when(s.updated_at)));
@@ -905,9 +908,12 @@
       const shownHere = r.messages.map(m => message(m, open.base));
       $('messages').append(...shownHere);
       const notes = [];
+      if (r.from === 'archive') {
+        notes.push(T.fromArchive(r.cached_at ? when(r.cached_at) : ''));
+      } else if (r.from === 'cache' && r.cached_at && !(r.note && r.note.includes('this is the copy from '))) {
+        notes.push(T.fromCopy(when(r.cached_at)));
+      }
       if (r.note) notes.push(r.note);
-      else if (r.from === 'archive') notes.push(T.fromArchive(r.cached_at ? when(r.cached_at) : ''));
-      else if (r.from === 'cache' && r.cached_at) notes.push(T.fromCopy(when(r.cached_at)));
       if (r.stale) notes.push(T.stale);
       if (r.incomplete) notes.push(T.incomplete);
       // Without calls in the record, a message without calls says nothing.
