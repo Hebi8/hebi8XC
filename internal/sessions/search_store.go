@@ -91,7 +91,20 @@ func (s *Store) migrateSearch() error {
 	return tx.Commit()
 }
 
-func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (out LocalSearchResult, held bool, err error) {
+type copySearchOpts struct {
+	archive  bool
+	goneOnly bool
+}
+
+func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (LocalSearchResult, bool, error) {
+	return s.searchCopies(ctx, node, q, copySearchOpts{})
+}
+
+func (s *Store) SearchArchive(ctx context.Context, node string, q SearchQuery, goneOnly bool) (LocalSearchResult, bool, error) {
+	return s.searchCopies(ctx, node, q, copySearchOpts{archive: true, goneOnly: goneOnly})
+}
+
+func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, opts copySearchOpts) (out LocalSearchResult, held bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var through int64
@@ -124,13 +137,46 @@ func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (o
 		return out, false, err
 	}
 	defer tx.Rollback()
-	var count int
-	err = tx.QueryRowContext(ctx, "SELECT count(*) FROM content WHERE node=?", node).Scan(&count)
-	held = count > 0
-	if err != nil || !held {
-		return out, held, err
+
+	var contentCount int
+	switch {
+	case !opts.archive:
+		err = tx.QueryRowContext(ctx, "SELECT count(*) FROM content WHERE node=?", node).Scan(&contentCount)
+		held = contentCount > 0
+		if err != nil || !held {
+			return out, held, err
+		}
+	case !opts.goneOnly:
+		var sessionCount int
+		err = tx.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM content WHERE node=?),
+			(SELECT count(*) FROM sessions s LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key
+			 WHERE s.node=? AND s.deleted=0 AND COALESCE(ss.purged,0)=0)`, node, node).Scan(&contentCount, &sessionCount)
+		held = contentCount > 0 || sessionCount > 0
+		if err != nil || !held {
+			return out, held, err
+		}
+	default:
+		var known int
+		err = tx.QueryRowContext(ctx, `SELECT
+			(SELECT count(*) FROM content c JOIN sessions s ON s.node=c.node AND s.key=c.key
+			 JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
+			 WHERE c.node=? AND s.deleted=0 AND ss.gone=1 AND ss.purged=0),
+			(SELECT EXISTS(SELECT 1 FROM sessions WHERE node=?) OR EXISTS(SELECT 1 FROM nodes WHERE node=?) OR EXISTS(SELECT 1 FROM content WHERE node=?))`,
+			node, node, node, node).Scan(&contentCount, &known)
+		held = contentCount > 0 || known > 0
+		if err != nil || !held {
+			return out, held, err
+		}
+		if contentCount == 0 {
+			return out, true, nil
+		}
 	}
-	where := []string{"s.node=?", "s.deleted=0"}
+
+	where := []string{"s.node=?", "s.deleted=0", "COALESCE(ss.purged,0)=0"}
+	if opts.goneOnly {
+		where = append(where, "COALESCE(ss.gone,0)=1")
+	}
 	args := []any{node}
 	if q.Agent != "" {
 		where = append(where, "s.agent=?")
@@ -150,6 +196,36 @@ func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (o
 		scopeWhere = append(scopeWhere, "s.created_at<=?")
 		scopeArgs = append(scopeArgs, q.Until)
 	}
+	if opts.archive && !opts.goneOnly {
+		var unmirrored int
+		var newest int64
+		err = tx.QueryRowContext(ctx, `
+			SELECT count(*), COALESCE(max(s.updated_at), 0)
+			FROM sessions s
+			LEFT JOIN content c ON c.node=s.node AND c.key=s.key
+			LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key
+			LEFT JOIN nodes n ON n.node=s.node
+			WHERE `+strings.Join(scopeWhere, " AND ")+`
+			  AND (
+			    c.node IS NULL
+			    OR (
+			      COALESCE(ss.gone, 0) = 0
+			      AND (
+			        c.rev < s.rev
+			        OR (COALESCE(ss.copy_epoch, '') <> '' AND ss.copy_epoch <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
+			      )
+			    )
+			  )`, scopeArgs...).Scan(&unmirrored, &newest)
+		if err != nil {
+			return out, held, err
+		}
+		if unmirrored > 0 {
+			out.Missing(unmirrored, newest, "unmirrored copies", false)
+		}
+		if contentCount == 0 {
+			return out, held, nil
+		}
+	}
 	if q.Since > 0 {
 		where = append(where, "coalesce(nullif(m.ts,0),s.updated_at)>=?")
 		args = append(args, q.Since)
@@ -158,10 +234,10 @@ func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (o
 		where = append(where, "coalesce(nullif(m.ts,0),s.updated_at)<=?")
 		args = append(args, q.Until)
 	}
-	from := ` FROM messages m JOIN content c ON c.node=m.node AND c.key=m.key AND c.gen=m.gen JOIN sessions s ON s.node=m.node AND s.key=m.key LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev `
+	from := ` FROM messages m JOIN content c ON c.node=m.node AND c.key=m.key AND c.gen=m.gen JOIN sessions s ON s.node=m.node AND s.key=m.key LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev `
 	// An incomplete copy can hide later assistant rows even if its retained
 	// prefix contains only users or lies before the message time window.
-	affectedSQL := `SELECT s.key,s.updated_at newest,1 incomplete FROM content c JOIN sessions s ON s.node=c.node AND s.key=c.key WHERE ` + strings.Join(scopeWhere, " AND ") + ` AND c.complete=0`
+	affectedSQL := `SELECT s.key,s.updated_at newest,1 incomplete FROM content c JOIN sessions s ON s.node=c.node AND s.key=c.key LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key WHERE ` + strings.Join(scopeWhere, " AND ") + ` AND c.complete=0`
 	affectedArgs := append([]any{}, scopeArgs...)
 	affectedSQL += " UNION SELECT s.key,s.updated_at,1" + from + " WHERE " + strings.Join(where, " AND ") + " AND c.complete=0"
 	affectedArgs = append(affectedArgs, args...)
@@ -191,7 +267,7 @@ func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (o
 		if err = coverage.Scan(&incomplete, &count, &newest); err != nil {
 			break
 		}
-		out.Missing(count, newest, MissingReason(q, incomplete), true)
+		out.Missing(count, newest, MissingReason(q, incomplete), !opts.archive)
 	}
 	re := coverage.Err()
 	coverage.Close()

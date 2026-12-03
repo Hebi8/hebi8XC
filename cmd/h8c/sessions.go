@@ -40,10 +40,14 @@ func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.L
 		return nil, nil, err
 	}
 	svc := &sessions.Service{
-		Self:  sessions.Peer{ID: ident.ID, Name: ident.Name, Version: buildinfo.String()},
-		Store: store,
-		Now:   time.Now,
-		Log:   log,
+		Self:    sessions.Peer{ID: ident.ID, Name: ident.Name, Version: buildinfo.String(), Archive: o.archive},
+		Store:   store,
+		Archive: o.archive,
+		Now:     time.Now,
+		Log:     log,
+	}
+	if !o.archive && o.copyCacheMB > 0 {
+		svc.CopyCacheBytes = int64(o.copyCacheMB) << 20
 	}
 	closeAll := func() { store.Close() }
 	combined := &sessions.Combined{}
@@ -160,6 +164,9 @@ func listSessions(dir string, args []string, out io.Writer) error {
 		case s.Incompatible:
 			where += " (incompatible)"
 		}
+		if s.Gone {
+			where += " (archived)"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", s.Ref, s.UpdatedAt.Local().Format("2006-01-02 15:04"),
 			where, s.Agent, oneLine(s.Project, 24), s.Messages, oneLine(s.Title, 60))
 	}
@@ -188,24 +195,30 @@ func listSessions(dir string, args []string, out io.Writer) error {
 
 // nodeState says in words where a node's sessions come from right now.
 func nodeState(n sessions.Node, ours int) string {
+	var state string
 	switch {
 	case n.Self:
-		return "this node"
+		state = "this node"
 	case n.Online && n.Incompatible:
-		state := fmt.Sprintf("protocol incompatible (it speaks %d, this node %d)", n.Protocol, ours)
+		state = fmt.Sprintf("protocol incompatible (it speaks %d, this node %d)", n.Protocol, ours)
 		if n.SyncedAt == nil {
-			return state + ", never read"
+			state += ", never read"
+		} else {
+			state += ", as of " + n.SyncedAt.Local().Format(time.DateTime)
 		}
-		return state + ", as of " + n.SyncedAt.Local().Format(time.DateTime)
 	case n.SyncedAt == nil && n.Online:
-		return "online, not read yet"
+		state = "online, not read yet"
 	case n.SyncedAt == nil:
-		return "offline, never read"
+		state = "offline, never read"
 	case n.Online:
-		return "online, read " + n.SyncedAt.Local().Format(time.DateTime)
+		state = "online, read " + n.SyncedAt.Local().Format(time.DateTime)
 	default:
-		return "offline, as of " + n.SyncedAt.Local().Format(time.DateTime)
+		state = "offline, as of " + n.SyncedAt.Local().Format(time.DateTime)
 	}
+	if n.Archive {
+		state += " (archive)"
+	}
+	return state
 }
 
 // oneLine fits text into a table cell: one line, at most width characters.
@@ -313,6 +326,12 @@ func showSession(dir string, args []string, out io.Writer) error {
 	switch {
 	case r.Note != "":
 		fmt.Fprintln(out, "note:", r.Note)
+	case r.From == "archive":
+		if r.CachedAt != nil {
+			fmt.Fprintln(out, "from an archive node, saved", r.CachedAt.Local().Format(time.DateTime))
+		} else {
+			fmt.Fprintln(out, "from an archive node")
+		}
 	case r.From == "cache":
 		fmt.Fprintln(out, "from the copy made", r.CachedAt.Local().Format(time.DateTime))
 	}
@@ -410,5 +429,40 @@ func exportSessions(dir string, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "%d %s %s g=%d seq=%d rev=%d\n", item.Cursor, item.Type, item.Key, item.G, item.Seq, item.Rev)
 	}
 	fmt.Fprintf(out, "next: %d, more: %t\n", page.Next, page.More)
+	return nil
+}
+
+func forgetSession(dir string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("h8c forget", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "print JSON")
+	rest, err := parseAnywhere(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(rest) != 1 {
+		return errors.New("want: h8c forget [NODE/]KEY; omit NODE only when the key is unique")
+	}
+	nodeName, key, ok := strings.Cut(rest[0], "/")
+	if !ok {
+		nodeName, key = "", rest[0]
+	}
+	if key == "" {
+		return fmt.Errorf("%q is not NODE/KEY", rest[0])
+	}
+	q := url.Values{"key": {key}}
+	if nodeName != "" {
+		q.Set("node", nodeName)
+	}
+	var res sessions.ForgetResult
+	if err := control.Dial(filepath.Join(dir, node.ControlSocket)).PostJSON(context.Background(), "/v1/sessions/forget?"+q.Encode(), &res); err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(out, res)
+	}
+	fmt.Fprintf(out, "forgot %s\n", res.Ref)
+	for _, e := range res.Errors {
+		fmt.Fprintf(out, "warning: %s\n", e)
+	}
 	return nil
 }

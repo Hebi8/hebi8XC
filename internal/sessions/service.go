@@ -31,6 +31,7 @@ type Peer struct {
 	Addr     string // where it answered last; empty if it was never reached
 	Protocol int    // the protocol version it speaks
 	Version  string // the build it runs, if it said
+	Archive  bool   // whether the peer runs in archive mode
 }
 
 // Service is the session module of a node.
@@ -40,6 +41,11 @@ type Service struct {
 	// Protocol is the protocol version this node speaks. Sessions are only
 	// exchanged with peers that speak the same one.
 	Protocol int
+	// Archive runs this node as an archive (full mirror) node.
+	Archive bool
+	// CopyCacheBytes caps total cached cross-node message copies on non-archive
+	// nodes (0 disables size eviction; ignored when Archive is true).
+	CopyCacheBytes int64
 	// Source is the session index of this machine, nil if it has none.
 	Source Source
 	// Refresh brings the index up to date and returns what the tool that
@@ -49,7 +55,9 @@ type Service struct {
 	Peers func() []Peer
 	// Fetch gets path from the peer at addr and decodes the JSON answer
 	// into out. It fails if the node that answers is not the peer.
-	Fetch             func(ctx context.Context, peer Peer, path string, out any) error
+	Fetch func(ctx context.Context, peer Peer, path string, out any) error
+	// Post sends a POST JSON request to peer and decodes its JSON answer into out.
+	Post              func(ctx context.Context, peer Peer, path string, in, out any) error
 	PeerSearchContext func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	Now               func() time.Time
 	Log               *slog.Logger
@@ -60,6 +68,7 @@ type Service struct {
 	said      map[string]string // last message logged per subject
 	pulling   sync.Mutex        // one feed is read at a time
 	copying   map[string]*copyLock
+	reading   map[[2]string]int
 	probed    map[[2]string]int64 // session revision last probed without newer structure
 }
 
@@ -113,10 +122,12 @@ func (s *Service) say(level slog.Level, subject, msg string) {
 }
 
 // Round does what is due: SyncLocal, then Pull for every peer that is
-// online and can be reached.
+// online and can be reached, followed by eager mirroring on archive nodes
+// or archive feed relay and LRU copy eviction on light nodes.
 func (s *Service) Round(ctx context.Context) {
 	s.SyncLocal(ctx)
-	for _, p := range s.Peers() {
+	peers := s.Peers()
+	for _, p := range peers {
 		if !p.Online || p.Addr == "" || p.Protocol != s.Protocol || ctx.Err() != nil {
 			continue
 		}
@@ -126,11 +137,29 @@ func (s *Service) Round(ctx context.Context) {
 			s.say(slog.LevelInfo, "pull "+p.ID, "")
 		}
 	}
+	if s.Archive {
+		s.mirror(ctx)
+		return
+	}
+	for _, p := range s.archivePeers(peers, s.Self.ID) {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := s.PullArchive(ctx, p); err != nil {
+			s.say(slog.LevelWarn, "archive "+p.ID, fmt.Sprintf("archive from %s not updated: %v", p.Name, err))
+		} else {
+			s.say(slog.LevelInfo, "archive "+p.ID, "")
+		}
+	}
+	s.evictCopies(ctx, "", "")
 }
 
 // localNote returns why the sessions of this machine are not shared, or "".
 func (s *Service) localNote() string {
 	if s.Source == nil {
+		if s.Archive {
+			return ""
+		}
 		return ErrNoIndex.Error()
 	}
 	s.mu.Lock()
@@ -183,10 +212,19 @@ func (s *Service) RefreshLocal(ctx context.Context) error {
 // refreshLocal runs with Store.exportMu held, also during first Export.
 func (s *Service) refreshLocal(ctx context.Context) error {
 	if s.Source == nil {
+		if s.Archive {
+			s.setLocalNote("")
+			return nil
+		}
 		return ErrNoIndex
 	}
 	current, err := s.Source.Sessions(ctx)
 	if err != nil {
+		if s.Archive && errors.Is(err, ErrNoIndex) {
+			s.setLocalNote("")
+			s.say(slog.LevelInfo, "source", "archive node has no local session index (0 local sessions)")
+			return nil
+		}
 		return err
 	}
 	changed, err := s.Store.SetLocal(ctx, s.Self.ID, current)
@@ -373,10 +411,10 @@ func (s *Service) Pull(ctx context.Context, p Peer) error {
 		}
 		if pg.Epoch != epoch {
 			// Another feed than the one on record: what was read so far
-			// does not apply. ApplyRemote drops it; start over from 0.
+			// does not apply. applyRemote handles the reset; start over from 0.
 			if cursor != 0 {
 				cursor, epoch = 0, pg.Epoch
-				if err := s.Store.ApplyRemote(ctx, p.ID, p.Name, epoch, nil, 0, false); err != nil {
+				if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, nil, 0, false, s.Archive); err != nil {
 					return err
 				}
 				continue
@@ -392,7 +430,7 @@ func (s *Service) Pull(ctx context.Context, p Peer) error {
 		}
 		// An answer with nothing in it that promises more would never end.
 		done := !pg.More || len(pg.Changes) == 0
-		if err := s.Store.ApplyRemote(ctx, p.ID, p.Name, epoch, pg.Changes, next, done); err != nil {
+		if err := s.Store.applyRemote(ctx, p.ID, p.Name, epoch, pg.Changes, next, done, s.Archive); err != nil {
 			return err
 		}
 		cursor = next
@@ -409,6 +447,7 @@ type Node struct {
 	Name     string     `json:"name"`
 	Self     bool       `json:"self,omitempty"`
 	Online   bool       `json:"online"`
+	Archive  bool       `json:"archive,omitempty"`
 	SyncedAt *time.Time `json:"synced_at,omitempty"` // when its sessions were last read; not set for this node
 	Sessions int        `json:"sessions"`
 	Protocol int        `json:"protocol,omitempty"` // the protocol version it speaks, if it is a peer now
@@ -428,6 +467,7 @@ type Entry struct {
 	Node         string    `json:"node"`
 	Online       bool      `json:"online"`
 	Incompatible bool      `json:"incompatible,omitempty"`
+	Gone         bool      `json:"gone,omitempty"`
 	Key          string    `json:"key"`
 	Agent        string    `json:"agent"`
 	Title        string    `json:"title"`
@@ -470,7 +510,7 @@ func (s *Service) nodes(ctx context.Context) (map[string]*Node, error) {
 		return nil, err
 	}
 	nodes := map[string]*Node{
-		s.Self.ID: {ID: s.Self.ID, Name: s.Self.Name, Self: true, Online: true, Protocol: s.Protocol,
+		s.Self.ID: {ID: s.Self.ID, Name: s.Self.Name, Self: true, Online: true, Archive: s.Archive, Protocol: s.Protocol,
 			Version: s.Self.Version, Note: s.localNote()},
 	}
 	for id, f := range feeds {
@@ -490,7 +530,7 @@ func (s *Service) nodes(ctx context.Context) (map[string]*Node, error) {
 			n = &Node{ID: p.ID}
 			nodes[p.ID] = n
 		}
-		n.Name, n.Online = p.Name, p.Online
+		n.Name, n.Online, n.Archive = p.Name, p.Online, p.Archive
 		n.Protocol, n.Version, n.Incompatible = p.Protocol, p.Version, p.Protocol != s.Protocol
 	}
 	for id, n := range nodes {
@@ -574,14 +614,14 @@ func (s *Service) List(ctx context.Context, q Query) (Listing, error) {
 		if n == nil { // sessions of a node that is neither a peer nor on record
 			n = &Node{ID: l.Node}
 		}
-		out.Sessions = append(out.Sessions, entry(l.Session, n, nodes))
+		out.Sessions = append(out.Sessions, entry(l.Session, n, nodes, l.Gone))
 	}
 	return out, nil
 }
 
-func entry(sess Session, n *Node, nodes map[string]*Node) Entry {
+func entry(sess Session, n *Node, nodes map[string]*Node, gone bool) Entry {
 	return Entry{
-		Ref: ref(n, nodes, sess.Key), NodeID: n.ID, Node: n.Name, Online: n.Online, Incompatible: n.Incompatible,
+		Ref: ref(n, nodes, sess.Key), NodeID: n.ID, Node: n.Name, Online: n.Online, Incompatible: n.Incompatible, Gone: gone,
 		Key: sess.Key, Agent: sess.Agent, Title: sess.Title, Project: sess.Project,
 		ProjectPath: sess.ProjectPath, Branch: sess.Branch, Model: sess.Model,
 		CreatedAt: time.UnixMilli(sess.CreatedAt).UTC(), UpdatedAt: time.UnixMilli(sess.UpdatedAt).UTC(),
@@ -688,25 +728,9 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 		return Reading{}, err
 	}
 	if node == "" {
-		rows, e := s.Store.db.QueryContext(ctx, "SELECT node FROM sessions WHERE key=? AND deleted=0 ORDER BY node", key)
+		ids, e := s.Store.ResolveKeyNodes(ctx, key)
 		if e != nil {
 			return Reading{}, e
-		}
-		var ids []string
-		for rows.Next() {
-			var id string
-			if e = rows.Scan(&id); e != nil {
-				break
-			}
-			ids = append(ids, id)
-		}
-		re := rows.Err()
-		rows.Close()
-		if e != nil {
-			return Reading{}, e
-		}
-		if re != nil {
-			return Reading{}, re
 		}
 		if len(ids) == 0 {
 			return Reading{}, fmt.Errorf("%w: key %q", ErrNotFound, key)
@@ -728,18 +752,18 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	if err != nil {
 		return Reading{}, err
 	}
-	sess, rev, ok, err := s.Store.Lookup(ctx, n.ID, key)
+	sess, rev, gone, ok, err := s.Store.LookupAny(ctx, n.ID, key)
 	if err != nil {
 		return Reading{}, err
 	}
 	if !ok {
 		return Reading{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
 	}
-	out := Reading{Session: entry(sess, n, nodes), Rev: rev}
+	out := Reading{Session: entry(sess, n, nodes, gone), Rev: rev}
 
 	var msgs []Message
 	var more bool
-	if n.Self {
+	if n.Self && !gone {
 		if s.Source == nil {
 			return Reading{}, ErrNoIndex
 		}
@@ -750,17 +774,22 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 		out.Format = messageFormat(msgs)
 		out.StructureLevel = structureLevel(sess, msgs)
 	} else {
-		cp, err := s.copyOf(ctx, n, key, max(rev, wantRev), &out)
+		s.beginReading(n.ID, key)
+		cp, err := s.copyOf(ctx, n, key, max(rev, wantRev), gone, &out)
 		if err != nil {
+			s.endReading(n.ID, key)
 			return Reading{}, err
 		}
 		out.Format = cp.Format
 		out.StructureLevel = cp.StructureLevel
 		out.CopyRev = cp.Rev
 		out.Rev = cp.Rev
-		if msgs, more, err = s.Store.CachedMessages(ctx, n.ID, key, cp, after, limit, PageBudget); err != nil {
+		msgs, more, err = s.Store.CachedMessages(ctx, n.ID, key, cp, after, limit, PageBudget)
+		s.endReading(n.ID, key)
+		if err != nil {
 			return Reading{}, err
 		}
+		s.evictCopies(ctx, n.ID, key)
 	}
 	if msgs == nil {
 		msgs = []Message{}
@@ -772,11 +801,13 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	return out, nil
 }
 
-// copyOf returns the copy of another node's session to read from. If the
-// node can be reached and there is no copy, or the session has changed
-// since it was made, a new one is made first. If that is not possible, an
-// older copy is still better than nothing, and out says so.
-func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, out *Reading) (Cached, error) {
+// copyOf returns the copy of a session to read from. If the origin node can
+// be reached and there is no copy, or the session has changed since it was
+// made, a new one is made first. If the origin cannot answer (offline, gone,
+// incompatible, or unreachable), online compatible archive peers are tried.
+// If that is not possible, an older copy is still better than nothing, and
+// out says so.
+func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, gone bool, out *Reading) (Cached, error) {
 	// One copy of a session at a time. Whoever waited may find the copy
 	// that was just made.
 	defer s.lockCopy(n.ID, key)()
@@ -787,67 +818,100 @@ func (s *Service) copyOf(ctx context.Context, n *Node, key string, rev int64, ou
 	}
 	// A copy that stops short of the end was cut at the size limit. While
 	// the session is the same, making it again would end the same way.
-	fresh := cached && have.Rev >= rev
+	// On an archive node, a held copy of a gone session is the final copy.
+	fresh := cached && (have.Rev >= rev || (s.Archive && gone))
 
 	why, code := "is offline", CodeOffline
 	s.mu.Lock()
 	probedRev, probed := s.probed[[2]string{n.ID, key}]
 	s.mu.Unlock()
-	needsFormat := (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != rev)
+	needsFormat := (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != rev) && !(s.Archive && gone && cached)
 	if !fresh || needsFormat {
-		for _, p := range s.Peers() {
-			if p.ID != n.ID || !p.Online {
-				continue
-			}
-			if p.Protocol != s.Protocol {
-				why, code = fmt.Sprintf("speaks protocol %d while this node speaks %d", p.Protocol, s.Protocol), CodeIncompatible
-				break
-			}
-			if p.Addr == "" {
-				why, code = "cannot be reached from here", ""
-				break
-			}
-			if fresh && (have.Format < 1 || have.StructureLevel == nil) {
-				var probe messagesPage
-				path := "/v1/sessions/messages?key=" + url.QueryEscape(key) + "&after=0&limit=1"
-				err := s.Fetch(ctx, p, path, &probe)
-				if err == nil && probe.Format <= have.Format && (have.StructureLevel != nil || probe.StructureLevel == nil) {
-					s.mu.Lock()
-					if s.probed == nil {
-						s.probed = map[[2]string]int64{}
+		allPeers := s.Peers()
+		originProbedNoChange := false
+		if !n.Self && !gone {
+			for _, p := range allPeers {
+				if p.ID != n.ID || !p.Online {
+					continue
+				}
+				if p.Protocol != s.Protocol {
+					why, code = fmt.Sprintf("speaks protocol %d while this node speaks %d", p.Protocol, s.Protocol), CodeIncompatible
+					break
+				}
+				if p.Addr == "" {
+					why, code = "cannot be reached from here", ""
+					break
+				}
+				if fresh && (have.Format < 1 || have.StructureLevel == nil) {
+					var probe messagesPage
+					path := "/v1/sessions/messages?key=" + url.QueryEscape(key) + "&after=0&limit=1"
+					err := s.Fetch(ctx, p, path, &probe)
+					if err == nil && probe.Format <= have.Format && (have.StructureLevel != nil || probe.StructureLevel == nil) {
+						s.mu.Lock()
+						if s.probed == nil {
+							s.probed = map[[2]string]int64{}
+						}
+						s.probed[[2]string{p.ID, key}] = rev
+						s.mu.Unlock()
+						originProbedNoChange = true
+						break
 					}
-					s.probed[[2]string{p.ID, key}] = rev
-					s.mu.Unlock()
+					if err != nil {
+						why, code = "did not answer ("+err.Error()+")", ""
+						break
+					}
+				}
+				made, err := s.fetchCopy(ctx, p, key)
+				if err == nil {
+					out.From = "peer"
+					at := made.FetchedAt.UTC()
+					out.CachedAt = &at
+					out.Incomplete = !made.Complete
+					return made, nil
+				}
+				if errors.Is(err, ErrFeedChanged) {
+					// What is on record about this node is being replaced; an
+					// older copy went with it.
+					return Cached{}, fmt.Errorf("%s restarted its session feed; try again in a moment: %w", n.Name, err)
+				}
+				why, code = "did not answer ("+err.Error()+")", ""
+			}
+		}
+		if !originProbedNoChange {
+			for _, ap := range s.archivePeers(allPeers, n.ID) {
+				made, err := s.fetchCopyFromArchive(ctx, ap, n.ID, key, have, cached)
+				if err == nil {
+					out.From = "archive"
+					at := made.FetchedAt.UTC()
+					out.CachedAt = &at
+					out.Incomplete = !made.Complete
+					out.Stale = !gone && made.Rev < rev
+					return made, nil
+				}
+				if errors.Is(err, errArchiveNotNewer) {
+					if cached && have.Rev >= rev {
+						s.mu.Lock()
+						if s.probed == nil {
+							s.probed = map[[2]string]int64{}
+						}
+						s.probed[[2]string{n.ID, key}] = rev
+						s.mu.Unlock()
+					}
 					break
 				}
-				if err != nil {
-					why, code = "did not answer ("+err.Error()+")", ""
-					break
-				}
 			}
-			made, err := s.fetchCopy(ctx, p, key)
-			if err == nil {
-				out.From = "peer"
-				at := made.FetchedAt.UTC()
-				out.CachedAt = &at
-				out.Incomplete = !made.Complete
-				return made, nil
-			}
-			if errors.Is(err, ErrFeedChanged) {
-				// What is on record about this node is being replaced; an
-				// older copy went with it.
-				return Cached{}, fmt.Errorf("%s restarted its session feed; try again in a moment: %w", n.Name, err)
-			}
-			why, code = "did not answer ("+err.Error()+")", ""
 		}
 	}
 	if !cached {
+		if gone && (n.Self || n.Online) {
+			why, code = "no longer has this session locally and no archive node is reachable", CodeOffline
+		}
 		return Cached{}, &NotCachedError{Node: n.Name, Why: why, Code: code}
 	}
 	out.From = "cache"
 	at := have.FetchedAt.UTC()
 	out.CachedAt = &at
-	out.Stale = have.Rev < rev
+	out.Stale = !(s.Archive && gone) && have.Rev < rev
 	out.Incomplete = !have.Complete
 	if !fresh {
 		out.Note = fmt.Sprintf("%s %s; this is the copy from %s", n.Name, why, at.Local().Format(time.DateTime))
@@ -881,7 +945,7 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 	var rev, after int64
 	format := 0
 	var level *int
-	size, complete := 0, false
+	size, writtenBytes, complete := 0, int64(0), false
 pages:
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
@@ -922,12 +986,14 @@ pages:
 			}
 			after = m.ID
 			m = clampMessage(m)
-			if size += MessageSize(m); size > maxCopyBytes {
+			ms := MessageSize(m)
+			if size += ms; size > maxCopyBytes {
 				if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
 					return Cached{}, err
 				}
 				break pages
 			}
+			writtenBytes += int64(ms)
 			keep = append(keep, m)
 		}
 		if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
@@ -938,7 +1004,7 @@ pages:
 			break
 		}
 	}
-	if err := s.Store.UseCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level); err != nil {
+	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level, writtenBytes, false); err != nil {
 		return Cached{}, err
 	}
 	s.mu.Lock()

@@ -60,6 +60,11 @@ func (c *Client) Post(ctx context.Context, path string) error {
 	return c.do(ctx, http.MethodPost, path, nil)
 }
 
+// PostJSON sends an empty POST to path and decodes its JSON answer into out.
+func (c *Client) PostJSON(ctx context.Context, path string, out any) error {
+	return c.do(ctx, http.MethodPost, path, out)
+}
+
 func (c *Client) do(ctx context.Context, method, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, method, "http://h8c"+path, nil)
 	if err != nil {

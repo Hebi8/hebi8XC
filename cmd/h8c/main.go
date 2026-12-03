@@ -39,6 +39,7 @@ const usage = `usage: h8c [--data-dir DIR] <command>
   login                  log in to GitHub and register this node's key there
   up [--listen ADDR] [--peer HOST[:PORT]]... [--discover LIST] [--user ID]
      [--wake-db PATH] [--wake-cli PATH] [--web ADDR|none]
+     [--archive] [--copy-cache-mb N]
                          run the node in the foreground
   peers [--json]         list the nodes the running node knows
   id                     show this node's id, name, public key and account
@@ -53,6 +54,8 @@ const usage = `usage: h8c [--data-dir DIR] <command>
   show [NODE/]KEY [--after ID] [--limit N] [--all] [--json]
        [--around ID --before N --after N [--rev R]]
                          read a session; the first column of "sessions" is NODE/KEY
+  forget [NODE/]KEY [--json]
+                         purge a session from this node, its origin and archive nodes
   web                    print the link that opens the web interface in a browser
   roster                 list the trusted keys and where they come from
   roster refresh         fetch the GitHub roster now
@@ -103,6 +106,8 @@ func run(args []string, out io.Writer) error {
 		return exportSessions(*dataDir, args[1:], out)
 	case "show":
 		return showSession(*dataDir, args[1:], out)
+	case "forget":
+		return forgetSession(*dataDir, args[1:], out)
 	case "up", "id", "name", "trust", "login", "roster":
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
@@ -130,14 +135,16 @@ func run(args []string, out io.Writer) error {
 
 // upOptions are the flags of h8c up.
 type upOptions struct {
-	listen   string
-	user     string
-	static   []string
-	discover string
-	wakeDB   string
-	wakeCLI  string
-	acpDir   string
-	web      string // "" and "none" leave the web interface off
+	listen      string
+	user        string
+	static      []string
+	discover    string
+	wakeDB      string
+	wakeCLI     string
+	acpDir      string
+	web         string // "" and "none" leave the web interface off
+	archive     bool
+	copyCacheMB int
 }
 
 func up(dir string, args []string) error {
@@ -151,6 +158,8 @@ func up(dir string, args []string) error {
 	fs.StringVar(&o.wakeCLI, "wake-cli", "", "wake-cli, to keep the index current (default: the one on PATH)")
 	fs.StringVar(&o.web, "web", "127.0.0.1:"+strconv.Itoa(node.DefaultPort+1),
 		"address of the web interface: 127.0.0.1, localhost or [::1], and a port; none turns it off")
+	fs.BoolVar(&o.archive, "archive", false, "run this node as an archive (full mirror) node")
+	fs.IntVar(&o.copyCacheMB, "copy-cache-mb", 256, "maximum size in MiB of cached peer copies on a non-archive node (0 disables eviction)")
 	fs.Func("peer", "address of another node, HOST[:PORT]; may be repeated", func(v string) error {
 		if _, _, err := net.SplitHostPort(v); err != nil {
 			v = net.JoinHostPort(v, strconv.Itoa(node.DefaultPort))
@@ -160,6 +169,9 @@ func up(dir string, args []string) error {
 	})
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if o.copyCacheMB < 0 {
+		return errors.New("--copy-cache-mb must be non-negative")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -327,6 +339,9 @@ func openNode(ctx context.Context, dir string, o upOptions, log *slog.Logger) (*
 	if webLn != nil {
 		attrs = append(attrs, "web", webLn.Addr().String())
 	}
+	if o.archive {
+		attrs = append(attrs, "archive", true)
+	}
 	log.Info("node up", attrs...)
 	return n, release, nil
 }
@@ -401,6 +416,9 @@ func listPeers(dir string, args []string, out io.Writer) error {
 		state := "offline"
 		if p.Online {
 			state = "online"
+		}
+		if p.Archive {
+			state += " (archive)"
 		}
 		addrs := make([]string, len(p.Addrs))
 		for i, a := range p.Addrs {

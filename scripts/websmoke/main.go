@@ -263,10 +263,27 @@ func covered(laptop string) string {
 // The notes of desk and laptop in an answer edited by spent: each ran out
 // of a budget of its own.
 const (
-	deskNote   = "messages examined through 2026-11-09T08:00:00Z; search time budget exhausted; results are incomplete; add --project or a narrower --since/--until range"
-	laptopNote = "search candidate limit reached; results are incomplete; add --project or a narrower --since/--until range"
-	atticNote  = "searched held copies; search time budget exhausted; results are incomplete"
+	deskNote    = "messages examined through 2026-11-09T08:00:00Z; search time budget exhausted; results are incomplete; add --project or a narrower --since/--until range"
+	laptopNote  = "search candidate limit reached; results are incomplete; add --project or a narrower --since/--until range"
+	atticNote   = "searched held copies; search time budget exhausted; results are incomplete"
+	archiveNote = "unmirrored copies in 2 matching session(s), newest 2026-11-09T08:00:00Z; add --since after it to leave them out"
 )
+
+// archivedSearch rewrites attic's search status to searched:"archive",
+// complete or partial with an optional note.
+func archivedSearch(attic string, partial bool, note string) string {
+	return `__t.edit = (url, v) => url.includes('/sessions/search') ? { ...v,
+		nodes: v.nodes.map(n => n.id === ` + q(attic) + ` ? { id: n.id, name: n.name, searched: 'archive', partial: ` + fmt.Sprint(partial) + `, note: ` + q(note) + ` } : n) } : v`
+}
+
+// archivedReading rewrites attic's kept session to from:"archive" and gone:true.
+func archivedReading(attic, key string) string {
+	return `__t.edit = (url, v) => {
+		if (url.includes('/sessions/messages')) return { ...v, from: 'archive', note: '', session: { ...v.session, gone: true } };
+		if (url.includes('/sessions?') || url.endsWith('/sessions')) return { ...v, sessions: (v.sessions || []).map(s => s.node_id === ` + q(attic) + ` && s.key === ` + q(key) + ` ? { ...s, gone: true } : s) };
+		return v;
+	}`
+}
 
 // spent is an answer to a search in which desk and laptop each ran out of
 // a budget, with a note of its own, and laptop searched its thinking and
@@ -700,6 +717,42 @@ func run() int {
 		js[map[string]string](k, `__t.states()`)[attic] == "copies+partial", js[string](k, `__t.note()`), js[map[string]string](k, `__t.states()`))
 	js[int](k, `__t.type('s-file', '')`)
 
+	fmt.Println("# an offline machine searched on an archive node")
+	k.c.eval(archivedSearch(attic, false, ""), nil)
+	js[int](k, `__t.type('s-q', 'zyzzyva')`)
+	k.check("complete archive search is asked", js[int](k, `__t.submit()`) == 1)
+	searched()
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("complete archive search reports archive state and treats nothing found as complete",
+		js[map[string]string](k, `__t.states()`)[attic] == "archive" &&
+			strings.Contains(row(attic), "searched archive") && strings.Contains(row(attic), "archive node") &&
+			!strings.Contains(row(attic), "incomplete") && js[string](k, `__t.note()`) == "Nothing found.",
+		row(attic), js[string](k, `__t.note()`))
+	k.c.eval(archivedSearch(attic, true, archiveNote), nil)
+	k.check("partial archive search is asked", js[int](k, `__t.submit()`) == 1)
+	searched()
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("partial archive search marks incomplete, shows its note, and says nothing found is no proof",
+		js[map[string]string](k, `__t.states()`)[attic] == "archive+partial" &&
+			strings.Contains(row(attic), "searched archive · incomplete") &&
+			strings.HasSuffix(row(attic), "It says: "+archiveNote) &&
+			js[string](k, `__t.note()`) == "Nothing found. But the search was not complete, so that does not mean there is nothing.",
+		row(attic), js[string](k, `__t.note()`))
+
+	fmt.Println("# a gone session read from an archive node")
+	k.c.eval(archivedReading(attic, d.Kept), nil)
+	k.c.eval(`__t.press('mode-list'); __t.filter(`+q(attic)+`)`, nil)
+	k.await(`document.querySelector('#list > li[data-key=` + q(d.Kept) + `]') && document.querySelector('#list > li[data-key=` + q(d.Kept) + `]').textContent.includes('archived')`)
+	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
+	k.await(`__t.seqs().length === 2 && document.getElementById('meta').textContent.includes('archived')`)
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("a gone session shows archived in the list and heading, and archive source in notes",
+		strings.Contains(js[string](k, `document.querySelector('#list > li[data-key=`+q(d.Kept)+`] .where').textContent`), "archived") &&
+			strings.Contains(js[string](k, `document.getElementById('meta').textContent`), "archived") &&
+			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "Read from an archive node"),
+		js[string](k, `document.getElementById('meta').textContent`), js[string](k, `document.getElementById('notes').textContent`))
+	k.c.eval(`__t.filter(''); __t.press('mode-search')`, nil)
+
 	fmt.Println("# a search the node would refuse, and a node that cannot be reached")
 	js[int](k, `__t.type('s-q', `+q(d.Term)+`)`)
 	// nothing is the page with no place found and no machine listed.
@@ -1030,6 +1083,36 @@ func run() int {
 	searched()
 	k.c.eval(`__t.fail = false`, nil)
 	k.check("a node that cannot be reached is said so in Chinese", js[string](k, `__t.note()`) == "搜索失败：连不上本机的 h8c 节点。", js[string](k, `__t.note()`))
+
+	k.c.eval(archivedSearch(attic, false, ""), nil)
+	js[int](k, `__t.type('s-q', 'zyzzyva')`)
+	k.check("complete archive search in Chinese is asked", js[int](k, `__t.submit()`) == 1)
+	searched()
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("complete archive search is said in Chinese and treats nothing found as complete",
+		js[map[string]string](k, `__t.states()`)[attic] == "archive" &&
+			strings.Contains(row(attic), "已搜归档") && strings.Contains(row(attic), "归档节点") &&
+			!strings.Contains(row(attic), "结果不完整") && js[string](k, `__t.note()`) == "没有找到。",
+		row(attic), js[string](k, `__t.note()`))
+	k.c.eval(archivedSearch(attic, true, archiveNote), nil)
+	k.check("partial archive search in Chinese is asked", js[int](k, `__t.submit()`) == 1)
+	searched()
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("partial archive search in Chinese marks incomplete and shows its note",
+		js[map[string]string](k, `__t.states()`)[attic] == "archive+partial" &&
+			strings.Contains(row(attic), "已搜归档 · 结果不完整") &&
+			strings.HasSuffix(row(attic), "说明："+archiveNote) &&
+			js[string](k, `__t.note()`) == "没有找到。但这次搜索不完整，不能说明没有。",
+		row(attic), js[string](k, `__t.note()`))
+	k.c.eval(archivedReading(attic, d.Kept), nil)
+	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
+	k.await(`__t.seqs().length === 2 && document.getElementById('meta').textContent.includes('已归档')`)
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("a gone session read from an archive node is said in Chinese and fits the narrow window",
+		strings.Contains(js[string](k, `document.getElementById('meta').textContent`), "已归档") &&
+			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "从归档节点读取") &&
+			js[bool](k, `document.documentElement.scrollWidth <= document.documentElement.clientWidth`),
+		js[string](k, `document.getElementById('meta').textContent`), js[string](k, `document.getElementById('notes').textContent`))
 
 	if *shots != "" {
 		fmt.Println("# pictures")

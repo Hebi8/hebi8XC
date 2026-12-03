@@ -86,6 +86,7 @@ type Info struct {
 	Port     int    `json:"port"`
 	Protocol int    `json:"protocol,omitempty"`
 	Version  string `json:"version,omitempty"`
+	Archive  bool   `json:"archive,omitempty"`
 }
 
 // Status is the answer of GET /v1/status on the control socket.
@@ -98,7 +99,8 @@ type Status struct {
 	Listen     string `json:"listen"`
 	Protocol   int    `json:"protocol"`
 	Version    string `json:"version"`
-	Web        string `json:"web,omitempty"` // where the web interface listens, if it is on
+	Web        string `json:"web,omitempty"`     // where the web interface listens, if it is on
+	Archive    bool   `json:"archive,omitempty"` // whether this node runs in archive mode
 }
 
 type Config struct {
@@ -212,7 +214,7 @@ func New(cfg Config) (*Node, error) {
 	})
 	if svc := cfg.Sessions; svc != nil {
 		svc.Protocol = Protocol
-		svc.Peers, svc.Fetch = n.sessionPeers, n.fetchFromPeer
+		svc.Peers, svc.Fetch, svc.Post = n.sessionPeers, n.fetchFromPeer, n.postToPeer
 		svc.PeerRoutes(peerMux)
 		svc.ControlRoutes(ctlMux)
 	}
@@ -241,7 +243,7 @@ func (n *Node) sessionPeers() []sessions.Peer {
 	list := n.cfg.Table.List()
 	out := make([]sessions.Peer, len(list))
 	for i, p := range list {
-		out[i] = sessions.Peer{ID: p.ID, Name: p.Name, Online: p.Online, Protocol: p.Speaks(), Version: p.Version}
+		out[i] = sessions.Peer{ID: p.ID, Name: p.Name, Online: p.Online, Protocol: p.Speaks(), Version: p.Version, Archive: p.Archive}
 		var last time.Time
 		for _, a := range p.Addrs {
 			if out[i].Addr == "" || a.LastOK.After(last) {
@@ -262,6 +264,23 @@ func (n *Node) fetchFromPeer(ctx context.Context, p sessions.Peer, path string, 
 	ctx, cancel := context.WithTimeout(ctx, sessionFetchTimeout)
 	defer cancel()
 	key, err := n.client.Get(ctx, p.Addr, path, out, sessions.MaxReply)
+	if err != nil {
+		return err
+	}
+	for _, known := range n.cfg.Table.List() {
+		if known.ID == p.ID && known.Key == sshkey.Marshal(key) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s is now another node than %s", p.Addr, p.Name)
+}
+
+// postToPeer sends a POST JSON request to a peer over the link and verifies
+// the answering key matches the peer on record.
+func (n *Node) postToPeer(ctx context.Context, p sessions.Peer, path string, in, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, sessionFetchTimeout)
+	defer cancel()
+	key, err := n.client.Call(ctx, p.Addr, http.MethodPost, path, in, out)
 	if err != nil {
 		return err
 	}
@@ -624,6 +643,7 @@ func (n *Node) observe(peer Info, key ed25519.PublicKey, addr string, sources []
 		Sources:  sources,
 		Protocol: peer.Protocol,
 		Version:  version,
+		Archive:  peer.Archive,
 	})
 	n.noteProtocol(peer)
 	if cameOnline {
@@ -662,9 +682,13 @@ func (n *Node) port() int {
 	return n.cfg.Listener.Addr().(*net.TCPAddr).Port
 }
 
+func (n *Node) isArchive() bool {
+	return n.cfg.Sessions != nil && n.cfg.Sessions.Archive
+}
+
 func (n *Node) info() Info {
 	return Info{ID: n.cfg.Identity.ID, Name: n.cfg.Identity.Name, Port: n.port(),
-		Protocol: Protocol, Version: buildinfo.String()}
+		Protocol: Protocol, Version: buildinfo.String(), Archive: n.isArchive()}
 }
 
 func (n *Node) status() Status {
@@ -678,5 +702,6 @@ func (n *Node) status() Status {
 		Protocol:   Protocol,
 		Version:    buildinfo.String(),
 		Web:        n.webAddr(),
+		Archive:    n.isArchive(),
 	}
 }

@@ -27,6 +27,9 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 		out = FinishSearch(out, q)
 	}()
 	if s.Source == nil {
+		if s.Archive {
+			return LocalSearchResult{Hits: []SearchHit{}}, nil
+		}
 		return LocalSearchResult{}, ErrNoIndex
 	}
 	// Snapshot the published key/revision set before limiting either source.
@@ -62,6 +65,9 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 			r.Bound(0, true)
 			err = nil
 		} else if errors.Is(err, ErrNoIndex) {
+			if s.Archive {
+				return LocalSearchResult{Hits: []SearchHit{}}, nil
+			}
 			return r, ErrNoIndex
 		} else {
 			slog.WarnContext(ctx, "local search source failed", "err", err)
@@ -110,9 +116,69 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 		}
 		q.Node = n.ID
 	}
+	peerList := s.Peers()
 	peers := map[string]Peer{}
-	for _, p := range s.Peers() {
+	for _, p := range peerList {
 		peers[p.ID] = p
+	}
+	archivePeersList := s.archivePeers(peerList, "")
+	queryArchive := func(targetID string, goneOnly bool) (LocalSearchResult, bool) {
+		timeout := s.PeerSearchContext
+		if timeout == nil {
+			timeout = context.WithTimeout
+		}
+		av := q.Values()
+		av.Set("node", targetID)
+		if goneOnly {
+			av.Set("gone_only", "true")
+		}
+		path := "/v1/archive/search?" + av.Encode()
+		for _, ap := range archivePeersList {
+			if ap.ID == targetID {
+				continue
+			}
+			pc, stop := timeout(ctx, 5*time.Second)
+			var ar LocalSearchResult
+			e := s.Fetch(pc, ap, path, &ar)
+			stop()
+			if e == nil && len(ar.Hits) <= MaxPage && len(ar.Sessions) <= MaxPage {
+				return ar, true
+			}
+		}
+		return LocalSearchResult{}, false
+	}
+	mergeGone := func(n *Node, dst *LocalSearchResult, ar LocalSearchResult) {
+		liveKeys, _ := s.Store.LiveKeys(ctx, n.ID)
+		if liveKeys == nil {
+			liveKeys = map[string]bool{}
+		}
+		for i := range dst.Hits {
+			dst.Hits[i].NodeID = n.ID
+			liveKeys[dst.Hits[i].Key] = true
+		}
+		for i := range dst.Sessions {
+			dst.Sessions[i].NodeID = n.ID
+			liveKeys[dst.Sessions[i].Key] = true
+		}
+		for _, h := range ar.Hits {
+			if liveKeys[h.Key] {
+				continue
+			}
+			h.NodeID = n.ID
+			dst.Hits = append(dst.Hits, h)
+		}
+		for _, g := range ar.Sessions {
+			if liveKeys[g.Key] {
+				continue
+			}
+			g.NodeID = n.ID
+			dst.Sessions = append(dst.Sessions, g)
+		}
+		dst.Partial = dst.Partial || ar.Partial
+		dst.More = dst.More || ar.More
+		dst.ScannedSince = max(dst.ScannedSince, ar.ScannedSince)
+		dst.Note = JoinNote(dst.Note, ar.Note)
+		*dst = FinishSearch(*dst, q)
 	}
 	type answer struct {
 		node SearchNode
@@ -130,6 +196,14 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 				a.r = r
 				if e == nil {
 					a.node.Searched = "live"
+					if hasGone, _ := s.Store.HasGone(ctx, n.ID); hasGone {
+						if ar, ok := queryArchive(n.ID, true); ok {
+							mergeGone(n, &a.r, ar)
+						} else {
+							a.node.Partial = true
+							a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
+						}
+					}
 				} else if errors.Is(e, ErrNoIndex) {
 					// A fixed fact about this machine, not an internal error.
 					a.node.Partial = true
@@ -148,9 +222,14 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					err  error
 				}
 				copies := make(chan copyAnswer, 1)
-				go func() { r, held, e := s.Store.SearchCopies(copyCtx, n.ID, q); copies <- copyAnswer{r, held, e} }()
+				if s.Archive {
+					go func() { r, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, false); copies <- copyAnswer{r, held, e} }()
+				} else {
+					go func() { r, held, e := s.Store.SearchCopies(copyCtx, n.ID, q); copies <- copyAnswer{r, held, e} }()
+				}
 				p := peers[n.ID]
 				live := false
+				peerFailed := false
 				if p.Online && p.Addr != "" && p.Protocol == s.Protocol {
 					timeout := s.PeerSearchContext
 					if timeout == nil {
@@ -162,24 +241,64 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					live = e == nil && len(a.r.Hits) <= MaxPage && len(a.r.Sessions) <= MaxPage
 					if live {
 						a.node.Searched = "live"
+						if hasGone, _ := s.Store.HasGone(ctx, n.ID); hasGone {
+							if s.Archive {
+								if ar, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, true); e == nil && held {
+									mergeGone(n, &a.r, ar)
+								} else {
+									a.node.Partial = true
+									a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
+								}
+							} else if ar, ok := queryArchive(n.ID, true); ok {
+								mergeGone(n, &a.r, ar)
+							} else {
+								a.node.Partial = true
+								a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
+							}
+						}
 					} else {
-						a.node.Note = "peer search unavailable"
+						peerFailed = true
 					}
 				}
 				if !live {
-					copied := <-copies
-					r, held, e := copied.r, copied.held, copied.err
-					a.r = r
-					if held {
-						a.node.Searched = "copies"
-						a.node.Note = JoinNote(a.node.Note, "searched held copies")
-					}
-					if e != nil {
-						a.node.Partial = true
-						slog.WarnContext(ctx, "search source failed", "err", e)
-						a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
-						if SearchInterrupted(ctx, e) {
-							a.r.Bound(0, true)
+					if s.Archive {
+						copied := <-copies
+						r, held, e := copied.r, copied.held, copied.err
+						a.r = r
+						if held {
+							a.node.Searched = "archive"
+						} else if peerFailed {
+							a.node.Note = JoinNote(a.node.Note, "peer search unavailable")
+						}
+						if e != nil {
+							a.node.Partial = true
+							slog.WarnContext(ctx, "search source failed", "err", e)
+							a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
+							if SearchInterrupted(ctx, e) {
+								a.r.Bound(0, true)
+							}
+						}
+					} else if ar, ok := queryArchive(n.ID, false); ok {
+						a.r = ar
+						a.node.Searched = "archive"
+					} else {
+						if peerFailed {
+							a.node.Note = JoinNote(a.node.Note, "peer search unavailable")
+						}
+						copied := <-copies
+						r, held, e := copied.r, copied.held, copied.err
+						a.r = r
+						if held {
+							a.node.Searched = "copies"
+							a.node.Note = JoinNote(a.node.Note, "searched held copies")
+						}
+						if e != nil {
+							a.node.Partial = true
+							slog.WarnContext(ctx, "search source failed", "err", e)
+							a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
+							if SearchInterrupted(ctx, e) {
+								a.r.Bound(0, true)
+							}
 						}
 					}
 				}
@@ -269,10 +388,14 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 	found, moved := false, false
 	remaining := after
 	var firstRev int64
+	var firstFrom string
 	out := Reading{Messages: []Message{}}
 	finish := func(partial bool) (Reading, error) {
 		if !found && len(window) == 0 {
 			window = tail
+		}
+		if firstFrom == "archive" || firstFrom == "peer" {
+			out.From = firstFrom
 		}
 		out.Messages = window
 		out.Partial = partial
@@ -294,6 +417,7 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		out = pg
 		if cursor == 0 {
 			firstRev = pg.Rev
+			firstFrom = pg.From
 		} else if firstRev != pg.Rev {
 			moved = true
 		}

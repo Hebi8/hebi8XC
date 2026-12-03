@@ -90,6 +90,7 @@ summary { cursor: pointer; color: var(--dim); }
 #machines { list-style: none; margin: 0.4rem 0 0.2rem; padding: 0; font-size: 0.87rem; }
 #machines li { padding: 0.2rem 0; overflow-wrap: anywhere; }
 #machines .name { font-weight: 600; margin-right: 0.5rem; }
+#machines .archive-tag { margin-left: 0.4rem; }
 #machines .dim { color: var(--dim); }
 /* The facts of a machine wrap between two of them, never inside one. */
 #machines .facts span { white-space: nowrap; }
@@ -142,6 +143,12 @@ summary { cursor: pointer; color: var(--dim); }
    what did not has a line of its own that says what is missing. */
 #search-nodes { list-style: none; margin: 0 0 0.6rem; padding: 0; font-size: 0.87rem; }
 #search-nodes li { padding: 0.15rem 0; overflow-wrap: anywhere; }
+#search-nodes li.archive {
+  margin: 0.25rem 0;
+  padding: 0.3rem 0.6rem;
+  background: var(--panel);
+  border-left: 3px solid var(--accent);
+}
 #search-nodes li.short {
   margin: 0.25rem 0;
   padding: 0.3rem 0.6rem;

@@ -27,12 +27,89 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 		pg, err := s.LocalMessages(r.Context(), q.Get("key"), after, limitParam(q.Get("limit"), MaxPage))
 		answer(w, pg, err)
 	})
+	mux.HandleFunc("GET /v1/archive/sessions", func(w http.ResponseWriter, r *http.Request) {
+		if !s.Archive {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+		pg, err := s.ArchiveChanges(r.Context(), after, limitParam(q.Get("limit"), MaxPage))
+		answer(w, pg, err)
+	})
+	mux.HandleFunc("GET /v1/archive/messages", func(w http.ResponseWriter, r *http.Request) {
+		if !s.Archive {
+			http.NotFound(w, r)
+			return
+		}
+		q := r.URL.Query()
+		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+		pg, err := s.ArchiveMessages(r.Context(), q.Get("node"), q.Get("key"), after, limitParam(q.Get("limit"), MaxPage))
+		answer(w, pg, err)
+	})
+	mux.HandleFunc("GET /v1/archive/search", func(w http.ResponseWriter, r *http.Request) {
+		if !s.Archive {
+			http.NotFound(w, r)
+			return
+		}
+		uq := r.URL.Query()
+		nodeID := uq.Get("node")
+		if nodeID == "" {
+			http.Error(w, "node is required", http.StatusBadRequest)
+			return
+		}
+		goneOnly := false
+		if uq.Has("gone_only") {
+			b, err := strconv.ParseBool(uq.Get("gone_only"))
+			if err != nil {
+				http.Error(w, "gone_only must be boolean", http.StatusBadRequest)
+				return
+			}
+			goneOnly = b
+		}
+		q, err := ParseSearch(uq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		pg, err := s.ArchiveSearch(ctx, nodeID, q, goneOnly)
+		answer(w, pg, err)
+	})
+	mux.HandleFunc("POST /v1/archive/forget", func(w http.ResponseWriter, r *http.Request) {
+		uq := r.URL.Query()
+		nodeID, key := uq.Get("node"), uq.Get("key")
+		if nodeID == "" || key == "" {
+			http.Error(w, "node and key are required", http.StatusBadRequest)
+			return
+		}
+		if !s.Archive && nodeID != s.Self.ID {
+			http.NotFound(w, r)
+			return
+		}
+		if err := s.ForgetLocal(r.Context(), nodeID, key); err != nil {
+			answer(w, nil, err)
+			return
+		}
+		answer(w, map[string]bool{"ok": true}, nil)
+	})
 }
 
 // ControlRoutes adds what the node's own tools ask it: the sessions of the
 // whole network, and a session to read.
 func (s *Service) ControlRoutes(mux *http.ServeMux) {
 	s.ReadRoutes(mux)
+	mux.HandleFunc("POST /v1/sessions/forget", func(w http.ResponseWriter, r *http.Request) {
+		uq := r.URL.Query()
+		key := uq.Get("key")
+		if key == "" {
+			http.Error(w, "key is required", http.StatusBadRequest)
+			return
+		}
+		res, err := s.Forget(r.Context(), uq.Get("node"), key)
+		answer(w, res, err)
+	})
 	mux.HandleFunc("GET /v1/sessions/export", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)

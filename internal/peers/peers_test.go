@@ -169,3 +169,34 @@ func TestOldestAddressesAreDropped(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveRolePersistsAcrossRestart(t *testing.T) {
+	table, c, path := newTable(t)
+	contact := n100("192.168.1.20:4892", "mdns")
+	contact.Archive = true
+	table.Observe(contact)
+	if err := table.Save(false); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(path, c.now, offlineAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := only(t, reloaded); !p.Archive {
+		t.Fatalf("archive flag not persisted: %+v", p)
+	}
+
+	// Flipping Archive back to false marks table changed and persists cleanly.
+	contact.Archive = false
+	reloaded.Observe(contact)
+	if err := reloaded.Save(false); err != nil {
+		t.Fatal(err)
+	}
+	reloaded2, err := Load(path, c.now, offlineAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := only(t, reloaded2); p.Archive {
+		t.Fatalf("archive flag did not clear: %+v", p)
+	}
+}

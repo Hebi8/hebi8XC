@@ -145,6 +145,7 @@ func (m *machine) open(id, name string) {
 		Source:   m.src,
 		Peers:    func() []Peer { return m.net.peersOf(id) },
 		Fetch:    m.net.fetch,
+		Post:     m.net.post,
 		Now:      func() time.Time { return m.net.now },
 		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -154,7 +155,7 @@ func (n *network) peersOf(id string) []Peer {
 	var out []Peer
 	for other, m := range n.machines {
 		if other != id {
-			out = append(out, Peer{ID: other, Name: m.Self.Name, Online: m.online, Addr: other, Protocol: m.protocol})
+			out = append(out, Peer{ID: other, Name: m.Self.Name, Online: m.online, Addr: other, Protocol: m.protocol, Archive: m.Archive})
 		}
 	}
 	return out
@@ -184,6 +185,21 @@ func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error
 		answer, err = m.LocalChanges(ctx, after, limit)
 	case "/v1/sessions/messages":
 		answer, err = m.LocalMessages(ctx, q.Get("key"), after, limit)
+	case "/v1/sessions/search":
+		var sq SearchQuery
+		if sq, err = ParseSearch(q); err == nil {
+			answer, err = m.LocalSearch(ctx, sq)
+		}
+	case "/v1/archive/sessions":
+		answer, err = m.ArchiveChanges(ctx, after, limit)
+	case "/v1/archive/messages":
+		answer, err = m.ArchiveMessages(ctx, q.Get("node"), q.Get("key"), after, limit)
+	case "/v1/archive/search":
+		var sq SearchQuery
+		goneOnly, _ := strconv.ParseBool(q.Get("gone_only"))
+		if sq, err = ParseSearch(q); err == nil {
+			answer, err = m.ArchiveSearch(ctx, q.Get("node"), sq, goneOnly)
+		}
 	default:
 		err = fmt.Errorf("no route %s", u.Path)
 	}
@@ -196,6 +212,39 @@ func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error
 	}
 	if len(raw) > MaxReply {
 		return fmt.Errorf("answer of %d bytes is over MaxReply", len(raw))
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func (n *network) post(ctx context.Context, p Peer, path string, in, out any) error {
+	n.requests = append(n.requests, "POST "+path)
+	if n.before != nil {
+		n.before("POST " + path)
+	}
+	m := n.machines[p.ID]
+	if !m.online {
+		return errOffline
+	}
+	u, err := url.Parse(path)
+	if err != nil {
+		return err
+	}
+	q := u.Query()
+	var answer any
+	switch u.Path {
+	case "/v1/archive/forget":
+		if err = m.ForgetLocal(ctx, q.Get("node"), q.Get("key")); err == nil {
+			answer = map[string]bool{"ok": true}
+		}
+	default:
+		err = fmt.Errorf("no route POST %s", u.Path)
+	}
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(answer)
+	if err != nil {
+		return err
 	}
 	return json.Unmarshal(raw, out)
 }

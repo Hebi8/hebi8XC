@@ -45,6 +45,7 @@ type Peer struct {
 	// are empty for a peer that runs a build from before nodes said them.
 	Protocol int    `json:"protocol,omitempty"`
 	Version  string `json:"version,omitempty"`
+	Archive  bool   `json:"archive,omitempty"`
 }
 
 // FirstProtocol is the protocol of every build that does not say which one
@@ -70,6 +71,7 @@ type Contact struct {
 
 	Protocol int
 	Version  string
+	Archive  bool
 }
 
 // Table is safe for concurrent use.
@@ -121,8 +123,8 @@ func (t *Table) Observe(c Contact) (cameOnline bool) {
 		t.peers[c.ID] = p
 		t.changed = true
 	}
-	if p.Name != c.Name || p.Key != c.Key || p.Protocol != c.Protocol || p.Version != c.Version {
-		p.Name, p.Key, p.Protocol, p.Version = c.Name, c.Key, c.Protocol, c.Version
+	if p.Name != c.Name || p.Key != c.Key || p.Protocol != c.Protocol || p.Version != c.Version || p.Archive != c.Archive {
+		p.Name, p.Key, p.Protocol, p.Version, p.Archive = c.Name, c.Key, c.Protocol, c.Version, c.Archive
 		t.changed = true
 	}
 	if merged := union(p.Sources, c.Sources); len(merged) != len(p.Sources) {

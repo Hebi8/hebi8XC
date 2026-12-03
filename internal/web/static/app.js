@@ -15,6 +15,8 @@
     thisMachine: '本机',
     online: '在线',
     offline: '离线',
+    archiveNode: '归档',
+    archivedSession: '已归档',
     incompatible: (theirs, ours) => `协议不兼容（对方是 ${theirs}，本机是 ${ours}）`,
     sessions: n => `${n} 个会话`,
     synced: t => `同步于 ${t}`,
@@ -40,6 +42,7 @@
     count: n => `${n} 条`,
     updated: t => `更新于 ${t}`,
     fromCopy: t => `这是 ${t} 保存在本机的副本。`,
+    fromArchive: t => t ? `这是从归档节点读取的副本（保存于 ${t}）。` : '这是从归档节点读取的副本。',
     stale: '这个会话在副本保存之后有更新。',
     incomplete: '副本没有到会话末尾。',
     textOnly: '这份记录只有正文，没有工具调用信息。',
@@ -84,9 +87,10 @@
     notAll: '结果没有全部列出。可以用文件、项目或时间范围缩小搜索。',
     wider: '最多显示 500 条',
     live: '实时搜索',
-    states: { copies: '只搜了副本', none: '没有搜索' },
+    states: { archive: '已搜归档', copies: '只搜了副本', none: '没有搜索' },
     partial: '结果不完整',
     why: {
+      archive: '它没有回答，搜了归档节点保存的记录。',
       copies: '它没有回答，只搜了本机以前读过的那些会话的副本。',
       none: '它没有回答，本机也没有读过它的会话。',
       noneSelf: '本机的会话没能搜索。',
@@ -123,6 +127,8 @@
     thisMachine: 'this machine',
     online: 'online',
     offline: 'offline',
+    archiveNode: 'archive',
+    archivedSession: 'archived',
     incompatible: (theirs, ours) => `protocol incompatible (it speaks ${theirs}, this machine ${ours})`,
     sessions: n => n === 1 ? '1 session' : `${n} sessions`,
     synced: t => `read ${t}`,
@@ -148,6 +154,7 @@
     count: n => n === 1 ? '1 msg' : `${n} msgs`,
     updated: t => `updated ${t}`,
     fromCopy: t => `This is the copy kept on this machine, made ${t}.`,
+    fromArchive: t => t ? `Read from an archive node (saved ${t}).` : 'Read from an archive node.',
     stale: 'The session has changed since this copy was made.',
     incomplete: 'The copy does not reach the end of the session.',
     textOnly: 'This record has the text only, without its tool calls.',
@@ -193,9 +200,10 @@
     notAll: 'Not everything found is listed. Narrow the search with a file, a project or a time.',
     wider: 'Show up to 500',
     live: 'searched live',
-    states: { copies: 'copies only', none: 'not searched' },
+    states: { archive: 'searched archive', copies: 'copies only', none: 'not searched' },
     partial: 'incomplete',
     why: {
+      archive: 'It did not answer, so its sessions were searched on an archive node.',
       copies: 'It did not answer, so only the sessions read on this machine before were searched.',
       none: 'It did not answer, and none of its sessions was read on this machine before.',
       noneSelf: 'The sessions of this machine could not be searched.',
@@ -336,6 +344,7 @@
       else if (!n.online) head.append(el('span', 'off', T.offline));
       else if (n.incompatible) head.append(el('span', 'bad', T.incompatible(n.protocol, self.protocol)));
       else head.append(el('span', '', T.online));
+      if (n.archive) head.append(el('span', 'dim archive-tag', T.archiveNode));
       // Each fact is one piece that does not break in the middle. Of the
       // build there is the short name; the whole one is there on hover.
       const facts = el('div', 'dim facts');
@@ -373,6 +382,7 @@
     const m = el('div', 'm');
     let where = s.node || s.node_id;
     if (!s.online) where += ` · ${T.offline}`;
+    if (s.gone) where += ` · ${T.archivedSession}`;
     m.append(el('span', s.online ? 'where' : 'where off', where));
     m.append(el('span', 'grow', [s.agent, s.project].filter(Boolean).join(' · ')));
     m.append(el('span', 'count', T.count(s.messages)));
@@ -583,7 +593,7 @@
     }
     for (const n of list) {
       if (whole.includes(n)) continue;
-      const li = el('li', 'short');
+      const li = el('li', n.searched === 'archive' && !n.partial ? 'archive' : 'short');
       li.dataset.node = n.id;
       li.dataset.searched = n.searched;
       if (n.partial) li.dataset.partial = 'true';
@@ -591,6 +601,7 @@
       if (n.partial) state.push(T.partial);
       li.append(el('span', 'name', n.name || n.id), el('span', 'state', state.join(' · ')));
       const why = [];
+      if (n.searched === 'archive') why.push(T.why.archive);
       if (n.searched === 'copies') why.push(T.why.copies);
       if (n.searched === 'none') {
         why.push(nodes.some(x => x.id === n.id && x.self) ? T.why.noneSelf : n.partial ? T.why.unfinished : T.why.none);
@@ -806,7 +817,7 @@
   // above it.
   function heading(s) {
     $('title').textContent = s.title || s.key;
-    $('meta').textContent = [s.agent, s.node || s.node_id, s.project_path || s.project,
+    $('meta').textContent = [s.agent, s.node || s.node_id, s.gone ? T.archivedSession : '', s.project_path || s.project,
       s.messages === undefined ? '' : T.messages(s.messages), T.updated(when(s.updated_at))].filter(Boolean).join(' · ');
   }
 
@@ -895,6 +906,7 @@
       $('messages').append(...shownHere);
       const notes = [];
       if (r.note) notes.push(r.note);
+      else if (r.from === 'archive') notes.push(T.fromArchive(r.cached_at ? when(r.cached_at) : ''));
       else if (r.from === 'cache' && r.cached_at) notes.push(T.fromCopy(when(r.cached_at)));
       if (r.stale) notes.push(T.stale);
       if (r.incomplete) notes.push(T.incomplete);
