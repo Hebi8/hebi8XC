@@ -449,9 +449,11 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 				// sessions we hold copies of by transitioning them to gone=1;
 				// tombstone unmirrored rows so downstream nodes drop them.
 				rows, err := tx.QueryContext(ctx, `
-					SELECT s.key,
+					SELECT s.key, s.rev,
 					       EXISTS(SELECT 1 FROM content c WHERE c.node = s.node AND c.key = s.key),
-					       COALESCE(ss.purged, 0)
+					       COALESCE(ss.purged, 0),
+					       COALESCE(ss.gone, 0),
+					       COALESCE(ss.live_rev, 0)
 					FROM sessions s
 					LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
 					WHERE s.node = ? AND s.deleted = 0`, node)
@@ -459,13 +461,14 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 				type existing struct {
-					key             string
-					hasCopy, purged bool
+					key                   string
+					rev, liveRev          int64
+					hasCopy, purged, gone bool
 				}
 				var list []existing
 				for rows.Next() {
 					var ex existing
-					if err := rows.Scan(&ex.key, &ex.hasCopy, &ex.purged); err != nil {
+					if err := rows.Scan(&ex.key, &ex.rev, &ex.hasCopy, &ex.purged, &ex.gone, &ex.liveRev); err != nil {
 						rows.Close()
 						return err
 					}
@@ -484,14 +487,19 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 						return err
 					}
 					if ex.hasCopy {
+						liveRev := ex.liveRev
+						if !ex.gone || liveRev == 0 {
+							liveRev = ex.rev
+						}
 						if _, err := tx.ExecContext(ctx, `
-							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-							VALUES (?, ?, 1, 0, ?, ?, ?)
+							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+							VALUES (?, ?, 1, 0, ?, ?, ?, ?)
 							ON CONFLICT(node, key) DO UPDATE SET
 							  gone = 1, purged = 0, archive_rev = excluded.archive_rev,
 							  node_epoch = CASE WHEN session_state.node_epoch = '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
-							  copy_epoch = CASE WHEN session_state.copy_epoch = '' THEN excluded.copy_epoch ELSE session_state.copy_epoch END`,
-							node, ex.key, ar, have, have); err != nil {
+							  copy_epoch = CASE WHEN session_state.copy_epoch = '' THEN excluded.copy_epoch ELSE session_state.copy_epoch END,
+							  live_rev = CASE WHEN session_state.gone = 1 AND session_state.live_rev > 0 THEN session_state.live_rev ELSE excluded.live_rev END`,
+							node, ex.key, ar, have, have, liveRev); err != nil {
 							return err
 						}
 					} else {
@@ -503,10 +511,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 							return err
 						}
 						if _, err := tx.ExecContext(ctx, `
-							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-							VALUES (?, ?, 0, 0, ?, ?, '')
+							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+							VALUES (?, ?, 0, 0, ?, ?, '', 0)
 							ON CONFLICT(node, key) DO UPDATE SET
-							  gone = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+							  gone = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 							node, ex.key, ar, epoch); err != nil {
 							return err
 						}
@@ -571,10 +579,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					}
 				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-					VALUES (?, ?, 0, 1, ?, ?, '')
+					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+					VALUES (?, ?, 0, 1, ?, ?, '', 0)
 					ON CONFLICT(node, key) DO UPDATE SET
-					  gone = 0, purged = 1, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+					  gone = 0, purged = 1, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 					node, c.Key, ar, epoch); err != nil {
 					return err
 				}
@@ -583,9 +591,9 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-					VALUES (?, ?, 0, 1, 0, ?, '')
-					ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+					VALUES (?, ?, 0, 1, 0, ?, '', 0)
+					ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 					node, c.Key, epoch); err != nil {
 					return err
 				}
@@ -598,30 +606,60 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 				continue
 			}
 			if archive {
+				var oldRev, oldLiveRev int64
+				var oldGone bool
+				var oldEpoch string
 				var hasCopy bool
-				if err := tx.QueryRowContext(ctx, `
-					SELECT EXISTS(SELECT 1 FROM content c JOIN sessions s ON s.node=c.node AND s.key=c.key
-					              WHERE c.node = ? AND c.key = ? AND s.deleted = 0)`, node, c.Key).Scan(&hasCopy); err != nil {
-					return err
-				}
-				ar, err := nextSeq()
-				if err != nil {
+				err := tx.QueryRowContext(ctx, `
+					SELECT s.rev, COALESCE(ss.live_rev, 0), COALESCE(ss.gone, 0), COALESCE(ss.node_epoch, ''),
+					       EXISTS(SELECT 1 FROM content c WHERE c.node = s.node AND c.key = s.key)
+					FROM sessions s
+					LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+					WHERE s.node = ? AND s.key = ? AND s.deleted = 0`, node, c.Key).
+					Scan(&oldRev, &oldLiveRev, &oldGone, &oldEpoch, &hasCopy)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
 				if hasCopy {
-					// Retain metadata at its last live revision (do not overwrite
-					// sessions.rev with the tombstone rev) so content.rev < sessions.rev
-					// remains detectable as stale.
+					// If this retained copy belongs to an earlier origin epoch than
+					// the current feed, leave its epoch, rev, and live_rev intact.
+					if oldGone && oldEpoch != "" && oldEpoch != epoch {
+						continue
+					}
+					liveRev := oldLiveRev
+					if !oldGone || liveRev == 0 {
+						liveRev = oldRev
+					}
+					keepEpoch := epoch
+					if oldGone && oldEpoch != "" {
+						keepEpoch = oldEpoch
+					}
+					ar, err := nextSeq()
+					if err != nil {
+						return err
+					}
+					// Advance sessions.rev to the deletion revision so feed ordering
+					// converges in both arrival orders, while preserving live_rev at
+					// the last live revision so staleness stays detectable.
+					if _, err := tx.ExecContext(ctx, `UPDATE sessions SET rev = ? WHERE node = ? AND key = ?`,
+						c.Rev, node, c.Key); err != nil {
+						return err
+					}
 					if _, err := tx.ExecContext(ctx, `
-						INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-						VALUES (?, ?, 1, 0, ?, ?, '')
+						INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+						VALUES (?, ?, 1, 0, ?, ?, '', ?)
 						ON CONFLICT(node, key) DO UPDATE SET
 						  gone = 1, purged = 0, archive_rev = excluded.archive_rev,
-						  node_epoch = CASE WHEN session_state.gone = 1 AND session_state.node_epoch <> '' THEN session_state.node_epoch ELSE excluded.node_epoch END`,
-						node, c.Key, ar, epoch); err != nil {
+						  node_epoch = excluded.node_epoch,
+						  live_rev = excluded.live_rev`,
+						node, c.Key, ar, keepEpoch, liveRev); err != nil {
 						return err
 					}
 				} else {
+					ar, err := nextSeq()
+					if err != nil {
+						return err
+					}
 					agent, _, _ := strings.Cut(c.Key, ":")
 					res, err := tx.ExecContext(ctx, `
 						UPDATE sessions SET rev = ?, deleted = 1, print = '', title = '', project = '', project_path = '',
@@ -639,10 +677,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 						}
 					}
 					if _, err := tx.ExecContext(ctx, `
-						INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-						VALUES (?, ?, 0, 0, ?, ?, '')
+						INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+						VALUES (?, ?, 0, 0, ?, ?, '', 0)
 						ON CONFLICT(node, key) DO UPDATE SET
-						  gone = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+						  gone = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 						node, c.Key, ar, epoch); err != nil {
 						return err
 					}
@@ -676,16 +714,16 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-				VALUES (?, ?, 0, 0, ?, ?, '')
+				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+				VALUES (?, ?, 0, 0, ?, ?, '', ?)
 				ON CONFLICT(node, key) DO UPDATE SET
-				  gone = 0, purged = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch`,
-				node, c.Key, ar, epoch); err != nil {
+				  gone = 0, purged = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, live_rev = excluded.live_rev`,
+				node, c.Key, ar, epoch, c.Rev); err != nil {
 				return err
 			}
 		} else {
-			if _, err := tx.ExecContext(ctx, `UPDATE session_state SET gone = 0, node_epoch = ? WHERE node = ? AND key = ?`,
-				epoch, node, c.Key); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE session_state SET gone = 0, node_epoch = ?, live_rev = ? WHERE node = ? AND key = ?`,
+				epoch, c.Rev, node, c.Key); err != nil {
 				return err
 			}
 		}
@@ -705,9 +743,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		return ErrFull
 	}
 
+	now := s.now().UnixMilli()
 	synced := int64(0)
 	if done {
-		synced = s.now().UnixMilli()
+		synced = now
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO nodes(node, name, epoch, cursor, synced_at) VALUES (?, ?, ?, ?, ?)
@@ -718,9 +757,9 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 	}
 	if epoch != "" {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO node_direct(node, epoch) VALUES (?, ?)
-			ON CONFLICT(node) DO UPDATE SET epoch = excluded.epoch`,
-			node, epoch); err != nil {
+			INSERT INTO node_direct(node, epoch, synced_at) VALUES (?, ?, ?)
+			ON CONFLICT(node) DO UPDATE SET epoch = excluded.epoch, synced_at = excluded.synced_at`,
+			node, epoch, now); err != nil {
 			return err
 		}
 	}

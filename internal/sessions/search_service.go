@@ -284,41 +284,12 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 						a.r = ar
 						a.node.Searched = "archive"
 						if ar.Partial {
-							// Merge hits/groups from concurrent local SearchCopies for
-							// keys absent from the partial archive answer so locally
-							// cached sessions are never hidden while archive catches up.
+							// Merge hits/groups from concurrent local SearchCopies so
+							// newer or unmirrored locally cached messages are kept
+							// when the archive answer is partial.
 							copied := <-copies
 							if copied.err == nil && copied.held {
-								archiveKeys := make(map[string]bool)
-								for i := range a.r.Hits {
-									a.r.Hits[i].NodeID = n.ID
-									archiveKeys[a.r.Hits[i].Key] = true
-								}
-								for i := range a.r.Sessions {
-									a.r.Sessions[i].NodeID = n.ID
-									archiveKeys[a.r.Sessions[i].Key] = true
-								}
-								added := false
-								for _, h := range copied.r.Hits {
-									if archiveKeys[h.Key] {
-										continue
-									}
-									h.NodeID = n.ID
-									a.r.Hits = append(a.r.Hits, h)
-									added = true
-								}
-								for _, g := range copied.r.Sessions {
-									if archiveKeys[g.Key] {
-										continue
-									}
-									g.NodeID = n.ID
-									a.r.Sessions = append(a.r.Sessions, g)
-									added = true
-								}
-								if added {
-									a.r.More = a.r.More || copied.r.More
-									a.r = FinishSearch(a.r, q)
-								}
+								mergeArchiveAndLocalCopies(n.ID, &a.r, copied.r, q)
 							}
 						}
 					} else {
@@ -466,7 +437,8 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 	remaining := after
 	var firstRev int64
 	var firstFrom string
-	out := Reading{Session: entry(meta.Session, n, nodes, meta.Gone), Rev: meta.Rev, Messages: []Message{}}
+	expectedRev := meta.expectedRev()
+	out := Reading{Session: entry(meta.Session, n, nodes, meta.Gone), Rev: expectedRev, Messages: []Message{}}
 
 	var useCached bool
 	var cp Cached
@@ -474,7 +446,7 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 	if !n.Self || meta.Gone {
 		useCached = true
 		downgrade, unlock := s.lockCopyForRead(n.ID, key)
-		cp, err = s.copyOfLocked(ctx, n, key, max(meta.Rev, wantRev), meta.Epoch, meta.Gone, &out)
+		cp, err = s.copyOfLocked(ctx, n, key, max(expectedRev, wantRev), meta.Epoch, meta.Gone, &out)
 		if err != nil {
 			unlock()
 			return Reading{}, err
@@ -612,4 +584,82 @@ func fitAround(r Reading, id int64) Reading {
 		r.Next = r.Messages[n-1].ID
 	}
 	return r
+}
+
+// mergeArchiveAndLocalCopies merges a partial archive search result with local
+// copy search results for the same node. Flat hits deduplicate by
+// (key, message id, call index) so newer messages in a locally cached session
+// survive when the archive copy of that same session is lagging; grouped
+// session entries take the richer hit count and span.
+func mergeArchiveAndLocalCopies(nodeID string, dst *LocalSearchResult, local LocalSearchResult, q SearchQuery) {
+	type hitKey struct {
+		key     string
+		id      int64
+		callIdx int
+	}
+	keyOf := func(h SearchHit) hitKey {
+		ci := -1
+		if h.Call != nil {
+			ci = *h.Call
+		}
+		return hitKey{key: h.Key, id: h.ID, callIdx: ci}
+	}
+
+	changed := false
+	seenHits := make(map[hitKey]int, len(dst.Hits))
+	for i := range dst.Hits {
+		dst.Hits[i].NodeID = nodeID
+		seenHits[keyOf(dst.Hits[i])] = i
+	}
+	for _, h := range local.Hits {
+		h.NodeID = nodeID
+		k := keyOf(h)
+		if idx, ok := seenHits[k]; ok {
+			if h.Rev > dst.Hits[idx].Rev {
+				dst.Hits[idx] = h
+				changed = true
+			}
+			continue
+		}
+		seenHits[k] = len(dst.Hits)
+		dst.Hits = append(dst.Hits, h)
+		changed = true
+	}
+
+	groupPos := make(map[string]int, len(dst.Sessions))
+	for i := range dst.Sessions {
+		dst.Sessions[i].NodeID = nodeID
+		groupPos[dst.Sessions[i].Key] = i
+	}
+	for _, g := range local.Sessions {
+		g.NodeID = nodeID
+		if idx, ok := groupPos[g.Key]; ok {
+			v := &dst.Sessions[idx]
+			if g.Rev > v.Rev {
+				v.Rev = g.Rev
+				if g.Title != "" {
+					v.Title = g.Title
+				}
+				if g.Project != "" {
+					v.Project = g.Project
+				}
+			}
+			v.UpdatedAt = max(v.UpdatedAt, g.UpdatedAt)
+			v.Hits = max(v.Hits, g.Hits)
+			if v.First == 0 || (g.First > 0 && g.First < v.First) {
+				v.First = g.First
+			}
+			v.Last = max(v.Last, g.Last)
+			changed = true
+			continue
+		}
+		groupPos[g.Key] = len(dst.Sessions)
+		dst.Sessions = append(dst.Sessions, g)
+		changed = true
+	}
+
+	if changed {
+		dst.More = dst.More || local.More
+		*dst = FinishSearch(*dst, q)
+	}
 }

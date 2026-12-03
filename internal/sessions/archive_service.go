@@ -33,6 +33,8 @@ func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
 	if s.Archive || s.CopyCacheBytes <= 0 {
 		return
 	}
+	s.evictMu.Lock()
+	defer s.evictMu.Unlock()
 	total, list, err := s.Store.EvictionPlan(ctx, s.CopyCacheBytes)
 	if err != nil {
 		s.Log.Warn("evicting cached copies failed", "err", err)
@@ -441,22 +443,25 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 		}
 	}
 
+	allPeers := s.Peers()
+	peersByID := make(map[string]Peer, len(allPeers))
+	for _, p := range allPeers {
+		peersByID[p.ID] = p
+	}
+	var targets []string
+	if s.Post != nil {
+		targets = s.forgetTargets(ctx, n.ID, allPeers)
+	}
+
 	unlock := s.lockCopy(n.ID, key)
-	err = s.Store.Forget(ctx, s.Self.ID, n.ID, key, s.Archive)
+	err = s.Store.forget(ctx, s.Self.ID, n.ID, key, s.Archive, s.Post != nil, targets)
 	unlock()
 	if err != nil {
 		return ForgetResult{}, err
 	}
 
 	res := ForgetResult{Ref: ref(n, nodes, key), NodeID: n.ID, Node: n.Name, Key: key}
-	allPeers := s.Peers()
-	peersByID := make(map[string]Peer, len(allPeers))
-	for _, p := range allPeers {
-		peersByID[p.ID] = p
-	}
-	targets := s.forgetTargets(ctx, n.ID, allPeers)
 	path := "/v1/archive/forget?node=" + url.QueryEscape(n.ID) + "&key=" + url.QueryEscape(key)
-	var pendingIDs []string
 	for _, peerID := range targets {
 		p, known := peersByID[peerID]
 		label := peerID
@@ -465,7 +470,7 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 		} else if nd := nodes[peerID]; nd != nil && nd.Name != "" {
 			label = nd.Name
 		}
-		if s.Post != nil && known && p.Online && p.Addr != "" && p.Protocol == s.Protocol {
+		if s.Post != nil && known && p.Online && p.Addr != "" && p.Protocol == s.Protocol && (p.Archive || peerID == n.ID) {
 			var ack struct {
 				OK bool `json:"ok"`
 			}
@@ -473,17 +478,16 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 				s.Log.Warn("forwarding forget to peer failed", "peer", label, "node", n.ID, "key", key, "err", err)
 				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
 				res.Pending = append(res.Pending, label)
-				pendingIDs = append(pendingIDs, peerID)
+			} else if err := s.Store.AckPendingForget(context.WithoutCancel(ctx), n.ID, key, peerID); err != nil {
+				s.Log.Warn("acknowledging pending forget failed", "peer", label, "node", n.ID, "key", key, "err", err)
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
+				res.Pending = append(res.Pending, label)
 			}
 			continue
 		}
 		if s.Post != nil {
 			res.Pending = append(res.Pending, label)
-			pendingIDs = append(pendingIDs, peerID)
 		}
-	}
-	if err := s.Store.SetPendingForget(ctx, n.ID, key, pendingIDs); err != nil {
-		return ForgetResult{}, err
 	}
 	return res, nil
 }
@@ -528,11 +532,7 @@ func (s *Service) retryPendingForgets(ctx context.Context, peers []Peer) {
 
 func (s *Service) deliverPendingForget(ctx context.Context, node, key, peerID string, peersByID map[string]Peer) {
 	p, ok := peersByID[peerID]
-	if !ok || !p.Online || p.Addr == "" || p.Protocol != s.Protocol {
-		return
-	}
-	if !p.Archive && peerID != node {
-		_ = s.Store.AckPendingForget(ctx, node, key, peerID)
+	if !ok || !p.Online || p.Addr == "" || p.Protocol != s.Protocol || (!p.Archive && peerID != node) {
 		return
 	}
 	path := "/v1/archive/forget?node=" + url.QueryEscape(node) + "&key=" + url.QueryEscape(key)
@@ -545,7 +545,7 @@ func (s *Service) deliverPendingForget(ctx context.Context, node, key, peerID st
 		return
 	}
 	s.say(slog.LevelInfo, subject, "")
-	if err := s.Store.AckPendingForget(ctx, node, key, peerID); err != nil {
+	if err := s.Store.AckPendingForget(context.WithoutCancel(ctx), node, key, peerID); err != nil {
 		s.Log.Warn("acknowledging pending forget failed", "peer", p.Name, "node", node, "key", key, "err", err)
 	}
 }

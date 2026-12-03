@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS session_state (
   node_epoch     TEXT NOT NULL DEFAULT '',
   copy_epoch     TEXT NOT NULL DEFAULT '',
   pending_forget INTEGER NOT NULL DEFAULT 0,
+  live_rev       INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (node, key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS session_state_archive_rev ON session_state(archive_rev) WHERE archive_rev > 0;
@@ -47,14 +48,16 @@ CREATE TABLE IF NOT EXISTS pending_forget_peers (
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS node_direct (
-  node  TEXT PRIMARY KEY,
-  epoch TEXT NOT NULL DEFAULT ''
+  node      TEXT PRIMARY KEY,
+  epoch     TEXT NOT NULL DEFAULT '',
+  synced_at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS archived_self (
   node         TEXT NOT NULL,
   key          TEXT NOT NULL,
   rev          INTEGER NOT NULL DEFAULT 0,
+  live_rev     INTEGER NOT NULL DEFAULT 0,
   node_epoch   TEXT NOT NULL DEFAULT '',
   agent        TEXT NOT NULL DEFAULT '',
   title        TEXT NOT NULL DEFAULT '',
@@ -95,6 +98,7 @@ DROP TRIGGER IF EXISTS copy_meta_update;
 DROP TRIGGER IF EXISTS copy_meta_delete;
 DROP TRIGGER IF EXISTS session_state_archive_rev_insert;
 DROP TRIGGER IF EXISTS session_state_archive_rev_update;
+DROP TRIGGER IF EXISTS session_state_archive_rev_delete;
 DROP TRIGGER IF EXISTS sessions_purged_insert;
 DROP TRIGGER IF EXISTS sessions_purged_update;
 DROP TRIGGER IF EXISTS node_direct_epoch_update;
@@ -113,10 +117,24 @@ CREATE TRIGGER copy_meta_delete AFTER DELETE ON content BEGIN
 END;
 
 CREATE TRIGGER session_state_archive_rev_insert AFTER INSERT ON sessions BEGIN
-  UPDATE session_state SET archive_rev=0 WHERE node=new.node AND key=new.key;
+  UPDATE session_state SET
+    archive_rev = 0,
+    gone = 0,
+    node_epoch = CASE WHEN new.deleted = 0 THEN '' ELSE node_epoch END,
+    live_rev = 0
+  WHERE node = new.node AND key = new.key;
 END;
 CREATE TRIGGER session_state_archive_rev_update AFTER UPDATE ON sessions BEGIN
-  UPDATE session_state SET archive_rev=0 WHERE node=new.node AND key=new.key;
+  UPDATE session_state SET
+    archive_rev = 0,
+    gone = 0,
+    node_epoch = CASE WHEN new.deleted = 0 THEN '' ELSE node_epoch END,
+    live_rev = 0
+  WHERE node = new.node AND key = new.key;
+END;
+CREATE TRIGGER session_state_archive_rev_delete AFTER DELETE ON sessions BEGIN
+  UPDATE session_state SET archive_rev = 0, gone = 0, node_epoch = '', live_rev = 0
+  WHERE node = old.node AND key = old.key;
 END;
 
 CREATE TRIGGER sessions_purged_insert AFTER INSERT ON sessions
@@ -133,6 +151,7 @@ CREATE TRIGGER sessions_purged_update AFTER UPDATE ON sessions
 WHEN new.deleted = 0 AND EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = new.node AND ss.key = new.key AND ss.purged = 1)
 BEGIN
   UPDATE sessions SET
+    rev = CASE WHEN old.deleted = 1 THEN old.rev ELSE new.rev END,
     deleted = 1, print = '', title = '', project = '', project_path = '',
     branch = '', model = '', parent = '', messages = 0,
     app = '', reader = '', tool_calls = NULL, tool_errors = NULL,
@@ -145,6 +164,28 @@ CREATE TRIGGER node_direct_epoch_update AFTER UPDATE OF epoch ON nodes WHEN new.
 END;
 `
 
+func tableHasColumn(tx *sql.Tx, table, col string) (bool, error) {
+	cols, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer cols.Close()
+	for cols.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := cols.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == col {
+			return true, nil
+		}
+	}
+	return false, cols.Err()
+}
+
 func (s *Store) migrateArchive() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -154,33 +195,55 @@ func (s *Store) migrateArchive() error {
 	if _, err := tx.Exec(archiveSchema); err != nil {
 		return err
 	}
-	// Ensure additive pending_forget column exists on stores created by an
-	// earlier Stage 1 build before pending_forget was added to session_state.
-	var hasPendingForget bool
-	cols, err := tx.Query(`PRAGMA table_info(session_state)`)
+	// Ensure additive columns exist on stores created by earlier Stage 1 builds.
+	hasPendingForget, err := tableHasColumn(tx, "session_state", "pending_forget")
 	if err != nil {
-		return err
-	}
-	for cols.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := cols.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			cols.Close()
-			return err
-		}
-		if name == "pending_forget" {
-			hasPendingForget = true
-		}
-	}
-	cols.Close()
-	if err := cols.Err(); err != nil {
 		return err
 	}
 	if !hasPendingForget {
 		if _, err := tx.Exec(`ALTER TABLE session_state ADD COLUMN pending_forget INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	hasLiveRev, err := tableHasColumn(tx, "session_state", "live_rev")
+	if err != nil {
+		return err
+	}
+	if !hasLiveRev {
+		if _, err := tx.Exec(`ALTER TABLE session_state ADD COLUMN live_rev INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE session_state
+			SET live_rev = COALESCE((SELECT s.rev FROM sessions s WHERE s.node = session_state.node AND s.key = session_state.key AND s.deleted = 0), 0)
+			WHERE live_rev = 0`); err != nil {
+			return err
+		}
+	}
+	hasArchivedSelfLiveRev, err := tableHasColumn(tx, "archived_self", "live_rev")
+	if err != nil {
+		return err
+	}
+	if !hasArchivedSelfLiveRev {
+		if _, err := tx.Exec(`ALTER TABLE archived_self ADD COLUMN live_rev INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE archived_self SET live_rev = rev WHERE live_rev = 0`); err != nil {
+			return err
+		}
+	}
+	hasNodeDirectSyncedAt, err := tableHasColumn(tx, "node_direct", "synced_at")
+	if err != nil {
+		return err
+	}
+	if !hasNodeDirectSyncedAt {
+		if _, err := tx.Exec(`ALTER TABLE node_direct ADD COLUMN synced_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`
+			UPDATE node_direct
+			SET synced_at = COALESCE((SELECT n.synced_at FROM nodes n WHERE n.node = node_direct.node AND n.epoch = node_direct.epoch), 0)
+			WHERE synced_at = 0`); err != nil {
 			return err
 		}
 	}
@@ -190,11 +253,11 @@ func (s *Store) migrateArchive() error {
 
 	var archVer string
 	_ = tx.QueryRow(`SELECT v FROM meta WHERE k = 'archive_schema'`).Scan(&archVer)
-	if archVer != "2" {
+	if archVer != "3" {
 		if _, err := tx.Exec(archiveTriggers); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k, v) VALUES ('archive_schema', '2')`); err != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(k, v) VALUES ('archive_schema', '3')`); err != nil {
 			return err
 		}
 	}
@@ -202,10 +265,11 @@ func (s *Store) migrateArchive() error {
 	// absent (created by an older or rolled-back build, which always keeps
 	// content bound to nodes.epoch).
 	if _, err := tx.Exec(`
-		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-		SELECT c.node, c.key, 0, 0, 0, n.epoch, n.epoch
+		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+		SELECT c.node, c.key, 0, 0, 0, n.epoch, n.epoch, COALESCE(s.rev, 0)
 		FROM content c
 		JOIN nodes n ON n.node = c.node
+		LEFT JOIN sessions s ON s.node = c.node AND s.key = c.key AND s.deleted = 0
 		LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
 		WHERE n.epoch <> '' AND COALESCE(ss.gone, 0) = 0
 		  AND NOT EXISTS (SELECT 1 FROM copy_meta cm WHERE cm.node = c.node AND cm.key = c.key)
@@ -227,8 +291,8 @@ func (s *Store) migrateArchive() error {
 	}
 	// Backfill direct_epoch for nodes that were already synced directly (cursor > 0).
 	if _, err := tx.Exec(`
-		INSERT OR IGNORE INTO node_direct(node, epoch)
-		SELECT node, epoch FROM nodes WHERE epoch <> '' AND cursor > 0`); err != nil {
+		INSERT OR IGNORE INTO node_direct(node, epoch, synced_at)
+		SELECT node, epoch, synced_at FROM nodes WHERE epoch <> '' AND cursor > 0`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -262,11 +326,13 @@ func saveArchiveSeq(ctx context.Context, tx *sql.Tx, seq int64) error {
 
 // archiveChange is one entry of GET /v1/archive/sessions.
 type archiveChange struct {
-	ArchiveRev int64  `json:"archive_rev"`
-	Node       string `json:"node"`
-	NodeName   string `json:"node_name,omitempty"`
-	NodeEpoch  string `json:"node_epoch,omitempty"`
-	CopyRev    int64  `json:"copy_rev,omitempty"`
+	ArchiveRev     int64  `json:"archive_rev"`
+	Node           string `json:"node"`
+	NodeName       string `json:"node_name,omitempty"`
+	NodeEpoch      string `json:"node_epoch,omitempty"`
+	OriginSyncedAt int64  `json:"origin_synced_at,omitempty"`
+	LiveRev        int64  `json:"live_rev,omitempty"`
+	CopyRev        int64  `json:"copy_rev,omitempty"`
 	Change
 }
 
@@ -278,7 +344,8 @@ type archiveChangesPage struct {
 }
 
 // EnsureArchiveRevs assigns monotonic archive_rev numbers to any remote
-// sessions already in the store when a node is switched into archive mode.
+// sessions already in the store when a node is switched into archive mode,
+// or after a rolled-back binary modified or deleted tracked rows.
 func (s *Store) EnsureArchiveRevs(ctx context.Context, self string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -287,22 +354,24 @@ func (s *Store) EnsureArchiveRevs(ctx context.Context, self string) error {
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT s.node, s.key, COALESCE(n.epoch, '')
+		SELECT s.node, s.key, s.rev, s.deleted, COALESCE(n.epoch, '')
 		FROM sessions s
 		LEFT JOIN nodes n ON n.node = s.node
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-		WHERE s.node <> ? AND (s.deleted = 0 OR COALESCE(ss.purged, 0) = 1) AND COALESCE(ss.archive_rev, 0) = 0
+		WHERE s.node <> ? AND (s.deleted = 0 OR ss.node IS NOT NULL) AND COALESCE(ss.archive_rev, 0) = 0
 		ORDER BY s.node, s.rev, s.key`, self)
 	if err != nil {
 		return err
 	}
 	type item struct {
 		node, key, epoch string
+		rev              int64
+		deleted          bool
 	}
 	var missing []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.node, &it.key, &it.epoch); err != nil {
+		if err := rows.Scan(&it.node, &it.key, &it.rev, &it.deleted, &it.epoch); err != nil {
 			rows.Close()
 			return err
 		}
@@ -321,13 +390,18 @@ func (s *Store) EnsureArchiveRevs(ctx context.Context, self string) error {
 	}
 	for _, it := range missing {
 		seq++
+		liveRev := it.rev
+		if it.deleted {
+			liveRev = 0
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-			VALUES (?, ?, 0, 0, ?, ?, '')
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+			VALUES (?, ?, 0, 0, ?, ?, '', ?)
 			ON CONFLICT(node, key) DO UPDATE SET
 			  archive_rev = excluded.archive_rev,
-			  node_epoch = CASE WHEN session_state.node_epoch = '' THEN excluded.node_epoch ELSE session_state.node_epoch END`,
-			it.node, it.key, seq, it.epoch); err != nil {
+			  node_epoch = CASE WHEN session_state.node_epoch = '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
+			  live_rev = CASE WHEN session_state.gone = 1 AND session_state.live_rev > 0 THEN session_state.live_rev ELSE excluded.live_rev END`,
+			it.node, it.key, seq, it.epoch, liveRev); err != nil {
 			return err
 		}
 	}
@@ -343,6 +417,9 @@ func (s *Store) ArchiveChanges(ctx context.Context, self string, after int64, li
 		SELECT `+sessionColumnsPrefixed+`,
 		       ss.archive_rev, ss.node, COALESCE(n.name, ''),
 		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')),
+		       CASE WHEN COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) = COALESCE(n.epoch, '')
+		            THEN COALESCE(n.synced_at, 0) ELSE 0 END,
+		       COALESCE(ss.live_rev, 0),
 		       COALESCE(c.rev, 0), s.rev, s.deleted, ss.purged, ss.gone
 		FROM session_state ss
 		JOIN sessions s ON s.node = ss.node AND s.key = ss.key
@@ -361,8 +438,14 @@ func (s *Store) ArchiveChanges(ctx context.Context, self string, after int64, li
 		var copyRev int64
 		if c.Session, err = scanSession(rows.Scan,
 			&c.ArchiveRev, &c.Node, &c.NodeName, &c.NodeEpoch,
+			&c.OriginSyncedAt, &c.LiveRev,
 			&copyRev, &c.Rev, &c.Deleted, &c.Purged, &c.Gone); err != nil {
 			return nil, err
+		}
+		if c.Deleted {
+			c.LiveRev = 0
+		} else if !c.Gone || c.LiveRev == 0 {
+			c.LiveRev = c.Rev
 		}
 		if c.Gone && copyRev > 0 {
 			c.CopyRev = copyRev
@@ -440,9 +523,9 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 				}
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-				VALUES (?, ?, 0, 1, 0, ?, '')
-				ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+				VALUES (?, ?, 0, 1, 0, ?, '', 0)
+				ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 				c.Node, c.Key, c.NodeEpoch); err != nil {
 				return err
 			}
@@ -469,9 +552,50 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			return err
 		}
 		var directEpoch string
-		if err := tx.QueryRowContext(ctx, `SELECT epoch FROM node_direct WHERE node = ?`, c.Node).Scan(&directEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		var directSyncedAt int64
+		if err := tx.QueryRowContext(ctx, `SELECT epoch, synced_at FROM node_direct WHERE node = ?`, c.Node).Scan(&directEpoch, &directSyncedAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if directEpoch != "" && c.NodeEpoch != "" && c.NodeEpoch != directEpoch &&
+			c.OriginSyncedAt > directSyncedAt && directSyncedAt > 0 {
+			// Archive synced with origin more recently than this node's last
+			// direct contact: adopt the rebuilt origin epoch while keeping any
+			// retained gone=1 sessions from the superseded epoch.
+			for _, table := range []string{"sessions", "content", "messages"} {
+				if _, err := tx.ExecContext(ctx, `
+					DELETE FROM `+table+` WHERE node = ?
+					  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)`,
+					c.Node, c.Node); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM session_state WHERE node = ? AND gone = 0 AND purged = 0 AND pending_forget = 0`,
+				c.Node); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE nodes SET epoch = ?, cursor = 0,
+				  synced_at = CASE WHEN ? > synced_at THEN ? ELSE synced_at END
+				WHERE node = ?`,
+				c.NodeEpoch, c.OriginSyncedAt, c.OriginSyncedAt, c.Node); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO node_direct(node, epoch, synced_at) VALUES (?, ?, ?)
+				ON CONFLICT(node) DO UPDATE SET epoch = excluded.epoch, synced_at = excluded.synced_at`,
+				c.Node, c.NodeEpoch, c.OriginSyncedAt); err != nil {
+				return err
+			}
+			directEpoch = c.NodeEpoch
+			directSyncedAt = c.OriginSyncedAt
+			nodeEpoch = c.NodeEpoch
+			if !isGone {
+				haveRow, haveRev, haveDeleted = false, 0, false
+				stateEpoch = ""
+			}
+		}
+
 		rowEpoch := stateEpoch
 		if rowEpoch == "" {
 			rowEpoch = nodeEpoch
@@ -495,10 +619,14 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			continue
 		}
 
-		// Live or gone session from archive. Keep c.Rev (last live revision on
-		// origin) rather than CopyRev so lagging archive copies stay detectable
-		// as stale (content.rev < sessions.rev).
+		// Live or gone session from archive. sessions.rev tracks feed ordering
+		// (including deletion rev for gone entries); session_state.live_rev
+		// tracks the last live revision on origin for staleness detection.
 		effectiveRev := c.Rev
+		liveRev := c.LiveRev
+		if liveRev == 0 {
+			liveRev = c.Rev
+		}
 		sameEpoch := c.NodeEpoch == "" || rowEpoch == "" || c.NodeEpoch == rowEpoch
 
 		if c.Gone {
@@ -513,21 +641,23 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 				if haveRow && !haveDeleted && isGone && c.NodeEpoch != "" && rowEpoch == c.NodeEpoch && haveRev >= effectiveRev {
 					continue
 				}
-			} else if haveRow && !haveDeleted && !isGone && sameEpoch && haveRev > c.Rev {
-				// Converge in both arrival orders: if we have a newer live row
-				// in the same epoch, keep it.
+			} else if haveRow && !haveDeleted && sameEpoch && haveRev > c.Rev {
+				// Converge in both arrival orders: if we have a newer row in the
+				// same epoch (e.g. session recreated after an earlier gone rev),
+				// keep it.
 				continue
 			}
 			if err := upsert(ctx, tx, c.Node, c.Session, effectiveRev, ""); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-				VALUES (?, ?, 1, 0, 0, ?, '')
+				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+				VALUES (?, ?, 1, 0, 0, ?, '', ?)
 				ON CONFLICT(node, key) DO UPDATE SET
 				  gone = 1, purged = 0,
-				  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END`,
-				c.Node, c.Key, c.NodeEpoch); err != nil {
+				  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
+				  live_rev = excluded.live_rev`,
+				c.Node, c.Key, c.NodeEpoch, liveRev); err != nil {
 				return err
 			}
 			touchedNodes[c.Node] = true
@@ -548,12 +678,13 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-			VALUES (?, ?, 0, 0, 0, ?, '')
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+			VALUES (?, ?, 0, 0, 0, ?, '', ?)
 			ON CONFLICT(node, key) DO UPDATE SET
 			  gone = 0, purged = 0,
-			  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END`,
-			c.Node, c.Key, c.NodeEpoch); err != nil {
+			  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
+			  live_rev = excluded.live_rev`,
+			c.Node, c.Key, c.NodeEpoch, liveRev); err != nil {
 			return err
 		}
 		touchedNodes[c.Node] = true
@@ -606,22 +737,26 @@ func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self string, c
 		return nil
 	}
 	rev := c.Rev
+	liveRev := c.LiveRev
+	if liveRev == 0 {
+		liveRev = c.Rev
+	}
 	tokens, _ := json.Marshal(c.Session.Tokens)
 	files, _ := json.Marshal(c.Session.Files)
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO archived_self(node, key, rev, node_epoch, agent, title, project, project_path, branch,
+		INSERT INTO archived_self(node, key, rev, live_rev, node_epoch, agent, title, project, project_path, branch,
 		                          model, created_at, updated_at, messages, parent, spawned, archived,
 		                          app, reader, tool_calls, tool_errors, tokens, files, structure)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node, key) DO UPDATE SET
-		  rev = excluded.rev, node_epoch = excluded.node_epoch, agent = excluded.agent,
+		  rev = excluded.rev, live_rev = excluded.live_rev, node_epoch = excluded.node_epoch, agent = excluded.agent,
 		  title = excluded.title, project = excluded.project, project_path = excluded.project_path,
 		  branch = excluded.branch, model = excluded.model, created_at = excluded.created_at,
 		  updated_at = excluded.updated_at, messages = excluded.messages, parent = excluded.parent,
 		  spawned = excluded.spawned, archived = excluded.archived, app = excluded.app,
 		  reader = excluded.reader, tool_calls = excluded.tool_calls, tool_errors = excluded.tool_errors,
 		  tokens = excluded.tokens, files = excluded.files, structure = excluded.structure`,
-		self, c.Key, rev, c.NodeEpoch, c.Agent, c.Title, c.Project, c.ProjectPath, c.Branch,
+		self, c.Key, rev, liveRev, c.NodeEpoch, c.Agent, c.Title, c.Project, c.ProjectPath, c.Branch,
 		c.Model, c.CreatedAt, c.UpdatedAt, c.Messages, c.Parent, c.Spawned, c.Archived,
 		c.App, c.Reader, c.ToolCalls, c.ToolErrors, string(tokens), string(files), c.Structure)
 	return err
@@ -677,10 +812,34 @@ func purgeLocalInTx(ctx context.Context, tx *sql.Tx, self, key string) error {
 		}
 	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-		VALUES (?, ?, 0, 1, 0, ?, '')
-		ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = ''`,
+		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+		VALUES (?, ?, 0, 1, 0, ?, '', 0)
+		ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
 		self, key, selfEpoch)
+	return err
+}
+
+func addPendingForgetInTx(ctx context.Context, tx *sql.Tx, node, key string, peers []string) error {
+	for _, peer := range peers {
+		if peer == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_forget_peers(node, key, peer) VALUES (?, ?, ?)`,
+			node, key, peer); err != nil {
+			return err
+		}
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_forget_peers WHERE node = ? AND key = ?`,
+		node, key).Scan(&count); err != nil {
+		return err
+	}
+	pending := 0
+	if count > 0 {
+		pending = 1
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE session_state SET pending_forget = ? WHERE node = ? AND key = ?`,
+		pending, node, key)
 	return err
 }
 
@@ -689,6 +848,10 @@ func purgeLocalInTx(ctx context.Context, tx *sql.Tx, self, key string) error {
 // - If node != self && archive: wipes copies, marks deleted=1 tombstone, records purged=1 at next archive_rev.
 // - If node != self && !archive: wipes sessions/copies and records purged=1.
 func (s *Store) Forget(ctx context.Context, self, node, key string, archive bool) error {
+	return s.forget(ctx, self, node, key, archive, false, nil)
+}
+
+func (s *Store) forget(ctx context.Context, self, node, key string, archive, persistPending bool, pendingPeers []string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -698,6 +861,11 @@ func (s *Store) Forget(ctx context.Context, self, node, key string, archive bool
 	if node == self {
 		if err := purgeLocalInTx(ctx, tx, self, key); err != nil {
 			return err
+		}
+		if persistPending {
+			if err := addPendingForgetInTx(ctx, tx, node, key, pendingPeers); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}
@@ -736,12 +904,12 @@ func (s *Store) Forget(ctx context.Context, self, node, key string, archive bool
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-			VALUES (?, ?, 0, 1, ?, ?, '')
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+			VALUES (?, ?, 0, 1, ?, ?, '', 0)
 			ON CONFLICT(node, key) DO UPDATE SET
 			  gone = 0, purged = 1, archive_rev = excluded.archive_rev,
 			  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
-			  copy_epoch = ''`,
+			  copy_epoch = '', live_rev = 0`,
 			node, key, seq, nodeEpoch); err != nil {
 			return err
 		}
@@ -753,13 +921,18 @@ func (s *Store) Forget(ctx context.Context, self, node, key string, archive bool
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-			VALUES (?, ?, 0, 1, 0, ?, '')
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
+			VALUES (?, ?, 0, 1, 0, ?, '', 0)
 			ON CONFLICT(node, key) DO UPDATE SET
 			  gone = 0, purged = 1,
 			  node_epoch = CASE WHEN excluded.node_epoch <> '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
-			  copy_epoch = ''`,
+			  copy_epoch = '', live_rev = 0`,
 			node, key, nodeEpoch); err != nil {
+			return err
+		}
+	}
+	if persistPending {
+		if err := addPendingForgetInTx(ctx, tx, node, key, pendingPeers); err != nil {
 			return err
 		}
 	}
@@ -907,19 +1080,27 @@ func (s *Store) CopyBytes(ctx context.Context) (int64, error) {
 
 type sessionMeta struct {
 	Session Session
-	Rev     int64
+	Rev     int64 // feed ordering revision (may be deletion rev when gone)
+	LiveRev int64 // last known live revision for staleness detection
 	Epoch   string
 	Gone    bool
 }
 
+func (m sessionMeta) expectedRev() int64 {
+	if !m.Gone {
+		return max(m.Rev, m.LiveRev)
+	}
+	return m.LiveRev
+}
+
 func (s *Store) lookupMeta(ctx context.Context, node, key string) (m sessionMeta, ok bool, err error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT `+sessionColumnsPrefixed+`, s.rev, COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')), COALESCE(ss.gone, 0)
+		SELECT `+sessionColumnsPrefixed+`, s.rev, COALESCE(ss.live_rev, 0), COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')), COALESCE(ss.gone, 0)
 		FROM sessions s
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
 		LEFT JOIN nodes n ON n.node = s.node
 		WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0`, node, key)
-	m.Session, err = scanSession(row.Scan, &m.Rev, &m.Epoch, &m.Gone)
+	m.Session, err = scanSession(row.Scan, &m.Rev, &m.LiveRev, &m.Epoch, &m.Gone)
 	if err == nil {
 		return m, true, nil
 	}
@@ -927,11 +1108,11 @@ func (s *Store) lookupMeta(ctx context.Context, node, key string) (m sessionMeta
 		return sessionMeta{}, false, err
 	}
 	row = s.db.QueryRowContext(ctx, `
-		SELECT `+sessionColumnsPrefixed+`, s.rev, s.node_epoch
+		SELECT `+sessionColumnsPrefixed+`, s.rev, s.live_rev, s.node_epoch
 		FROM archived_self s
 		WHERE s.node = ? AND s.key = ?
 		  AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = s.node AND ss.key = s.key AND ss.purged = 1)`, node, key)
-	m.Session, err = scanSession(row.Scan, &m.Rev, &m.Epoch)
+	m.Session, err = scanSession(row.Scan, &m.Rev, &m.LiveRev, &m.Epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sessionMeta{}, false, nil
 	}
@@ -943,10 +1124,10 @@ func (s *Store) lookupMeta(ctx context.Context, node, key string) (m sessionMeta
 }
 
 // LookupAny returns a session of node (including archived_self for this node's
-// own >30-day gone sessions), its revision, and whether it is gone from origin.
+// own >30-day gone sessions), its last live revision, and whether it is gone from origin.
 func (s *Store) LookupAny(ctx context.Context, node, key string) (sess Session, rev int64, gone, ok bool, err error) {
 	m, ok, err := s.lookupMeta(ctx, node, key)
-	return m.Session, m.Rev, m.Gone, ok, err
+	return m.Session, m.expectedRev(), m.Gone, ok, err
 }
 
 // ArchiveMessagesPage reads one consistent SQLite snapshot of content,
@@ -983,14 +1164,15 @@ func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after
 	var liveRev int64
 	var sessionEpoch string
 	err = tx.QueryRowContext(ctx, `
-		SELECT s.rev, COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, ''))
+		SELECT CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END,
+		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, ''))
 		FROM sessions s
 		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
 		LEFT JOIN nodes n ON n.node = s.node
 		WHERE s.node = ? AND s.key = ? AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0`, node, key).Scan(&liveRev, &sessionEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = tx.QueryRowContext(ctx, `
-			SELECT a.rev, a.node_epoch
+			SELECT a.live_rev, a.node_epoch
 			FROM archived_self a
 			WHERE a.node = ? AND a.key = ?
 			  AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = a.node AND ss.key = a.key AND ss.purged = 1)`, node, key).Scan(&liveRev, &sessionEpoch)
@@ -1037,7 +1219,7 @@ func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after
 		pageEpoch = sessionEpoch
 	}
 	epochMismatch := sessionEpoch != "" && copyEpoch != "" && copyEpoch != sessionEpoch
-	stale := epochMismatch || cpRev < liveRev
+	stale := epochMismatch || (liveRev > 0 && cpRev < liveRev)
 	return messagesPage{
 		Epoch:          pageEpoch,
 		Rev:            cpRev,

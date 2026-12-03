@@ -850,13 +850,23 @@ func TestLaggingArchiveCopyWhenSourceDisappears(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Before archive mirrors lastLiveRev, laptop directly pulls lastLiveRev from desk.
+	if err := laptop.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Before archive mirrors lastLiveRev, BOTH sessions disappear from desk.
 	desk.src.remove("claude:lag")
 	desk.src.remove("claude:fresh")
 	desk.SyncLocal(ctx)
 	arch.Round(ctx)
 
-	// Archive must preserve sessions.rev == lastLiveRev (NOT the deletion tombstone rev).
+	// Archive must advance sessions.rev to the deletion revision while preserving live_rev == lastLiveRev.
+	lagMeta, lagOK, err := arch.Store.lookupMeta(ctx, "d1", "claude:lag")
+	if err != nil || !lagOK || !lagMeta.Gone || lagMeta.LiveRev != lastLiveRev || lagMeta.Rev <= lastLiveRev {
+		t.Fatalf("lagging gone lookupMeta: rev=%d liveRev=%d want >%d / ==%d gone=%v ok=%v err=%v",
+			lagMeta.Rev, lagMeta.LiveRev, lastLiveRev, lastLiveRev, lagMeta.Gone, lagOK, err)
+	}
 	_, lagRev, lagGone, lagOK, err := arch.Store.LookupAny(ctx, "d1", "claude:lag")
 	if err != nil || !lagOK || !lagGone || lagRev != lastLiveRev {
 		t.Fatalf("lagging gone LookupAny: rev=%d want %d gone=%v ok=%v err=%v", lagRev, lastLiveRev, lagGone, lagOK, err)
@@ -884,7 +894,8 @@ func TestLaggingArchiveCopyWhenSourceDisappears(t *testing.T) {
 		t.Fatalf("archive Read(fresh) stale=%v err=%v, want false", readFresh.Stale, err)
 	}
 
-	// SearchArchive (both goneOnly=false and goneOnly=true) must report Partial=true for lagging gone copy.
+	// SearchArchive (both goneOnly=false and goneOnly=true) must report Partial=true for lagging gone copy,
+	// while searching only the fresh gone session reports Partial=false.
 	for _, goneOnly := range []bool{false, true} {
 		sr, err := arch.ArchiveSearch(ctx, "d1", SearchQuery{Terms: []string{"msg1"}, Limit: 50}, goneOnly)
 		if err != nil || !sr.Partial || !strings.Contains(sr.Note, "unmirrored copies") || len(sr.Hits) != 1 {
@@ -892,15 +903,49 @@ func TestLaggingArchiveCopyWhenSourceDisappears(t *testing.T) {
 		}
 	}
 
-	// Light node pulling archive also sees Stale=true when reading claude:lag, Stale=false for claude:fresh.
-	laptop.Round(ctx)
+	// Arrival-order convergence: laptop already saw live rev=lastLiveRev directly;
+	// laptop pulls Archive FIRST (receives deletion rev > lastLiveRev with live_rev=lastLiveRev),
+	// then pulls desk directly (receives deleted=true). claude:lag must remain gone=1!
+	if err := laptop.PullArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := laptop.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	lMeta, lOK, err := laptop.Store.lookupMeta(ctx, "d1", "claude:lag")
+	if err != nil || !lOK || !lMeta.Gone || lMeta.LiveRev != lastLiveRev {
+		t.Fatalf("laptop gone lookupMeta after archive-before-direct: %+v ok=%v err=%v", lMeta, lOK, err)
+	}
+
+	// Light node sees Stale=true on BOTH first read (from archive) AND second read (from cache) for claude:lag,
+	// and Stale=false on both reads (second with zero network requests) for claude:fresh.
 	_, lrLag, err := laptop.readAll("desk", "claude:lag", 10)
 	if err != nil || lrLag.From != "archive" || !lrLag.Stale {
-		t.Fatalf("laptop Read(lag) from=%q stale=%v err=%v", lrLag.From, lrLag.Stale, err)
+		t.Fatalf("laptop 1st Read(lag) from=%q stale=%v err=%v", lrLag.From, lrLag.Stale, err)
+	}
+	_, lrLag2, err := laptop.readAll("desk", "claude:lag", 10)
+	if err != nil || lrLag2.From != "cache" || !lrLag2.Stale {
+		t.Fatalf("laptop 2nd Read(lag) from=%q stale=%v err=%v, want cache+stale", lrLag2.From, lrLag2.Stale, err)
 	}
 	_, lrFresh, err := laptop.readAll("desk", "claude:fresh", 10)
 	if err != nil || lrFresh.From != "archive" || lrFresh.Stale {
-		t.Fatalf("laptop Read(fresh) from=%q stale=%v err=%v", lrFresh.From, lrFresh.Stale, err)
+		t.Fatalf("laptop 1st Read(fresh) from=%q stale=%v err=%v", lrFresh.From, lrFresh.Stale, err)
+	}
+	net.requests = nil
+	_, lrFresh2, err := laptop.readAll("desk", "claude:fresh", 10)
+	if err != nil || lrFresh2.From != "cache" || lrFresh2.Stale || len(net.requests) != 0 {
+		t.Fatalf("laptop 2nd Read(fresh) from=%q stale=%v reqs=%v err=%v", lrFresh2.From, lrFresh2.Stale, net.requests, err)
+	}
+
+	// Desk's own archived_self also preserves live_rev across repeated reads.
+	desk.Round(ctx)
+	_, drLag1, err := desk.readAll("desk", "claude:lag", 10)
+	if err != nil || drLag1.From != "archive" || !drLag1.Stale {
+		t.Fatalf("desk 1st Read(lag) from=%q stale=%v err=%v", drLag1.From, drLag1.Stale, err)
+	}
+	_, drLag2, err := desk.readAll("desk", "claude:lag", 10)
+	if err != nil || drLag2.From != "cache" || !drLag2.Stale {
+		t.Fatalf("desk 2nd Read(lag) from=%q stale=%v err=%v, want cache+stale", drLag2.From, drLag2.Stale, err)
 	}
 }
 
@@ -954,9 +999,16 @@ func TestArchiveMessagesSingleSnapshotUnderConcurrentMirror(t *testing.T) {
 		desk.SyncLocal(ctx)
 		arch.Round(ctx)
 	}
-	// Ensure reader ran at least once before stopping.
+	// Ensure reader ran at least once before stopping (failing immediately on error).
 	for reads.Load() == 0 {
-		runtime.Gosched()
+		select {
+		case err := <-errCh:
+			close(stop)
+			wg.Wait()
+			t.Fatal(err)
+		default:
+			runtime.Gosched()
+		}
 	}
 	close(stop)
 	wg.Wait()
@@ -1243,24 +1295,45 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 		t.Fatalf("Case B: ArchiveChanges after rollback = %+v, %v", pg, err)
 	}
 
-	// --- Case C: rolled-back binary running old SetLocal cannot re-publish a purged local session ---
+	// --- Case C: rolled-back binary running old SetLocal cannot re-publish a purged local session
+	// or bump its rev / emit duplicate export tombstones ---
 	if _, err := desk.Forget(ctx, "desk", "claude:secret"); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate old SetLocal's UPDATE (ON CONFLICT DO UPDATE SET deleted=0, ...) on sessions.
-	if _, err := desk.Store.db.Exec(`
-		INSERT INTO sessions(node, key, rev, deleted, print, agent, title, project, project_path, messages, files, structure)
-		VALUES ('d1', 'claude:secret', 99, 0, 'fp', 'claude', 'Leaked Title', 'proj', '/home/alice/proj', 5, '["/home/alice/private.txt"]', 2)
-		ON CONFLICT(node, key) DO UPDATE SET
-		  rev = excluded.rev, deleted = 0, print = excluded.print, title = excluded.title,
-		  project = excluded.project, project_path = excluded.project_path, messages = excluded.messages,
-		  files = excluded.files, structure = excluded.structure`); err != nil {
+	var purgedRev int64
+	if err := desk.Store.db.QueryRow(`SELECT rev FROM sessions WHERE node='d1' AND key='claude:secret'`).Scan(&purgedRev); err != nil {
 		t.Fatal(err)
 	}
-	var del int
-	var title, files string
-	if err := desk.Store.db.QueryRow(`SELECT deleted, title, files FROM sessions WHERE node='d1' AND key='claude:secret'`).Scan(&del, &title, &files); err != nil || del != 1 || title != "" || files != "null" {
-		t.Fatalf("Case C (UPDATE): purged session leaked: deleted=%d title=%q files=%q err=%v", del, title, files, err)
+	// Initialize export baseline so duplicate tombstones would appear in export_log if rev drifted.
+	exp1, err := desk.Export(ctx, ExportOptions{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate old SetLocal's repeated UPDATEs (ON CONFLICT DO UPDATE SET rev = excluded.rev, deleted = 0, ...).
+	for attempt := int64(1); attempt <= 3; attempt++ {
+		if _, err := desk.Store.db.Exec(`
+			INSERT INTO sessions(node, key, rev, deleted, print, agent, title, project, project_path, messages, files, structure)
+			VALUES ('d1', 'claude:secret', ?, 0, 'fp', 'claude', 'Leaked Title', 'proj', '/home/alice/proj', 5, '["/home/alice/private.txt"]', 2)
+			ON CONFLICT(node, key) DO UPDATE SET
+			  rev = excluded.rev, deleted = 0, print = excluded.print, title = excluded.title,
+			  project = excluded.project, project_path = excluded.project_path, messages = excluded.messages,
+			  files = excluded.files, structure = excluded.structure`, purgedRev+attempt); err != nil {
+			t.Fatal(err)
+		}
+		var del int
+		var gotRev int64
+		var title, files string
+		if err := desk.Store.db.QueryRow(`SELECT rev, deleted, title, files FROM sessions WHERE node='d1' AND key='claude:secret'`).Scan(&gotRev, &del, &title, &files); err != nil || del != 1 || gotRev != purgedRev || title != "" || files != "null" {
+			t.Fatalf("Case C (UPDATE #%d): purged session drifted/leaked: rev=%d (want %d) deleted=%d title=%q files=%q err=%v",
+				attempt, gotRev, purgedRev, del, title, files, err)
+		}
+	}
+	if err := desk.RefreshLocal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	exp2, err := desk.Export(ctx, ExportOptions{Epoch: exp1.Epoch, After: exp1.Next, Limit: 100})
+	if err != nil || len(exp2.Items) != 0 {
+		t.Fatalf("Case C: repeated rolled-back UPDATE emitted duplicate export items: %+v, %v", exp2, err)
 	}
 	// Also test fresh INSERT into sessions while session_state.purged=1.
 	if _, err := desk.Store.db.Exec(`DELETE FROM sessions WHERE node='d1' AND key='claude:secret'`); err != nil {
@@ -1271,21 +1344,53 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 		VALUES ('d1', 'claude:secret', 100, 0, 'fp', 'claude', 'Leaked Insert', '["/home/alice/private.txt"]', 2)`); err != nil {
 		t.Fatal(err)
 	}
+	var del int
+	var title, files string
 	if err := desk.Store.db.QueryRow(`SELECT deleted, title, files FROM sessions WHERE node='d1' AND key='claude:secret'`).Scan(&del, &title, &files); err != nil || del != 1 || title != "" || files != "null" {
 		t.Fatalf("Case C (INSERT): purged session leaked: deleted=%d title=%q files=%q err=%v", del, title, files, err)
 	}
-	// Export must NOT emit any live session or message content for the purged session
-	// (at most an empty deleted:true tombstone).
-	exp, err := desk.Export(ctx, ExportOptions{Limit: 100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, it := range exp.Items {
+	for _, it := range exp1.Items {
 		if it.Key == "claude:secret" {
 			if it.Type != "session" || !it.Deleted || (it.Session != nil && (it.Session.Title != "" || len(it.Session.Files) != 0)) {
 				t.Fatalf("Case C: purged session leaked into export: %+v (sess=%+v)", it, it.Session)
 			}
 		}
+	}
+
+	// --- Case D: rolled-back DELETE + epoch rebuild clears gone/node_epoch and EnsureArchiveRevs refreshes it ---
+	if _, err := arch.Store.db.Exec(`UPDATE session_state SET gone = 1, node_epoch = 'stale-e1' WHERE node='d1' AND key='claude:a'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arch.Store.db.Exec(`DELETE FROM sessions WHERE node='d1' AND key='claude:a'`); err != nil {
+		t.Fatal(err)
+	}
+	var afterDelRev, afterDelGone int64
+	var afterDelEpoch string
+	if err := arch.Store.db.QueryRow(`SELECT archive_rev, gone, node_epoch FROM session_state WHERE node='d1' AND key='claude:a'`).Scan(&afterDelRev, &afterDelGone, &afterDelEpoch); err != nil || afterDelRev != 0 || afterDelGone != 0 || afterDelEpoch != "" {
+		t.Fatalf("Case D (DELETE trigger): archive_rev=%d gone=%d node_epoch=%q err=%v", afterDelRev, afterDelGone, afterDelEpoch, err)
+	}
+	// Simulate rolled-back binary syncing rebuilt epoch 'rebuilt-e2' and re-inserting claude:a.
+	if _, err := arch.Store.db.Exec(`UPDATE nodes SET epoch = 'rebuilt-e2' WHERE node='d1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arch.Store.db.Exec(`INSERT INTO sessions(node, key, rev, deleted, agent, title) VALUES ('d1', 'claude:a', 1, 0, 'claude', 'Rebuilt E2')`); err != nil {
+		t.Fatal(err)
+	}
+	var maxBeforeD int64
+	_ = arch.Store.db.QueryRow(`SELECT COALESCE(MAX(archive_rev), 0) FROM session_state`).Scan(&maxBeforeD)
+	pgD, err := arch.ArchiveChanges(ctx, maxBeforeD, MaxPage)
+	if err != nil || len(pgD.Changes) != 1 || pgD.Changes[0].Key != "claude:a" || pgD.Changes[0].NodeEpoch != "rebuilt-e2" || pgD.Changes[0].Gone {
+		t.Fatalf("Case D (ArchiveChanges after rolled-back rebuild) = %+v, %v", pgD, err)
+	}
+
+	// --- Case E: rolled-back deletion (UPDATE sessions SET deleted=1) is republished by EnsureArchiveRevs ---
+	maxBeforeE := pgD.Changes[0].ArchiveRev
+	if _, err := arch.Store.db.Exec(`UPDATE sessions SET deleted = 1, rev = 2 WHERE node='d1' AND key='claude:a'`); err != nil {
+		t.Fatal(err)
+	}
+	pgE, err := arch.ArchiveChanges(ctx, maxBeforeE, MaxPage)
+	if err != nil || len(pgE.Changes) != 1 || pgE.Changes[0].Key != "claude:a" || !pgE.Changes[0].Deleted || pgE.Changes[0].ArchiveRev <= maxBeforeE {
+		t.Fatalf("Case E (republish rolled-back deletion) = %+v, %v", pgE, err)
 	}
 }
 
@@ -1353,6 +1458,57 @@ func TestSearchOfflineMergesLocalCopiesWhenArchivePartial(t *testing.T) {
 	if !slices.Equal(gotGroupKeys, []string{"claude:localonly", "claude:mirrored"}) {
 		t.Fatalf("merged grouped search keys = %v, want [claude:localonly claude:mirrored]", gotGroupKeys)
 	}
+
+	// Same-session partial merge: desk comes online, adds a newer message to claude:mirrored;
+	// laptop caches the newer copy while archive only holds the older rev (so archive is partial).
+	desk.online = true
+	desk.src.add("claude:mirrored", "shared needle newer msg")
+	desk.src.messages["claude:mirrored"][1].Kind = "text"
+	desk.SyncLocal(ctx)
+	// Archive pulls metadata only (so c.rev < s.rev -> Partial=true on archive), without mirroring!
+	if err := arch.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Laptop pulls desk and caches the newer copy containing BOTH messages.
+	if err := laptop.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := laptop.readAll("desk", "claude:mirrored", 10); err != nil {
+		t.Fatal(err)
+	}
+	desk.online = false
+
+	// Flat search deduplicates msg 1 by (key, id, callIdx) AND preserves msg 2 from local cache.
+	res2, err := laptop.Search(ctx, SearchQuery{Terms: []string{"shared needle"}, Node: "desk", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mirroredIDs []int64
+	for _, h := range res2.Hits {
+		if h.Key == "claude:mirrored" {
+			mirroredIDs = append(mirroredIDs, h.ID)
+		}
+	}
+	msg1ID := desk.src.messages["claude:mirrored"][0].ID
+	msg2ID := desk.src.messages["claude:mirrored"][1].ID
+	if len(mirroredIDs) != 2 || !slices.Contains(mirroredIDs, msg1ID) || !slices.Contains(mirroredIDs, msg2ID) {
+		t.Fatalf("same-session partial merge hit IDs = %v, want [%d %d]", mirroredIDs, msg1ID, msg2ID)
+	}
+
+	// Grouped search takes the richer local session entry (Hits=2, First=msg1, Last=msg2).
+	gres2, err := laptop.Search(ctx, SearchQuery{Terms: []string{"shared needle"}, Node: "desk", BySession: true, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mg *SearchSession
+	for i := range gres2.Sessions {
+		if gres2.Sessions[i].Key == "claude:mirrored" {
+			mg = &gres2.Sessions[i]
+		}
+	}
+	if mg == nil || mg.Hits != 2 || mg.First != msg1ID || mg.Last != msg2ID {
+		t.Fatalf("same-session grouped merge = %+v, want Hits=2 First=%d Last=%d", mg, msg1ID, msg2ID)
+	}
 }
 
 func TestArchiveSearchCallOutput(t *testing.T) {
@@ -1399,5 +1555,340 @@ func TestArchiveSearchCallOutput(t *testing.T) {
 	gres, err := laptop.Search(ctx, SearchQuery{Node: "desk", Terms: []string{"dupkey"}, BySession: true, Limit: 50})
 	if err != nil || len(gres.Sessions) != 1 || gres.Sessions[0].Hits != 1 {
 		t.Fatalf("archive dupkey grouped = %+v, %v", gres, err)
+	}
+}
+
+func TestApplyArchiveAdoptsNewerRebuiltEpochWhileRejectingLagging(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	// At T1: desk has E1 with claude:old (mirrored), claude:unmirrored (blocked on archive), and claude:kept (mirrored).
+	desk.src.put("claude:old", "E1 expired", 1000, "old body")
+	desk.src.put("claude:unmirrored", "E1 unmirrored", 1500, "unmirrored body")
+	desk.src.put("claude:kept", "E1 kept", 2000, "e1 kept body")
+	arch.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
+		if strings.Contains(path, "claude%3Aunmirrored") {
+			return errors.New("skip mirror")
+		}
+		return net.fetch(ctx, p, path, out)
+	}
+	desk.SyncLocal(ctx)
+	e1, err := desk.Store.Epoch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch.Round(ctx)
+	laptop.Round(ctx)
+	t1 := net.now.UnixMilli()
+
+	// At T2 > T1: desk rebuilds sessions.db (E2), drops old & unmirrored, updates kept, adds claude:new.
+	net.now = net.now.Add(2 * time.Minute)
+	desk.Store.Close()
+	if err := os.Remove(filepath.Join(desk.dir, "sessions.db")); err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	desk.src.remove("claude:old")
+	desk.src.remove("claude:unmirrored")
+	desk.src.put("claude:kept", "E2 kept updated", 4000, "e2 kept body")
+	desk.src.put("claude:new", "E2 brand new", 5000, "e2 new body")
+	desk.SyncLocal(ctx)
+	e2, err := desk.Store.Epoch()
+	if err != nil || e2 == e1 {
+		t.Fatalf("expected new epoch: e1=%q e2=%q err=%v", e1, e2, err)
+	}
+
+	// Archive syncs E2 at T2, then desk goes offline permanently BEFORE talking to laptop!
+	arch.Fetch = net.fetch
+	arch.Round(ctx)
+	desk.online = false
+
+	// Laptop (which still had node_direct = E1 @ T1) pulls Archive and must adopt E2!
+	laptop.Round(ctx)
+
+	feed, err := laptop.Store.Feed(ctx, "d1")
+	if err != nil || feed.Epoch != e2 || feed.Cursor != 0 {
+		t.Fatalf("laptop feed after adopting E2 via archive = %+v, %v, want epoch=%q cursor=0", feed, err, e2)
+	}
+	if _, _, _, ok, _ := laptop.Store.LookupAny(ctx, "d1", "claude:unmirrored"); ok {
+		t.Fatal("superseded E1 unmirrored session survived E2 adoption")
+	}
+	newMeta, newOK, err := laptop.Store.lookupMeta(ctx, "d1", "claude:new")
+	if err != nil || !newOK || newMeta.Gone || newMeta.Epoch != e2 {
+		t.Fatalf("adopted E2 claude:new = %+v ok=%v err=%v", newMeta, newOK, err)
+	}
+	keptMeta, keptOK, err := laptop.Store.lookupMeta(ctx, "d1", "claude:kept")
+	if err != nil || !keptOK || keptMeta.Gone || keptMeta.Epoch != e2 || keptMeta.Session.Title != "E2 kept updated" {
+		t.Fatalf("adopted E2 claude:kept = %+v ok=%v err=%v", keptMeta, keptOK, err)
+	}
+	oldMeta, oldOK, err := laptop.Store.lookupMeta(ctx, "d1", "claude:old")
+	if err != nil || !oldOK || !oldMeta.Gone || oldMeta.Epoch != e1 {
+		t.Fatalf("preserved E1 gone claude:old = %+v ok=%v err=%v", oldMeta, oldOK, err)
+	}
+	texts, r, err := laptop.readAll("desk", "claude:new", 10)
+	if err != nil || r.From != "archive" || r.Stale || !slices.Equal(texts, []string{"e2 new body"}) {
+		t.Fatalf("read adopted E2 session from archive: texts=%v from=%q stale=%v err=%v", texts, r.From, r.Stale, err)
+	}
+
+	// Negative case: a lagging archive entry carrying E1 with OriginSyncedAt == T1 (< T2)
+	// must NOT roll laptop back from E2 to E1.
+	lagging := []archiveChange{{
+		ArchiveRev: 999, Node: "d1", NodeName: "desk", NodeEpoch: e1, OriginSyncedAt: t1,
+		Change: Change{Rev: 50, Session: Session{Key: "claude:kept", Agent: "claude", Title: "Lagging E1", UpdatedAt: 1000}},
+	}}
+	if err := laptop.Store.ApplyArchive(ctx, laptop.Self.ID, "a2", "lag-arch", lagging, 999, true); err != nil {
+		t.Fatal(err)
+	}
+	keptAfter, _, _ := laptop.Store.lookupMeta(ctx, "d1", "claude:kept")
+	if keptAfter.Epoch != e2 || keptAfter.Session.Title != "E2 kept updated" {
+		t.Fatalf("lagging E1 OriginSyncedAt rolled back E2: %+v", keptAfter)
+	}
+
+	// Verify older-epoch E1 gone entry from archive on E2 carries OriginSyncedAt == 0
+	// so a peer that synced E2 directly at T1.5 < T3 never rolls back to E1.
+	pg, err := arch.ArchiveChanges(ctx, 0, MaxPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range pg.Changes {
+		if ch.Key == "claude:old" && ch.NodeEpoch == e1 && ch.OriginSyncedAt != 0 {
+			t.Fatalf("older-epoch E1 entry leaked E2 OriginSyncedAt: %+v", ch)
+		}
+		if ch.Key == "claude:new" && ch.NodeEpoch == e2 && ch.OriginSyncedAt <= t1 {
+			t.Fatalf("current-epoch E2 entry missing OriginSyncedAt > T1: %+v", ch)
+		}
+	}
+}
+
+func TestForgetTransactionalPendingAndNonArchivePeerPreserved(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	desk.src.put("claude:midcancel", "Cancel mid-RPC", 2000, "secret A")
+	desk.src.put("claude:tmpnonarch", "Temp non-archive", 1000, "secret B")
+	net.sync()
+	arch.Round(ctx)
+	laptop.Round(ctx)
+
+	// Case A: cancel ctx inside Post right after the first target (a1) succeeds,
+	// before the second target (d1) is contacted.
+	// - Both targets must already be persisted in pending_forget_peers before any RPC.
+	// - a1 must be acknowledged via context.WithoutCancel(ctx).
+	// - d1 must remain pending and be delivered on the next Round.
+	forgetCtx, cancel := context.WithCancel(ctx)
+	laptop.Post = func(c context.Context, p Peer, path string, in, out any) error {
+		if p.ID == "a1" {
+			// Verify pending_forget_peers ALREADY holds both targets before first RPC completes!
+			pfs, err := laptop.Store.PendingForgets(ctx)
+			if err != nil || len(pfs) != 2 {
+				t.Errorf("pending_forget_peers before RPCs = %+v (%v), want 2 targets", pfs, err)
+			}
+			err = net.post(c, p, path, in, out)
+			cancel() // cancel right as a1 succeeds, before AckPendingForget and before d1 RPC!
+			return err
+		}
+		return c.Err()
+	}
+	res, err := laptop.Forget(forgetCtx, "desk", "claude:midcancel")
+	if err != nil {
+		t.Fatalf("Forget returned error on mid-RPC cancel: %v", err)
+	}
+	if !slices.Equal(res.Pending, []string{"desk"}) || len(res.Errors) != 1 {
+		t.Fatalf("Forget mid-RPC cancel result = %+v, want pending=[desk] + 1 error", res)
+	}
+	pfs, err := laptop.Store.PendingForgets(ctx)
+	if err != nil || len(pfs) != 1 || pfs[0].Peer != "d1" || pfs[0].Key != "claude:midcancel" {
+		t.Fatalf("PendingForgets after mid-RPC cancel = %+v (%v), want only d1", pfs, err)
+	}
+	laptop.Post = net.post
+	laptop.Round(ctx)
+	if _, _, _, ok, _ := desk.Store.LookupAny(ctx, "d1", "claude:midcancel"); ok {
+		t.Fatal("desk was not purged on Round after mid-RPC cancel")
+	}
+	if pfs, _ := laptop.Store.PendingForgets(ctx); len(pfs) != 0 {
+		t.Fatalf("PendingForgets after Round = %+v, want empty", pfs)
+	}
+
+	// Case B: archive peer is offline during Forget, then comes online temporarily with Archive=false.
+	// deliverPendingForget must leave it pending rather than falsely acknowledging it.
+	arch.online = false
+	resB, err := laptop.Forget(ctx, "desk", "claude:tmpnonarch")
+	if err != nil || !slices.Equal(resB.Pending, []string{"archive"}) {
+		t.Fatalf("Forget with offline archive = %+v, %v", resB, err)
+	}
+	arch.online = true
+	arch.Archive = false
+	arch.Self.Archive = false
+	laptop.Round(ctx)
+	pfs, err = laptop.Store.PendingForgets(ctx)
+	if err != nil || len(pfs) != 1 || pfs[0].Peer != "a1" || pfs[0].Key != "claude:tmpnonarch" {
+		t.Fatalf("PendingForgets falsely acked temporary non-archive peer: %+v (%v)", pfs, err)
+	}
+	// Once archive restarts in archive mode, Round delivers and acknowledges it.
+	arch.Archive = true
+	arch.Self.Archive = true
+	laptop.Round(ctx)
+	if _, _, _, ok, _ := arch.Store.LookupAny(ctx, "d1", "claude:tmpnonarch"); ok {
+		t.Fatal("archive was not purged once it returned in archive mode")
+	}
+	if pfs, _ := laptop.Store.PendingForgets(ctx); len(pfs) != 0 {
+		t.Fatalf("PendingForgets after archive returned = %+v, want empty", pfs)
+	}
+}
+
+func TestEvictCopiesSerializedNoOverEviction(t *testing.T) {
+	desk, laptop, net := pair(t)
+	body := strings.Repeat("c", 500)
+	for _, k := range []string{"claude:e1", "claude:e2", "claude:e3"} {
+		desk.src.put(k, k, 1000, body)
+		desk.src.messages[k][0].Kind = "text"
+	}
+	net.sync()
+
+	if _, _, err := laptop.readAll("desk", "claude:e1", 10); err != nil {
+		t.Fatal(err)
+	}
+	oneSize, err := laptop.Store.CopyBytes(ctx)
+	if err != nil || oneSize <= 0 {
+		t.Fatalf("CopyBytes = %d, %v", oneSize, err)
+	}
+
+	for iter := range 10 {
+		laptop.CopyCacheBytes = 0 // disable eviction while repopulating all 3 copies
+		for _, k := range []string{"claude:e1", "claude:e2", "claude:e3"} {
+			net.now = net.now.Add(time.Minute)
+			if _, _, err := laptop.readAll("desk", k, 10); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Cap fits 2 copies: concurrent evictCopies must evict exactly 1 copy (never 2).
+		laptop.CopyCacheBytes = oneSize*2 + oneSize/2
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				laptop.evictCopies(ctx, "", "")
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		remaining := 0
+		for _, k := range []string{"claude:e1", "claude:e2", "claude:e3"} {
+			if _, ok, err := laptop.Store.Cached(ctx, desk.Self.ID, k); err != nil {
+				t.Fatal(err)
+			} else if ok {
+				remaining++
+			}
+		}
+		if remaining != 2 {
+			t.Fatalf("iter %d: concurrent evictCopies left %d copies, want exactly 2", iter, remaining)
+		}
+	}
+}
+
+func TestMigrateArchiveAdditiveColumnsFromEarlierStage1(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.db")
+	now := func() time.Time { return time.Unix(1700000000, 0) }
+	st, err := OpenStore(path, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Downgrade archive tables and triggers to an earlier Stage 1 layout lacking
+	// live_rev & synced_at, with meta.archive_schema = '2'.
+	_, err = st.db.Exec(`
+		DROP TRIGGER IF EXISTS session_state_archive_rev_insert;
+		DROP TRIGGER IF EXISTS session_state_archive_rev_update;
+		DROP TRIGGER IF EXISTS session_state_archive_rev_delete;
+		DROP TABLE session_state;
+		CREATE TABLE session_state (
+		  node           TEXT NOT NULL,
+		  key            TEXT NOT NULL,
+		  gone           INTEGER NOT NULL DEFAULT 0,
+		  purged         INTEGER NOT NULL DEFAULT 0,
+		  archive_rev    INTEGER NOT NULL DEFAULT 0,
+		  node_epoch     TEXT NOT NULL DEFAULT '',
+		  copy_epoch     TEXT NOT NULL DEFAULT '',
+		  pending_forget INTEGER NOT NULL DEFAULT 0,
+		  PRIMARY KEY (node, key)
+		) WITHOUT ROWID;
+		DROP TABLE archived_self;
+		CREATE TABLE archived_self (
+		  node         TEXT NOT NULL,
+		  key          TEXT NOT NULL,
+		  rev          INTEGER NOT NULL DEFAULT 0,
+		  node_epoch   TEXT NOT NULL DEFAULT '',
+		  agent        TEXT NOT NULL DEFAULT '',
+		  title        TEXT NOT NULL DEFAULT '',
+		  project      TEXT NOT NULL DEFAULT '',
+		  project_path TEXT NOT NULL DEFAULT '',
+		  branch       TEXT NOT NULL DEFAULT '',
+		  model        TEXT NOT NULL DEFAULT '',
+		  created_at   INTEGER NOT NULL DEFAULT 0,
+		  updated_at   INTEGER NOT NULL DEFAULT 0,
+		  messages     INTEGER NOT NULL DEFAULT 0,
+		  parent       TEXT NOT NULL DEFAULT '',
+		  spawned      INTEGER NOT NULL DEFAULT 0,
+		  archived     INTEGER NOT NULL DEFAULT 0,
+		  app          TEXT NOT NULL DEFAULT '',
+		  reader       TEXT NOT NULL DEFAULT '',
+		  tool_calls   INTEGER,
+		  tool_errors  INTEGER,
+		  tokens       TEXT NOT NULL DEFAULT 'null',
+		  files        TEXT NOT NULL DEFAULT 'null',
+		  structure    INTEGER NOT NULL DEFAULT 0,
+		  PRIMARY KEY (node, key)
+		) WITHOUT ROWID;
+		DROP TABLE node_direct;
+		CREATE TABLE node_direct (
+		  node  TEXT PRIMARY KEY,
+		  epoch TEXT NOT NULL DEFAULT ''
+		) WITHOUT ROWID;
+		INSERT INTO nodes(node, name, epoch, cursor, synced_at) VALUES ('d1', 'desk', 'e1', 5, 1700000123000);
+		INSERT INTO node_direct(node, epoch) VALUES ('d1', 'e1');
+		INSERT INTO sessions(node, key, rev, deleted, agent, title) VALUES ('d1', 'claude:g1', 5, 0, 'claude', 'Gone 1');
+		INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch) VALUES ('d1', 'claude:g1', 1, 0, 1, 'e1', 'e1');
+		INSERT INTO archived_self(node, key, rev, node_epoch, agent, title) VALUES ('l1', 'claude:s1', 4, 'el1', 'claude', 'Self 1');
+		UPDATE meta SET v = '2' WHERE k = 'archive_schema';`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	st, err = OpenStore(path, now)
+	if err != nil {
+		t.Fatalf("reopen after earlier Stage 1 schema: %v", err)
+	}
+	defer st.Close()
+
+	var ssLiveRev, selfLiveRev, directSynced int64
+	if err := st.db.QueryRow(`SELECT live_rev FROM session_state WHERE node='d1' AND key='claude:g1'`).Scan(&ssLiveRev); err != nil || ssLiveRev != 5 {
+		t.Fatalf("backfilled session_state.live_rev = %d (%v), want 5", ssLiveRev, err)
+	}
+	if err := st.db.QueryRow(`SELECT live_rev FROM archived_self WHERE node='l1' AND key='claude:s1'`).Scan(&selfLiveRev); err != nil || selfLiveRev != 4 {
+		t.Fatalf("backfilled archived_self.live_rev = %d (%v), want 4", selfLiveRev, err)
+	}
+	if err := st.db.QueryRow(`SELECT synced_at FROM node_direct WHERE node='d1'`).Scan(&directSynced); err != nil || directSynced != 1700000123000 {
+		t.Fatalf("backfilled node_direct.synced_at = %d (%v), want 1700000123000", directSynced, err)
+	}
+	var schemaVer, searchVer, outputVer, archVer string
+	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer)
+	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer)
+	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer)
+	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='archive_schema'`).Scan(&archVer)
+	if schemaVer != "2" || searchVer != "2" || outputVer != "1" || archVer != "3" {
+		t.Fatalf("meta versions = schema:%q search:%q output:%q archive:%q", schemaVer, searchVer, outputVer, archVer)
 	}
 }

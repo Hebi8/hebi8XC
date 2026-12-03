@@ -67,6 +67,7 @@ type Service struct {
 	refreshed time.Time
 	said      map[string]string // last message logged per subject
 	pulling   sync.Mutex        // one feed is read at a time
+	evictMu   sync.Mutex        // serialize copy eviction passes
 	copying   map[[2]string]*copyLock
 	probed    map[[2]string]int64 // session revision last probed without newer structure
 }
@@ -846,7 +847,7 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	if !ok {
 		return Reading{}, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
 	}
-	sess, rev, gone := meta.Session, meta.Rev, meta.Gone
+	sess, rev, gone := meta.Session, meta.expectedRev(), meta.Gone
 	out := Reading{Session: entry(sess, n, nodes, gone), Rev: rev}
 
 	var msgs []Message
@@ -984,8 +985,9 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 						}
 						s.probed[[2]string{n.ID, key}] = rev
 						s.mu.Unlock()
+						break
 					}
-					break
+					continue
 				}
 			}
 		}

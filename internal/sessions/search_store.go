@@ -218,7 +218,8 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			WHERE `+strings.Join(scopeWhere, " AND ")+`
 			  AND (
 			    c.node IS NULL
-			    OR c.rev < s.rev
+			    OR (CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END > 0
+			        AND c.rev < CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END)
 			    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 			        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 			  )`, scopeArgs...).Scan(&unmirrored, &newest)
