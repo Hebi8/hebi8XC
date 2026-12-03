@@ -56,6 +56,7 @@ const usage = `usage: h8c [--data-dir DIR] <command>
                          read a session; the first column of "sessions" is NODE/KEY
   forget [NODE/]KEY [--json]
                          purge a session from this node, its origin and archive nodes
+  mcp                    run a read-only MCP server over stdio (sessions, search, show)
   web                    print the link that opens the web interface in a browser
   roster                 list the trusted keys and where they come from
   roster refresh         fetch the GitHub roster now
@@ -108,6 +109,8 @@ func run(args []string, out io.Writer) error {
 		return showSession(*dataDir, args[1:], out)
 	case "forget":
 		return forgetSession(*dataDir, args[1:], out)
+	case "mcp":
+		return runMCP(*dataDir, args[1:], out)
 	case "up", "id", "name", "trust", "login", "roster":
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
