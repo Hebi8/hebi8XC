@@ -219,26 +219,34 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 	}
 
 	assetName := ArchiveAssetName(rel.TagName, u.goos(), u.goarch())
-	if _, ok := findAsset(rel, assetName); ok {
-		res.Asset = assetName
+	archiveAsset, hasArchive := findAsset(rel, assetName)
+	checksumAsset, hasChecksums := findAsset(rel, checksumsAssetName)
+	if hasArchive {
+		res.Asset = archiveAsset.Name
 	}
 
 	decision, err := decideUpdate(cur, targetSV, explicitTag != "", opts.Force, opts.Check, &res)
 	if err != nil {
 		return res, err
 	}
+
+	// Verify both the platform archive and checksums.txt exist before reporting
+	// an installable update (including in --check mode), while still allowing an
+	// already up-to-date check without --force to succeed cleanly.
+	needAssets := decision.proceed || (opts.Check && (res.UpdateAvailable || opts.Force || (explicitTag != "" && !res.UpToDate)))
+	if needAssets {
+		if !hasArchive {
+			res.UpdateAvailable = false
+			return res, fmt.Errorf("release %s has no binary archive for %s/%s (expected %s)",
+				rel.TagName, u.goos(), u.goarch(), assetName)
+		}
+		if !hasChecksums {
+			res.UpdateAvailable = false
+			return res, fmt.Errorf("release %s is missing %s", rel.TagName, checksumsAssetName)
+		}
+	}
 	if opts.Check || !decision.proceed {
 		return res, nil
-	}
-
-	archiveAsset, ok := findAsset(rel, assetName)
-	if !ok {
-		return res, fmt.Errorf("release %s has no binary archive for %s/%s (expected %s)",
-			rel.TagName, u.goos(), u.goarch(), assetName)
-	}
-	checksumAsset, ok := findAsset(rel, checksumsAssetName)
-	if !ok {
-		return res, fmt.Errorf("release %s is missing %s", rel.TagName, checksumsAssetName)
 	}
 
 	execPath, err := u.execPath()
@@ -246,7 +254,6 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 		return res, err
 	}
 	res.Executable = execPath
-	res.Asset = archiveAsset.Name
 
 	checksumRaw, err := u.downloadBytes(ctx, checksumAsset.BrowserDownloadURL, u.maxChecksumsBytes())
 	if err != nil {
@@ -298,13 +305,14 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 	res.CodeSigned = signed
 	res.CodeSignIdentity = signID
 
-	if err := u.replaceBinary(execPath, stagedPath); err != nil {
+	oldExecPath, err := u.replaceBinary(execPath, stagedPath)
+	if err != nil {
 		return res, err
 	}
 	swapped = true
 	res.Updated = true
 
-	if err := u.maybeRestartService(ctx, execPath, rel.TagName, opts.NoRestart, &res); err != nil {
+	if err := u.maybeRestartService(ctx, execPath, oldExecPath, rel.TagName, opts.NoRestart, &res); err != nil {
 		return res, fmt.Errorf("updated %s to %s, but %w", execPath, rel.TagName, err)
 	}
 	return res, nil

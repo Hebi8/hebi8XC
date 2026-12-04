@@ -38,35 +38,36 @@ func (u *Updater) stageBinary(dir string, extract func(io.Writer) (int64, error)
 	return tmpPath, nil
 }
 
-func (u *Updater) replaceBinary(execPath, stagedPath string) error {
+func (u *Updater) replaceBinary(execPath, stagedPath string) (string, error) {
 	if u.goos() == "windows" {
 		return u.replaceBinaryWindows(execPath, stagedPath)
 	}
 	if err := u.renameFile(stagedPath, execPath); err != nil {
-		return fmt.Errorf("replacing %s: %w", execPath, err)
+		return "", fmt.Errorf("replacing %s: %w", execPath, err)
 	}
 	_ = u.syncDirectory(filepath.Dir(execPath))
-	return nil
+	return "", nil
 }
 
 // replaceBinaryWindows swaps a potentially running Windows executable:
 // NTFS permits renaming a running .exe even though overwriting it fails.
-func (u *Updater) replaceBinaryWindows(execPath, stagedPath string) error {
+// It returns the path the previous binary was moved to.
+func (u *Updater) replaceBinaryWindows(execPath, stagedPath string) (string, error) {
 	oldPath := execPath + ".old"
 	if err := u.removeFile(oldPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		oldPath = fmt.Sprintf("%s.old.%d", execPath, u.pid())
 		_ = u.removeFile(oldPath)
 	}
 	if err := u.renameFile(execPath, oldPath); err != nil {
-		return fmt.Errorf("moving current binary aside to %s: %w", oldPath, err)
+		return "", fmt.Errorf("moving current binary aside to %s: %w", oldPath, err)
 	}
 	if err := u.renameFile(stagedPath, execPath); err != nil {
 		if rbErr := u.renameFile(oldPath, execPath); rbErr != nil {
-			return fmt.Errorf("installing new binary at %s: %w (rollback also failed: %v)", execPath, err, rbErr)
+			return "", fmt.Errorf("installing new binary at %s: %w (rollback also failed: %v)", execPath, err, rbErr)
 		}
-		return fmt.Errorf("installing new binary at %s: %w", execPath, err)
+		return "", fmt.Errorf("installing new binary at %s: %w", execPath, err)
 	}
 	// Best effort: may remain locked until the previous h8c.exe exits.
 	_ = u.removeFile(oldPath)
-	return nil
+	return oldPath, nil
 }

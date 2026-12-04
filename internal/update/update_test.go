@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -559,6 +560,20 @@ func TestVersionComparisonMatrix(t *testing.T) {
 			wantAvail:   true,
 		},
 		{
+			name:        "clean prerelease tag containing -modified is not dirty",
+			curVer:      "v0.0.9-modified.1",
+			curCommit:   "0123456789ab",
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:        "clean prerelease tag containing -devel is not dirty or devel",
+			curVer:      "v0.0.9-devel.1",
+			curCommit:   "0123456789ab",
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
 			name:    "draft release rejected",
 			curVer:  "v0.1.0",
 			opts:    Options{Version: "v0.3.0"},
@@ -652,7 +667,7 @@ func TestIntegritySecurityAndErrorHandling(t *testing.T) {
 		}
 	})
 
-	t.Run("missing platform asset", func(t *testing.T) {
+	t.Run("missing platform asset or checksums.txt fails during --check and update", func(t *testing.T) {
 		srv := newFakeReleaseServer(t)
 		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("new")}})
 		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
@@ -660,9 +675,39 @@ func TestIntegritySecurityAndErrorHandling(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "original")
 		u, _ := newTestUpdater(t, srv, "freebsd", "amd64", "v0.1.0", "", execPath)
-		_, err := u.Run(context.Background(), Options{})
+		res, err := u.Run(context.Background(), Options{Check: true})
 		if err == nil || !strings.Contains(err.Error(), "freebsd/amd64") {
-			t.Fatalf("err = %v, want freebsd/amd64 missing asset error", err)
+			t.Fatalf("--check missing asset err = %v, want freebsd/amd64 error", err)
+		}
+		if res.UpdateAvailable {
+			t.Errorf("--check reported UpdateAvailable=true despite missing platform archive")
+		}
+		if _, err := u.Run(context.Background(), Options{}); err == nil || !strings.Contains(err.Error(), "freebsd/amd64") {
+			t.Fatalf("update missing asset err = %v, want freebsd/amd64 error", err)
+		}
+
+		// Missing checksums.txt during --check must also fail rather than claim update_available.
+		srvNoCS := newFakeReleaseServer(t)
+		srvNoCS.latest = &Release{
+			TagName: "v0.2.0",
+			Assets: []Asset{
+				{Name: "h8c_v0.2.0_linux_amd64.tar.gz", BrowserDownloadURL: srvNoCS.server.URL + "/download/v0.2.0/h8c_v0.2.0_linux_amd64.tar.gz"},
+			},
+		}
+		u2, _ := newTestUpdater(t, srvNoCS, "linux", "amd64", "v0.1.0", "", execPath)
+		res2, err := u2.Run(context.Background(), Options{Check: true})
+		if err == nil || !strings.Contains(err.Error(), "checksums.txt") {
+			t.Fatalf("--check missing checksums.txt err = %v", err)
+		}
+		if res2.UpdateAvailable {
+			t.Errorf("--check reported UpdateAvailable=true despite missing checksums.txt")
+		}
+
+		// Already up-to-date without --force still succeeds even without assets.
+		u3, _ := newTestUpdater(t, srvNoCS, "linux", "amd64", "v0.2.0", "", execPath)
+		res3, err := u3.Run(context.Background(), Options{Check: true})
+		if err != nil || !res3.UpToDate || res3.UpdateAvailable {
+			t.Fatalf("up-to-date --check without assets = (%+v, %v), want UpToDate=true, nil", res3, err)
 		}
 	})
 
@@ -864,17 +909,74 @@ func TestWindowsZipSwapFallbackRollbackAndRestart(t *testing.T) {
 		for _, want := range []string{
 			"-NoProfile",
 			"-NonInteractive",
-			"Stop-ScheduledTask -TaskName 'hebi8XC node'",
-			"Where-Object { $_.Id -ne 9876 }",
-			"Stop-Process -Force",
-			"Start-ScheduledTask -TaskName 'hebi8XC node'",
+			"$ErrorActionPreference = 'Stop'",
+			"Get-CimInstance Win32_Process",
+			"Name = 'h8c.exe' AND ProcessId <> 9876",
+			"Stop-ScheduledTask -TaskName $taskName;",
+			"State -ne 'Running'",
+			"Start-ScheduledTask -TaskName $taskName",
 		} {
 			if !strings.Contains(joined, want) {
 				t.Errorf("windows restart command missing %q:\n%s", want, joined)
 			}
 		}
+		if strings.Contains(joined, "Get-Process -Name h8c") {
+			t.Errorf("restart command must not blindly kill all h8c processes (such as h8c mcp):\n%s", joined)
+		}
+		if strings.Contains(joined, "Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue") {
+			t.Errorf("Stop-ScheduledTask must not silence errors:\n%s", joined)
+		}
 		if strings.Contains(joined, "h8c up") {
 			t.Errorf("restart command must never spawn h8c up: %s", joined)
+		}
+	})
+
+	t.Run("Ready scheduled task with manually running node falls through to manual reminder", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return fmt.Sprintf("State=Ready\nAction=conhost.exe --headless cmd.exe /d /c \"\"%s\" up\"\n", execPath), "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if res.ServiceAction != "manual" || len(*cmds) != 1 || len(res.Notes) == 0 {
+			t.Fatalf("expected manual reminder without touching Ready task; res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("windows up-process command-line matcher excludes mcp and CLI subcommands", func(t *testing.T) {
+		re := regexp.MustCompile(`^(?:"[^"]*"|\S+)(?:\s+--?data-dir(?:=|\s+)(?:"[^"]*"|\S+))*\s+up(?:\s|$)`)
+		matchCases := []string{
+			`"C:\Users\alice\bin\h8c.exe" up --wake-cli "C:\Users\alice\bin\wake-cli.exe"`,
+			`C:\Users\alice\bin\h8c.exe up`,
+			`"C:\Users\alice\bin\h8c.exe" --data-dir "C:\Users\alice\AppData\Roaming\hebi8xc" up --archive`,
+			`"C:\Users\alice\bin\h8c.exe" --data-dir=C:\data up`,
+		}
+		for _, cl := range matchCases {
+			if !re.MatchString(cl) {
+				t.Errorf("expected match for %q", cl)
+			}
+		}
+		noMatchCases := []string{
+			`"C:\Users\alice\bin\h8c.exe" mcp`,
+			`"C:\Users\alice\bin\h8c.exe" update`,
+			`"C:\Users\alice\bin\h8c.exe" search up`,
+			`"C:\Users\alice\bin\h8c.exe" sessions up`,
+			`"C:\Users\alice\bin\h8c.exe" show desk/up`,
+		}
+		for _, cl := range noMatchCases {
+			if re.MatchString(cl) {
+				t.Errorf("unexpected match for non-daemon command line %q", cl)
+			}
+		}
+		if got := psSingleQuote(`C:\Alice's` + "\u2019" + `Bin\h8c.exe`); got != `'C:\Alice''s`+"\u2019\u2019"+`Bin\h8c.exe'` {
+			t.Errorf("psSingleQuote = %q", got)
 		}
 	})
 
@@ -1083,24 +1185,62 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		}
 	})
 
-	t.Run("--codesign override signs directly without inspecting old binary", func(t *testing.T) {
+	t.Run("--codesign override preserves custom certificate Identifier", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
 		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
 			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Identifier=com.alice.custom.h8c\nSignature size=1688\nAuthority=alice old cert\n", nil
+			}
 			return "", "", nil
 		}
 		res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: "alice custom cert"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.CodeSigned || res.CodeSignIdentity != "alice custom cert" || len(*cmds) != 1 {
+		if !res.CodeSigned || res.CodeSignIdentity != "alice custom cert" || len(*cmds) != 2 {
 			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
 		}
-		wantPrefix := []string{"--force", "--sign", "alice custom cert", "--identifier", DefaultCodeSignIdentifier}
-		if !reflect.DeepEqual((*cmds)[0].args[:5], wantPrefix) {
-			t.Errorf("args = %v, want prefix %v", (*cmds)[0].args, wantPrefix)
+		wantPrefix := []string{"--force", "--sign", "alice custom cert", "--identifier", "com.alice.custom.h8c"}
+		if !reflect.DeepEqual((*cmds)[1].args[:5], wantPrefix) {
+			t.Errorf("args = %v, want prefix %v", (*cmds)[1].args, wantPrefix)
+		}
+	})
+
+	t.Run("--codesign override uses default identifier on ad-hoc or unsigned binaries", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			stderr string
+			err    error
+		}{
+			{"ad-hoc", "Identifier=h8c\nSignature=adhoc\n", nil},
+			{"unsigned", "code object is not signed at all\n", errors.New("exit status 1")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
+				u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+				u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+					*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+					if name == "codesign" && args[0] == "-dvvv" {
+						return "", tc.stderr, tc.err
+					}
+					return "", "", nil
+				}
+				res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: "alice local signing"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !res.CodeSigned || res.CodeSignIdentity != "alice local signing" || len(*cmds) != 2 {
+					t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
+				}
+				wantPrefix := []string{"--force", "--sign", "alice local signing", "--identifier", DefaultCodeSignIdentifier}
+				if !reflect.DeepEqual((*cmds)[1].args[:5], wantPrefix) {
+					t.Errorf("args = %v, want prefix %v", (*cmds)[1].args, wantPrefix)
+				}
+			})
 		}
 	})
 
@@ -1205,7 +1345,7 @@ func TestServiceRestartMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("linux active system unit prints sudo hint without running sudo", func(t *testing.T) {
+	t.Run("linux active system unit with matching ExecStart prints sudo hint without running sudo", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "old")
 		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
@@ -1214,8 +1354,8 @@ func TestServiceRestartMatrix(t *testing.T) {
 			if name == "systemctl" && args[0] == "--user" {
 				return "ActiveState=inactive\n", "", nil
 			}
-			if name == "systemctl" && args[0] == "is-active" {
-				return "active\n", "", nil
+			if name == "systemctl" && args[0] == "show" {
+				return fmt.Sprintf("ActiveState=active\nExecStart={ path=%s ; argv[]=%s up }\n", execPath, execPath), "", nil
 			}
 			return "", "", errors.New("unexpected")
 		}
@@ -1229,6 +1369,36 @@ func TestServiceRestartMatrix(t *testing.T) {
 		}
 		if len(res.Notes) == 0 || !strings.Contains(res.Notes[0], "sudo systemctl restart h8c.service") {
 			t.Errorf("expected sudo hint note, got %v", res.Notes)
+		}
+	})
+
+	t.Run("linux active system unit with mismatched ExecStart warns and skips", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "systemctl" && args[0] == "--user" {
+				return "ActiveState=inactive\n", "", nil
+			}
+			if name == "systemctl" && args[0] == "show" {
+				return "ActiveState=active\nExecStart={ path=/usr/local/bin/h8c ; argv[]=/usr/local/bin/h8c up }\n", "", nil
+			}
+			return "", "", errors.New("unexpected")
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "skipped" || len(*cmds) != 2 {
+			t.Fatalf("expected skipped on mismatched system unit; res=%+v cmds=%v", res, *cmds)
+		}
+		if len(res.Notes) != 0 {
+			t.Errorf("unexpected sudo hint note on mismatched system unit: %v", res.Notes)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "system service h8c.service runs /usr/local/bin/h8c") {
+			t.Errorf("expected system service mismatch warning, got %v", res.Warnings)
 		}
 	})
 
@@ -1438,14 +1608,24 @@ func TestInspectWindowsActionsAndSymlinkAndUnsignedDarwin(t *testing.T) {
 		}
 	})
 
-	t.Run("latest returning prerelease is rejected", func(t *testing.T) {
-		srv := newFakeReleaseServer(t)
-		srv.latest = &Release{TagName: "v0.2.0-rc.1", Prerelease: true}
-		dir := t.TempDir()
-		execPath := writeFakeBinary(t, dir, "h8c", "old")
-		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
-		if _, err := u.Run(context.Background(), Options{Check: true}); err == nil || !strings.Contains(err.Error(), "prerelease") {
-			t.Fatalf("err = %v, want prerelease rejection", err)
+	t.Run("latest returning prerelease flag or prerelease SemVer tag is rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			rel  *Release
+		}{
+			{"prerelease flag true", &Release{TagName: "v0.2.0-rc.1", Prerelease: true}},
+			{"prerelease SemVer tag with prerelease flag false", &Release{TagName: "v0.2.0-rc.1", Prerelease: false}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := newFakeReleaseServer(t)
+				srv.latest = tc.rel
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c", "old")
+				u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+				if _, err := u.Run(context.Background(), Options{Check: true}); err == nil || !strings.Contains(err.Error(), "prerelease") {
+					t.Fatalf("err = %v, want prerelease rejection", err)
+				}
+			})
 		}
 	})
 

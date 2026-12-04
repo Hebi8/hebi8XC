@@ -45,26 +45,14 @@ func ParseCodeSignOutput(output string) CodeSignInfo {
 	return info
 }
 
-func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, overrideIdentity string) (signed bool, identity string, err error) {
-	if u.goos() != "darwin" {
-		return false, "", nil
-	}
-
-	if overrideIdentity != "" {
-		_, stderr, err := u.runCmd(ctx, "codesign", "--force", "--sign", overrideIdentity, "--identifier", DefaultCodeSignIdentifier, stagedPath)
-		if err != nil {
-			return false, "", formatCmdError(fmt.Sprintf("signing updated binary with %q", overrideIdentity), stderr, err)
-		}
-		return true, overrideIdentity, nil
-	}
-
+func (u *Updater) inspectCodeSign(ctx context.Context, execPath string) (CodeSignInfo, error) {
 	stdout, stderr, err := u.runCmd(ctx, "codesign", "-dvvv", execPath)
 	if err != nil {
 		combined := strings.ToLower(stderr + "\n" + stdout)
 		if strings.Contains(combined, "not signed") {
-			return false, "", nil
+			return CodeSignInfo{}, nil
 		}
-		return false, "", formatCmdError("inspecting macOS code signature of existing binary", stderr, err)
+		return CodeSignInfo{}, formatCmdError("inspecting macOS code signature of existing binary", stderr, err)
 	}
 
 	// codesign -dvvv writes signature details to stderr.
@@ -72,20 +60,42 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 	if strings.TrimSpace(details) == "" {
 		details = stdout
 	}
-	info := ParseCodeSignOutput(details)
-	if info.AdHoc || info.Authority == "" {
+	return ParseCodeSignOutput(details), nil
+}
+
+func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, overrideIdentity string) (signed bool, identity string, err error) {
+	if u.goos() != "darwin" {
 		return false, "", nil
 	}
 
-	identifier := info.Identifier
-	if identifier == "" {
-		identifier = DefaultCodeSignIdentifier
-	}
-	_, signStderr, err := u.runCmd(ctx, "codesign", "--force", "--sign", info.Authority, "--identifier", identifier, stagedPath)
+	info, err := u.inspectCodeSign(ctx, execPath)
 	if err != nil {
-		return false, "", formatCmdError(fmt.Sprintf("preserving macOS code signature %q", info.Authority), signStderr, err)
+		return false, "", err
 	}
-	return true, info.Authority, nil
+
+	// Only preserve an existing identifier when it came from a non-adhoc
+	// certificate signature; ad-hoc Go builds record the binary basename or
+	// build ID instead of a stable TCC identifier.
+	identifier := DefaultCodeSignIdentifier
+	if !info.AdHoc && info.Authority != "" && info.Identifier != "" {
+		identifier = info.Identifier
+	}
+
+	var signIdentity string
+	if overrideIdentity != "" {
+		signIdentity = overrideIdentity
+	} else {
+		if info.AdHoc || info.Authority == "" {
+			return false, "", nil
+		}
+		signIdentity = info.Authority
+	}
+
+	_, signStderr, err := u.runCmd(ctx, "codesign", "--force", "--sign", signIdentity, "--identifier", identifier, stagedPath)
+	if err != nil {
+		return false, "", formatCmdError(fmt.Sprintf("signing updated binary with %q", signIdentity), signStderr, err)
+	}
+	return true, signIdentity, nil
 }
 
 func formatCmdError(action, stderr string, err error) error {

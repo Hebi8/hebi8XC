@@ -233,9 +233,7 @@ func ClassifyBuild(version, commit string) BuildState {
 	if v == "" || v == "(devel)" {
 		v = "devel"
 	}
-	isDirty := strings.HasSuffix(v, "+dirty") ||
-		strings.Contains(c, "-modified") ||
-		strings.Contains(v, "-modified")
+	isDirty := strings.HasSuffix(v, "+dirty") || strings.HasSuffix(c, "-modified")
 	isDevel := v == "devel" || strings.HasPrefix(v, "devel-")
 
 	display := v

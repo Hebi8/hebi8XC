@@ -214,12 +214,12 @@ func (u *Updater) fetchRelease(ctx context.Context, explicitTag string) (Release
 	if rel.Draft {
 		return Release{}, SemVer{}, fmt.Errorf("release %s is a draft and cannot be installed", rel.TagName)
 	}
-	if explicitTag == "" && rel.Prerelease {
-		return Release{}, SemVer{}, fmt.Errorf("latest release %s is marked as a prerelease", rel.TagName)
-	}
 	sv, err := ParseSemVer(rel.TagName)
 	if err != nil {
 		return Release{}, SemVer{}, fmt.Errorf("release has invalid tag %q: %w", rel.TagName, err)
+	}
+	if explicitTag == "" && (rel.Prerelease || len(sv.Prerelease) > 0) {
+		return Release{}, SemVer{}, fmt.Errorf("latest release %s is a prerelease; pass --version %s to install it", rel.TagName, rel.TagName)
 	}
 	if explicitTag != "" && rel.TagName != explicitTag {
 		return Release{}, SemVer{}, fmt.Errorf("requested release %s, but GitHub returned %s", explicitTag, rel.TagName)

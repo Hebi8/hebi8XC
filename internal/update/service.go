@@ -119,7 +119,7 @@ func (u *Updater) isNodeRunning(ctx context.Context) (bool, error) {
 // maybeRestartService restarts the OS-managed h8c service after a binary swap.
 // It NEVER spawns `h8c up` directly so interactive environment variables, cwd,
 // TTY/session and cgroups are never inherited by a background daemon.
-func (u *Updater) maybeRestartService(ctx context.Context, execPath, targetVersion string, noRestart bool, res *Result) error {
+func (u *Updater) maybeRestartService(ctx context.Context, execPath, oldExecPath, targetVersion string, noRestart bool, res *Result) error {
 	running, checkErr := u.isNodeRunning(ctx)
 	if checkErr != nil {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("could not check whether a local node is running: %v", checkErr))
@@ -141,7 +141,7 @@ func (u *Updater) maybeRestartService(ctx context.Context, execPath, targetVersi
 	case "darwin":
 		handled, err = u.restartDarwinService(ctx, execPath, res)
 	case "windows":
-		handled, err = u.restartWindowsService(ctx, execPath, running, res)
+		handled, err = u.restartWindowsService(ctx, execPath, oldExecPath, running, res)
 	}
 	if err != nil {
 		return err
@@ -182,12 +182,22 @@ func (u *Updater) restartLinuxService(ctx context.Context, execPath string, res 
 	}
 
 	// Read-only check for a system-level h8c.service; never invoke sudo.
-	sysOut, _, sysErr := u.runCmd(ctx, "systemctl", "is-active", linuxServiceName)
-	if sysErr == nil && strings.TrimSpace(sysOut) == "active" {
-		res.ServiceAction = "manual"
-		res.ServiceName = linuxServiceName
-		res.Notes = append(res.Notes, fmt.Sprintf("system service %s is active; run: sudo systemctl restart %s", linuxServiceName, linuxServiceName))
-		return true, nil
+	sysOut, _, sysErr := u.runCmd(ctx, "systemctl", "show", "--property=ActiveState,ExecStart", linuxServiceName)
+	if sysErr == nil {
+		sysState, sysExec := ParseSystemdShow(sysOut)
+		if sysState == "active" {
+			if sysExec != "" && !u.pathsEqual(sysExec, execPath) {
+				res.ServiceAction = "skipped"
+				res.ServiceName = linuxServiceName
+				res.Warnings = append(res.Warnings,
+					fmt.Sprintf("system service %s runs %s, not %s; skipping restart", linuxServiceName, sysExec, execPath))
+				return true, nil
+			}
+			res.ServiceAction = "manual"
+			res.ServiceName = linuxServiceName
+			res.Notes = append(res.Notes, fmt.Sprintf("system service %s is active; run: sudo systemctl restart %s", linuxServiceName, linuxServiceName))
+			return true, nil
+		}
 	}
 	return false, nil
 }
@@ -215,7 +225,7 @@ func (u *Updater) restartDarwinService(ctx context.Context, execPath string, res
 	return true, nil
 }
 
-func (u *Updater) restartWindowsService(ctx context.Context, execPath string, nodeRunning bool, res *Result) (bool, error) {
+func (u *Updater) restartWindowsService(ctx context.Context, execPath, oldExecPath string, nodeRunning bool, res *Result) (bool, error) {
 	inspectScript := fmt.Sprintf(
 		"$t = Get-ScheduledTask -TaskName '%s' -ErrorAction Stop; "+
 			"Write-Output ('State=' + $t.State); "+
@@ -228,8 +238,10 @@ func (u *Updater) restartWindowsService(ctx context.Context, execPath string, no
 	}
 
 	state, actions := ParseWindowsTaskInfo(stdout)
-	taskRunning := strings.EqualFold(state, "Running")
-	if !taskRunning && !nodeRunning {
+	// Only restart the Scheduled Task when the task itself is Running. If it is
+	// Ready while a local node answers on the control socket, the user is
+	// running h8c up manually and should receive a manual restart reminder.
+	if !strings.EqualFold(state, "Running") {
 		return false, nil
 	}
 
@@ -245,14 +257,14 @@ func (u *Updater) restartWindowsService(ctx context.Context, execPath string, no
 		return false, nil
 	}
 
-	// CRITICAL: exclude our own PID so h8c.exe update never kills itself before
-	// Start-ScheduledTask runs.
-	restartScript := fmt.Sprintf(
-		"Stop-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue; "+
-			"Get-Process -Name h8c -ErrorAction SilentlyContinue | Where-Object { $_.Id -ne %d } | Stop-Process -Force; "+
-			"Start-ScheduledTask -TaskName '%s'",
-		windowsTaskName, u.pid(), windowsTaskName,
-	)
+	// Stop the task, stop only matching `h8c.exe up` daemon processes
+	// (excluding our own PID and never killing `h8c mcp` or CLI subcommands),
+	// wait for shutdown so MultipleInstances=IgnoreNew cannot drop the start,
+	// then start the task again.
+	if oldExecPath == "" {
+		oldExecPath = execPath + ".old"
+	}
+	restartScript := buildWindowsRestartScript(windowsTaskName, execPath, oldExecPath, u.pid())
 	_, stderr, restartErr := u.runCmd(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", restartScript)
 	if restartErr != nil {
 		return true, formatCmdError(fmt.Sprintf("restarting scheduled task %q", windowsTaskName), stderr, restartErr)
@@ -260,6 +272,38 @@ func (u *Updater) restartWindowsService(ctx context.Context, execPath string, no
 	res.ServiceAction = "restarted"
 	res.ServiceName = windowsTaskName
 	return true, nil
+}
+
+var psSingleQuoteReplacer = strings.NewReplacer(
+	"'", "''",
+	"\u2018", "\u2018\u2018",
+	"\u2019", "\u2019\u2019",
+	"\u201a", "\u201a\u201a",
+	"\u201b", "\u201b\u201b",
+)
+
+func psSingleQuote(s string) string {
+	return "'" + psSingleQuoteReplacer.Replace(s) + "'"
+}
+
+func buildWindowsRestartScript(taskName, execPath, oldExecPath string, selfPID int) string {
+	return fmt.Sprintf(
+		"$ErrorActionPreference = 'Stop'; "+
+			"$taskName = %s; "+
+			"$exe = %s; "+
+			"$old = %s; "+
+			"$filter = \"Name = 'h8c.exe' AND ProcessId <> %d\"; "+
+			"$matchUp = '^(?:\"[^\"]*\"|\\S+)(?:\\s+--?data-dir(?:=|\\s+)(?:\"[^\"]*\"|\\S+))*\\s+up(?:\\s|$)'; "+
+			"function Get-H8cUp { @(Get-CimInstance Win32_Process -Filter $filter | Where-Object { ($_.CommandLine -match $matchUp) -and (-not $_.ExecutablePath -or $_.ExecutablePath -ieq $exe -or $_.ExecutablePath -ieq $old) }) }; "+
+			"Stop-ScheduledTask -TaskName $taskName; "+
+			"$procs = Get-H8cUp; "+
+			"if ($procs.Count -gt 0) { $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }; "+
+			"$deadline = (Get-Date).AddSeconds(5); "+
+			"while ((Get-Date) -lt $deadline) { if ((Get-H8cUp).Count -eq 0 -and (Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }; Start-Sleep -Milliseconds 200 }; "+
+			"if ((Get-H8cUp).Count -gt 0 -or (Get-ScheduledTask -TaskName $taskName).State -eq 'Running') { throw 'timed out waiting for previous h8c node to stop' }; "+
+			"Start-ScheduledTask -TaskName $taskName",
+		psSingleQuote(taskName), psSingleQuote(execPath), psSingleQuote(oldExecPath), selfPID,
+	)
 }
 
 func inspectWindowsActions(actions []string, execPath string) (mentionsExec bool, otherPath string) {

@@ -100,13 +100,21 @@ jobs:
           test -x "$check_dir/h8c"
           out="$("$check_dir/h8c" version)"
           printf '%s\n' "$out"
-          first_line="$(printf '%s\n' "$out" | head -n 1)"
-          if [[ "$first_line" != "h8c ${TAG}" ]]; then
-            echo "unexpected version header: $first_line (want: h8c ${TAG})" >&2
+          mapfile -t lines <<<"$out"
+          if [[ "${#lines[@]}" -ne 3 ]]; then
+            echo "unexpected version output line count: ${#lines[@]} (want 3)" >&2
             exit 1
           fi
-          if grep -Eq 'devel|\+dirty|-modified|commit unknown' <<<"$out"; then
-            echo "version output indicates unstamped or dirty build" >&2
+          if [[ "${lines[0]}" != "h8c ${TAG}" ]]; then
+            echo "unexpected version header: ${lines[0]} (want: h8c ${TAG})" >&2
+            exit 1
+          fi
+          if [[ ! "${lines[1]}" =~ ^commit\ [0-9a-f]{12}$ ]]; then
+            echo "unexpected commit line: ${lines[1]}" >&2
+            exit 1
+          fi
+          if [[ ! "${lines[2]}" =~ ^protocol\ [0-9]+$ ]]; then
+            echo "unexpected protocol line: ${lines[2]}" >&2
             exit 1
           fi
 
@@ -117,6 +125,9 @@ jobs:
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DIST_DIR"/* --clobber
+            if [[ "$TAG" == *-* ]]; then
+              gh release edit "$TAG" --prerelease
+            fi
           else
             args=(--verify-tag --generate-notes)
             if [[ "$TAG" == *-* ]]; then
