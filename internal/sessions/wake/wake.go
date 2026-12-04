@@ -34,7 +34,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -88,16 +90,78 @@ func DefaultPath() (string, error) {
 	return filepath.Join(data, "wake", "wake.db"), nil
 }
 
+type fileMeta struct {
+	exists bool
+	size   int64
+	mtime  int64
+}
+
+type dbFileStamp struct {
+	main fileMeta
+	wal  fileMeta
+}
+
+type sessionCacheKey struct {
+	key         string
+	agent       string
+	title       string
+	project     string
+	projectPath string
+	branch      string
+	model       string
+	createdAt   int64
+	updatedAt   int64
+	messages    int64
+	parent      string
+	spawned     bool
+	archived    bool
+	mtime       int64
+	size        int64
+	app         string
+	totalValid  bool
+	total       int64
+	stStamp     string
+	stRowID     int64
+	ftsFormat   string
+	ftsValid    bool
+	msgCount    int64
+	valid       bool
+	structured  string
+}
+
+type cachedSession struct {
+	key     sessionCacheKey
+	session sessions.Session
+}
+
+type sessionsSnapshot struct {
+	db            *sql.DB
+	connID        uintptr
+	dataVersion   int64
+	schemaVersion int64
+	fileStamp     dbFileStamp
+	structured    string
+	ftsFormat     string
+	ftsValid      bool
+	list          []sessions.Session
+}
+
 // Index is a sessions.Source over a Wake database. The database does not
 // have to exist yet: it is opened, and its structure checked, when it is
 // first needed and again after any failure.
 type Index struct {
 	path string
 
-	mu   sync.Mutex
-	db   *sql.DB
-	Log  *slog.Logger
-	said map[string]bool
+	mu        sync.Mutex
+	db        *sql.DB
+	Log       *slog.Logger
+	said      map[string]bool
+	snap      *sessionsSnapshot
+	sessCache map[string]cachedSession
+
+	// Optional test hooks for verifying cache behavior deterministically.
+	onFastPathHit func()
+	onDetailQuery func(key string)
 }
 
 func Open(path string) *Index {
@@ -114,6 +178,8 @@ func (x *Index) Close() {
 		x.db.Close()
 		x.db = nil
 	}
+	x.snap = nil
+	x.sessCache = nil
 }
 
 // open returns the checked database, opening it first if necessary.
@@ -137,10 +203,10 @@ func (x *Index) open(ctx context.Context) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// An idle connection holds no lock, but there is no reason to keep
-	// several, or to keep one for long.
+	// An idle connection holds no lock, but keep it warm across 60s refresh
+	// rounds so PRAGMA data_version stays valid on the same connection.
 	db.SetMaxOpenConns(2)
-	db.SetConnMaxIdleTime(time.Minute)
+	db.SetConnMaxIdleTime(2 * time.Minute)
 	if err := check(ctx, db, x.path); err != nil {
 		db.Close()
 		return nil, err
@@ -157,6 +223,8 @@ func (x *Index) fail(db *sql.DB) {
 	if x.db == db {
 		x.db.Close()
 		x.db = nil
+		x.snap = nil
+		x.sessCache = nil
 	}
 }
 
@@ -191,65 +259,266 @@ func check(ctx context.Context, db *sql.DB, path string) error {
 	return nil
 }
 
+func statFile(path string) fileMeta {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileMeta{}
+	}
+	return fileMeta{exists: true, size: st.Size(), mtime: st.ModTime().UnixNano()}
+}
+
+func statWakeFiles(path string) dbFileStamp {
+	return dbFileStamp{
+		main: statFile(path),
+		wal:  statFile(path + "-wal"),
+	}
+}
+
+func cloneInt64Ptr(p *int64) *int64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTokens(t *sessions.Tokens) *sessions.Tokens {
+	if t == nil {
+		return nil
+	}
+	return &sessions.Tokens{
+		Input:      cloneInt64Ptr(t.Input),
+		Output:     cloneInt64Ptr(t.Output),
+		CacheRead:  cloneInt64Ptr(t.CacheRead),
+		CacheWrite: cloneInt64Ptr(t.CacheWrite),
+		Total:      cloneInt64Ptr(t.Total),
+	}
+}
+
+func cloneSession(s sessions.Session) sessions.Session {
+	s.ToolCalls = cloneInt64Ptr(s.ToolCalls)
+	s.ToolErrors = cloneInt64Ptr(s.ToolErrors)
+	s.Tokens = cloneTokens(s.Tokens)
+	s.Files = slices.Clone(s.Files)
+	return s
+}
+
+func cloneSessions(src []sessions.Session) []sessions.Session {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]sessions.Session, len(src))
+	for i, s := range src {
+		dst[i] = cloneSession(s)
+	}
+	return dst
+}
+
 func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err error) {
 	db, err := x.open(ctx)
 	if err != nil {
 		return nil, err
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	stampBefore := statWakeFiles(x.path)
+	conn, err := db.Conn(ctx)
 	if err != nil {
+		return nil, err
+	}
+	var connID uintptr
+	_ = conn.Raw(func(dc any) error {
+		if dc != nil {
+			if v := reflect.ValueOf(dc); v.Kind() == reflect.Pointer {
+				connID = v.Pointer()
+			}
+		}
+		return nil
+	})
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		conn.Close()
 		return nil, err
 	}
 	defer func() {
 		tx.Rollback()
+		conn.Close()
 		if err != nil {
 			x.fail(db)
 		}
 	}()
+	var dataVersion, schemaVersion int64
+	if err := tx.QueryRowContext(ctx, "PRAGMA data_version").Scan(&dataVersion); err != nil {
+		return nil, err
+	}
+	if err := tx.QueryRowContext(ctx, "PRAGMA schema_version").Scan(&schemaVersion); err != nil {
+		return nil, err
+	}
 	structured, err := x.structure(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
-	extra, joins := "'', '', 0, 0, 0", ""
+	var ftsFormat sql.NullString
 	if structured != "" {
-		extra = "coalesce(st.file_mtime,'') || ':' || coalesce(st.file_size,'') || ':' || coalesce(st.fts_format,'') || ':' || coalesce(st.rows,'') || ':' || coalesce(st.format,''), coalesce((SELECT value FROM schema_meta WHERE key='fts_format'),''), " + validStructure + ", coalesce(tc.calls,0), coalesce(tc.errors,0)"
-		joins = structureJoin + " LEFT JOIN (SELECT session_key,count(*) calls,sum(is_error) errors FROM tool_calls GROUP BY session_key) tc ON tc.session_key=s.key"
+		err = tx.QueryRowContext(ctx, "SELECT value FROM schema_meta WHERE key='fts_format'").Scan(&ftsFormat)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		} else if err != nil {
+			return nil, err
+		}
 	}
-	usageColumns := "NULL,NULL,NULL,NULL"
-	if structured == "2" {
-		usageColumns = "u.input,u.output,u.cache_read,u.cache_write"
-		joins += ` LEFT JOIN (SELECT e.session_key,sum(input_tokens) input,sum(output_tokens) output,
-   sum(cache_read_tokens) cache_read,sum(cache_write_tokens) cache_write
-   FROM message_extras e JOIN messages m ON m.session_key=e.session_key AND m.seq=e.seq
-   GROUP BY e.session_key) u ON u.session_key=s.key`
+	stampAfter := statWakeFiles(x.path)
+
+	x.mu.Lock()
+	snap := x.snap
+	prevCache := x.sessCache
+	if snap != nil && snap.db == db && connID != 0 && snap.connID == connID &&
+		snap.dataVersion == dataVersion && snap.schemaVersion == schemaVersion &&
+		snap.structured == structured && snap.ftsValid == ftsFormat.Valid && snap.ftsFormat == ftsFormat.String &&
+		stampBefore.main.exists && stampBefore == stampAfter && snap.fileStamp == stampBefore {
+		cloned := cloneSessions(snap.list)
+		hook := x.onFastPathHit
+		x.mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		return cloned, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT s.key,agent_id,title,project_name,project_path,coalesce(git_branch,''),
+	detailHook := x.onDetailQuery
+	x.mu.Unlock()
+
+	type baseRow struct {
+		s       sessions.Session
+		mtime   int64
+		size    int64
+		total   sql.NullInt64
+		stStamp string
+		stRowID int64
+		msgCnt  int64
+		valid   bool
+	}
+
+	var query string
+	var args []any
+	if structured == "" {
+		query = `SELECT s.key,agent_id,title,project_name,project_path,coalesce(git_branch,''),
  coalesce(model,''),coalesce(created_at,0),coalesce(updated_at,0),coalesce(message_count,0),parent_key,spawned,coalesce(archived,0),
- coalesce(s.file_mtime,0),coalesce(s.file_size,0),coalesce(source,''),s.tokens_used,`+usageColumns+`,`+extra+` FROM sessions s `+joins+` WHERE host=''`)
+ coalesce(s.file_mtime,0),coalesce(s.file_size,0),coalesce(source,''),s.tokens_used,
+ '', 0, 0, 0, NULL
+ FROM sessions s WHERE host=''`
+	} else {
+		stRowIDExpr := "0"
+		var ddl string
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce(sql,'') FROM sqlite_master WHERE type='table' AND name='structure_sessions'").Scan(&ddl); err != nil {
+			return nil, err
+		}
+		if !strings.Contains(strings.ToUpper(ddl), "WITHOUT ROWID") {
+			stRowIDExpr = "coalesce(st.rowid,0)"
+		}
+		stMatchExpr := "0"
+		if ftsFormat.Valid {
+			stMatchExpr = "coalesce(st.format=? AND st.file_mtime=s.file_mtime AND st.file_size=s.file_size AND st.fts_format=?, 0)"
+			args = []any{structured, ftsFormat.String}
+		}
+		query = `SELECT s.key,agent_id,title,project_name,project_path,coalesce(git_branch,''),
+ coalesce(model,''),coalesce(created_at,0),coalesce(updated_at,0),coalesce(message_count,0),parent_key,spawned,coalesce(archived,0),
+ coalesce(s.file_mtime,0),coalesce(s.file_size,0),coalesce(source,''),s.tokens_used,
+ coalesce(st.file_mtime,'') || ':' || coalesce(st.file_size,'') || ':' || coalesce(st.fts_format,'') || ':' || coalesce(st.rows,'') || ':' || coalesce(st.format,''),
+ ` + stRowIDExpr + `,
+ (SELECT count(*) FROM messages m WHERE m.session_key=s.key),
+ ` + stMatchExpr + `,
+ st.rows
+ FROM sessions s ` + structureJoin + ` WHERE host=''`
+	}
+
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var out []sessions.Session
+	var pending []baseRow
 	for rows.Next() {
-		var s sessions.Session
-		var mtime, size, calls, errs int64
-		var stamp, fts string
-		var valid bool
-		var total, input, output, cacheRead, cacheWrite sql.NullInt64
-		if err := rows.Scan(&s.Key, &s.Agent, &s.Title, &s.Project, &s.ProjectPath, &s.Branch, &s.Model, &s.CreatedAt, &s.UpdatedAt, &s.Messages, &s.Parent, &s.Spawned, &s.Archived, &mtime, &size, &s.App, &total, &input, &output, &cacheRead, &cacheWrite, &stamp, &fts, &valid, &calls, &errs); err != nil {
+		var r baseRow
+		var stMatch bool
+		var stRows sql.NullInt64
+		if err := rows.Scan(
+			&r.s.Key, &r.s.Agent, &r.s.Title, &r.s.Project, &r.s.ProjectPath, &r.s.Branch,
+			&r.s.Model, &r.s.CreatedAt, &r.s.UpdatedAt, &r.s.Messages, &r.s.Parent, &r.s.Spawned, &r.s.Archived,
+			&r.mtime, &r.size, &r.s.App, &r.total,
+			&r.stStamp, &r.stRowID, &r.msgCnt, &stMatch, &stRows,
+		); err != nil {
+			rows.Close()
 			return nil, err
 		}
+		r.valid = structured != "" && stMatch && stRows.Valid && stRows.Int64 == r.msgCnt
+		pending = append(pending, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	fts := ""
+	if structured != "" && ftsFormat.Valid {
+		fts = ftsFormat.String
+	}
+	nextCache := make(map[string]cachedSession, len(pending))
+	var out []sessions.Session
+	for _, r := range pending {
+		ck := sessionCacheKey{
+			key:         r.s.Key,
+			agent:       r.s.Agent,
+			title:       r.s.Title,
+			project:     r.s.Project,
+			projectPath: r.s.ProjectPath,
+			branch:      r.s.Branch,
+			model:       r.s.Model,
+			createdAt:   r.s.CreatedAt,
+			updatedAt:   r.s.UpdatedAt,
+			messages:    r.s.Messages,
+			parent:      r.s.Parent,
+			spawned:     r.s.Spawned,
+			archived:    r.s.Archived,
+			mtime:       r.mtime,
+			size:        r.size,
+			app:         r.s.App,
+			totalValid:  r.total.Valid,
+			total:       r.total.Int64,
+			stStamp:     r.stStamp,
+			stRowID:     r.stRowID,
+			ftsFormat:   fts,
+			ftsValid:    ftsFormat.Valid,
+			msgCount:    r.msgCnt,
+			valid:       r.valid,
+			structured:  structured,
+		}
+		if prev, ok := prevCache[r.s.Key]; ok && prev.key == ck {
+			nextCache[r.s.Key] = prev
+			out = append(out, cloneSession(prev.session))
+			continue
+		}
+		s := r.s
 		s.Reader = "wake"
-		s.Stamp = fmt.Sprintf("%d:%d:%s:%s:%t:%s", mtime, size, stamp, fts, valid, structured)
-		if valid {
+		s.Stamp = fmt.Sprintf("%d:%d:%s:%s:%t:%s", r.mtime, r.size, r.stStamp, fts, r.valid, structured)
+		if r.valid {
+			if detailHook != nil {
+				detailHook(s.Key)
+			}
 			s.Structure = 1
 			if structured == "2" {
 				s.Structure = 2
 			}
+			var calls, errs int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(is_error),0) FROM tool_calls WHERE session_key=?`, s.Key).Scan(&calls, &errs); err != nil {
+				return nil, err
+			}
 			s.ToolCalls = &calls
 			s.ToolErrors = &errs
 			if structured == "2" {
+				var input, output, cacheRead, cacheWrite sql.NullInt64
+				if err := tx.QueryRowContext(ctx, `SELECT sum(e.input_tokens),sum(e.output_tokens),sum(e.cache_read_tokens),sum(e.cache_write_tokens)
+ FROM message_extras e JOIN messages m ON m.session_key=e.session_key AND m.seq=e.seq
+ WHERE e.session_key=?`, s.Key).Scan(&input, &output, &cacheRead, &cacheWrite); err != nil {
+					return nil, err
+				}
 				s.Tokens = tokens(input, output, cacheRead, cacheWrite)
 				if err := sessionFiles(ctx, tx, &s); err != nil {
 					return nil, err
@@ -258,12 +527,35 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 		} else if structured != "" {
 			x.note(s.Key, "Wake session structure is stale; showing text only")
 		}
-		if s.Tokens == nil && total.Valid {
-			s.Tokens = &sessions.Tokens{Total: &total.Int64}
+		if s.Tokens == nil && r.total.Valid {
+			total := r.total.Int64
+			s.Tokens = &sessions.Tokens{Total: &total}
 		}
+		nextCache[s.Key] = cachedSession{key: ck, session: cloneSession(s)}
 		out = append(out, s)
 	}
-	return out, rows.Err()
+
+	x.mu.Lock()
+	if x.db == db {
+		x.sessCache = nextCache
+		if stampBefore.main.exists && stampBefore == stampAfter && connID != 0 {
+			x.snap = &sessionsSnapshot{
+				db:            db,
+				connID:        connID,
+				dataVersion:   dataVersion,
+				schemaVersion: schemaVersion,
+				fileStamp:     stampBefore,
+				structured:    structured,
+				ftsFormat:     ftsFormat.String,
+				ftsValid:      ftsFormat.Valid,
+				list:          cloneSessions(out),
+			}
+		} else {
+			x.snap = nil
+		}
+	}
+	x.mu.Unlock()
+	return out, nil
 }
 
 func (x *Index) Messages(ctx context.Context, key string, after int64, limit, budget int) (result []sessions.Message, more bool, err error) {
