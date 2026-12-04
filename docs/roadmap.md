@@ -1,6 +1,6 @@
 # Where it stands and what could come next
 
-Updated on 2026-12-04. How things work is in [design.md](design.md); this page says what exists, what has been tried for real, and what is left.
+Updated on 2026-12-05. How things work is in [design.md](design.md); this page says what exists, what has been tried for real, and what is left.
 
 ## What exists
 
@@ -21,6 +21,7 @@ Updated on 2026-12-04. How things work is in [design.md](design.md); this page s
 - **MCP server (`h8c mcp`).** Read-only JSON-RPC 2.0 stdio server (`internal/mcp`) exposing `sessions`, `search` and `show` over the local control socket (no write or `forget` tools), with newline and `Content-Length` framing, protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`), concurrent tool calls with `notifications/cancelled`, pre-`2025-06-18` batch support (rejecting batched `initialize`), strict CLI parameter parity, and untrusted-data instructions.
 - **Four ways to use it.** `h8c sessions`, `h8c search`, `h8c show` and `h8c forget`; `--json` on each for programs; `h8c mcp` for AI agents over stdio; a read-only page in the browser (`h8c web`).
 - **Platforms.** Linux, macOS and Windows, as a service on each: see [running-as-a-service.md](running-as-a-service.md).
+- **Releases and self-update (`h8c update`).** `.github/workflows/release.yml` builds VCS-stamped `CGO_ENABLED=0` archives for Linux, macOS and Windows (`amd64`/`arm64`) plus `checksums.txt` on SemVer tag pushes and publishes them idempotently to GitHub Releases. `h8c update` (`internal/update`) fetches public releases without a token, enforces SemVer and dirty-build guards, verifies SHA-256 before unpacking, preserves macOS local code signing before swapping, handles Windows locked-`.exe` `.old` swaps with rollback, and restarts only the matching OS service manager unit (never spawning `h8c up` directly).
 - **Tools for working on it.** `go run ./scripts/demo` and `go run ./scripts/websmoke`, described in `AGENTS.md`.
 
 ## What has been run for real
@@ -63,7 +64,7 @@ Roughly in the order that seems most useful. Structured sessions Phases 1 to 3 a
 1. **An MCP server for agents.** *(Done.)* `h8c mcp`, read-only over stdio via the local control socket, exposes `sessions`, `search` and `show` across all machines with untrusted-data instructions.
 2. **A client inside an agent app.** An app such as Lody could list sessions from the local node (`h8c sessions --json`, or the page's API) instead of importing them project by project. Continuing a session would still have to happen on the machine that holds it.
 3. **Reading from a phone or another device.** The page is for the browser on the same machine. Serving it to other devices needs its own answer to who may read.
-4. **Releases.** A version tag, built binaries, and `h8c service install` in place of the hand-written service files. Until there is a tag, builds are named by their commit.
+4. **Releases.** *(GitHub Releases workflow and `h8c update` done.)* Automated multi-platform release builds (`.github/workflows/release.yml`) and `h8c update` self-update are implemented. Remaining: cutting the initial release tag (`v0.1.0`) and `h8c service install` in place of the hand-written service files. Until a tag is cut, builds are named by their commit.
 5. **More of a session.** *(Bounded call output search and 64 KiB archive call cap done.)* The h8c Phase 2 readers and export, Wake's format 2, 64 KiB archive-push call fidelity, and bounded `calls[].output` search across Wake, ACP, copies and archive nodes are in place; lifelog moves to them one machine at a time. Remaining: Wake still omits meta, compaction and thinking-only messages; direct `/v1/sessions/messages` peer pulls retain the 4 KiB call clamp for Protocol 1 compatibility.
 6. **Sessions that Wake on the host does not see**, such as those inside WSL or containers.
 7. **Continuing a session on its machine**, and handing work from one machine to another. This means driving agents, not only reading what they wrote, and is a larger step.

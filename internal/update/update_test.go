@@ -1,0 +1,1464 @@
+package update
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Hebi8/hebi8XC/internal/control"
+)
+
+func TestSemVerParseAndCompare(t *testing.T) {
+	valid := []string{
+		"v0.0.0",
+		"v0.1.0",
+		"v1.2.3",
+		"v1.2.3-rc.1",
+		"v1.2.3-alpha.0.1+build.42",
+		"v0.0.0-20261013104500-0123456789ab",
+		"v0.1.1-0.20261205000000-abcdef123456",
+		"v0.1.1-0.20261205000000-abcdef123456+dirty",
+		"v0.4.0-rc.1.0.20261013104500-0123456789ab",
+	}
+	for _, s := range valid {
+		if _, err := ParseSemVer(s); err != nil {
+			t.Errorf("ParseSemVer(%q) unexpected error: %v", s, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"0.1.0",
+		"v1",
+		"v1.2",
+		"v1.2.3.4",
+		"v01.2.3",
+		"v1.02.3",
+		"v1.2.03",
+		"v1.2.3-",
+		"v1.2.3+",
+		"v1.2.3-01",
+		"v1.2.3-rc..1",
+		"v1.2.3-rc_1",
+		"v1.2.3+a..b",
+		"v1.2.3/../../etc",
+		"devel",
+	}
+	for _, s := range invalid {
+		if _, err := ParseSemVer(s); err == nil {
+			t.Errorf("ParseSemVer(%q) succeeded, want error", s)
+		}
+	}
+
+	order := []string{
+		"v0.0.0-20261013104500-0123456789ab",
+		"v0.1.0-alpha",
+		"v0.1.0-alpha.1",
+		"v0.1.0-alpha.beta",
+		"v0.1.0-beta",
+		"v0.1.0-beta.2",
+		"v0.1.0-beta.11",
+		"v0.1.0-rc.1",
+		"v0.1.0",
+		"v0.1.1-0.20261205000000-abcdef123456",
+		"v0.1.1",
+		"v0.2.0",
+		"v1.0.0",
+	}
+	for i := 0; i < len(order); i++ {
+		a, err := ParseSemVer(order[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.Compare(a) != 0 {
+			t.Errorf("Compare(%s, %s) != 0", order[i], order[i])
+		}
+		for j := i + 1; j < len(order); j++ {
+			b, err := ParseSemVer(order[j])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := a.Compare(b); got >= 0 {
+				t.Errorf("Compare(%s, %s) = %d, want < 0", order[i], order[j], got)
+			}
+			if got := b.Compare(a); got <= 0 {
+				t.Errorf("Compare(%s, %s) = %d, want > 0", order[j], order[i], got)
+			}
+		}
+	}
+
+	// Build metadata does not affect precedence.
+	vClean, _ := ParseSemVer("v0.1.0")
+	vDirty, _ := ParseSemVer("v0.1.0+dirty")
+	if vClean.Compare(vDirty) != 0 {
+		t.Errorf("build metadata affected SemVer precedence")
+	}
+
+	// NormalizeTag accepts with or without leading 'v' and rejects build metadata.
+	for in, want := range map[string]string{
+		"0.1.0":      "v0.1.0",
+		"v0.1.0":     "v0.1.0",
+		"0.2.0-rc.1": "v0.2.0-rc.1",
+		" v1.0.0 ":   "v1.0.0",
+	} {
+		got, _, err := NormalizeTag(in)
+		if err != nil || got != want {
+			t.Errorf("NormalizeTag(%q) = (%q, %v), want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "v0.1.0+dirty", "../v0.1.0", "latest"} {
+		if _, _, err := NormalizeTag(bad); err == nil {
+			t.Errorf("NormalizeTag(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func makeTarGz(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, e := range entries {
+		typ := e.typeflag
+		if typ == 0 {
+			typ = tar.TypeReg
+		}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o755
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: typ,
+			Mode:     mode,
+			Size:     int64(len(e.body)),
+			Linkname: e.linkname,
+		}
+		if typ != tar.TypeReg && typ != tar.TypeRegA {
+			hdr.Size = 0
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if (typ == tar.TypeReg || typ == tar.TypeRegA) && len(e.body) > 0 {
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type tarEntry struct {
+	name     string
+	body     []byte
+	typeflag byte
+	mode     int64
+	linkname string
+}
+
+func makeZip(t *testing.T, entries []zipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		hdr := &zip.FileHeader{
+			Name:   e.name,
+			Method: zip.Deflate,
+		}
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o755
+		}
+		hdr.SetMode(mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(e.body) > 0 {
+			if _, err := w.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+type zipEntry struct {
+	name string
+	body []byte
+	mode os.FileMode
+}
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+type fakeReleaseServer struct {
+	server        *httptest.Server
+	mu            sync.Mutex
+	latest        *Release
+	byTag         map[string]*Release
+	files         map[string][]byte
+	rawHandlers   map[string]http.HandlerFunc
+	requests      []string
+	sawAuthHeader bool
+	metaHeaders   http.Header
+}
+
+func newFakeReleaseServer(t *testing.T) *fakeReleaseServer {
+	t.Helper()
+	fs := &fakeReleaseServer{
+		byTag:       make(map[string]*Release),
+		files:       make(map[string][]byte),
+		rawHandlers: make(map[string]http.HandlerFunc),
+	}
+	fs.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fs.mu.Lock()
+		fs.requests = append(fs.requests, r.Method+" "+r.URL.Path)
+		if r.Header.Get("Authorization") != "" {
+			fs.sawAuthHeader = true
+		}
+		h, hasRaw := fs.rawHandlers[r.URL.Path]
+		fs.mu.Unlock()
+		if hasRaw {
+			h(w, r)
+			return
+		}
+		if r.URL.Path == "/repos/Hebi8/hebi8XC/releases/latest" {
+			fs.mu.Lock()
+			fs.metaHeaders = r.Header.Clone()
+			rel := fs.latest
+			fs.mu.Unlock()
+			if rel == nil {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Not Found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rel)
+			return
+		}
+		if tag, ok := strings.CutPrefix(r.URL.Path, "/repos/Hebi8/hebi8XC/releases/tags/"); ok {
+			fs.mu.Lock()
+			fs.metaHeaders = r.Header.Clone()
+			rel := fs.byTag[tag]
+			fs.mu.Unlock()
+			if rel == nil {
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "Not Found"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(rel)
+			return
+		}
+		if name, ok := strings.CutPrefix(r.URL.Path, "/download/"); ok {
+			fs.mu.Lock()
+			data, exists := fs.files[name]
+			fs.mu.Unlock()
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+			_, _ = w.Write(data)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(fs.server.Close)
+	return fs
+}
+
+func (fs *fakeReleaseServer) addRelease(tag, goos, goarch string, archiveBytes []byte, checksumsOverride []byte, draft, prerelease bool) {
+	assetName := ArchiveAssetName(tag, goos, goarch)
+	fs.files[tag+"/"+assetName] = archiveBytes
+	cs := checksumsOverride
+	if cs == nil {
+		cs = []byte(fmt.Sprintf("%s  %s\n", sha256Hex(archiveBytes), assetName))
+	}
+	fs.files[tag+"/checksums.txt"] = cs
+	rel := &Release{
+		TagName:    tag,
+		Draft:      draft,
+		Prerelease: prerelease,
+		Assets: []Asset{
+			{
+				Name:               assetName,
+				BrowserDownloadURL: fs.server.URL + "/download/" + tag + "/" + assetName,
+				Size:               int64(len(archiveBytes)),
+			},
+			{
+				Name:               "checksums.txt",
+				BrowserDownloadURL: fs.server.URL + "/download/" + tag + "/checksums.txt",
+				Size:               int64(len(cs)),
+			},
+		},
+	}
+	fs.byTag[tag] = rel
+	if !draft && !prerelease {
+		fs.latest = rel
+	}
+}
+
+type recordedCmd struct {
+	name string
+	args []string
+}
+
+func newTestUpdater(t *testing.T, srv *fakeReleaseServer, goos, goarch, curVer, curCommit, execPath string) (*Updater, *[]recordedCmd) {
+	t.Helper()
+	var cmds []recordedCmd
+	u := &Updater{
+		Repo:              DefaultRepo,
+		APIBase:           srv.server.URL,
+		HTTPClient:        srv.server.Client(),
+		DownloadClient:    srv.server.Client(),
+		AllowLoopbackHTTP: true,
+		CurrentVersion:    curVer,
+		CurrentCommit:     curCommit,
+		GOOS:              goos,
+		GOARCH:            goarch,
+		ExecPath:          func() (string, error) { return execPath, nil },
+		CheckRunning:      func(context.Context) (bool, error) { return false, nil },
+		GetUID:            func() int { return 501 },
+		GetPID:            func() int { return 4242 },
+		SyncDir:           func(string) error { return nil },
+		RunCmd: func(_ context.Context, name string, args ...string) (string, string, error) {
+			cmds = append(cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "", "", errors.New("no command stub")
+		},
+	}
+	return u, &cmds
+}
+
+func writeFakeBinary(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestEndToEndTarGzUpdateAndCheck(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	newBin := []byte("#!/bin/sh\necho h8c v0.2.0\n")
+	archive := makeTarGz(t, []tarEntry{{name: "h8c", body: newBin, mode: 0o755}})
+	srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+
+	dir := t.TempDir()
+	execPath := writeFakeBinary(t, dir, "h8c", "old-binary")
+
+	// --check must not modify disk, download archive/checksums, or invoke commands.
+	u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+	res, err := u.Run(context.Background(), Options{Check: true})
+	if err != nil {
+		t.Fatalf("--check failed: %v", err)
+	}
+	if !res.UpdateAvailable || res.UpToDate || res.Updated || !res.CheckOnly {
+		t.Fatalf("unexpected --check result: %+v", res)
+	}
+	if len(*cmds) != 0 {
+		t.Errorf("--check executed commands: %v", *cmds)
+	}
+	if got, _ := os.ReadFile(execPath); string(got) != "old-binary" {
+		t.Errorf("--check modified binary: %q", string(got))
+	}
+	for _, r := range srv.requests {
+		if strings.Contains(r, "/download/") {
+			t.Errorf("--check downloaded an asset: %s", r)
+		}
+	}
+	if srv.sawAuthHeader {
+		t.Error("updater sent an Authorization header")
+	}
+	if srv.metaHeaders.Get("Accept") != "application/vnd.github+json" ||
+		srv.metaHeaders.Get("X-GitHub-Api-Version") != githubAPIVersion {
+		t.Errorf("unexpected GitHub metadata headers: %v", srv.metaHeaders)
+	}
+
+	// Real update replaces binary with mode 0755 and cleans up temp files.
+	u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+		*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+		return "ActiveState=inactive\n", "", nil
+	}
+	res, err = u.Run(context.Background(), Options{})
+	if err != nil {
+		t.Fatalf("update failed: %v", err)
+	}
+	if !res.Updated || res.TargetVersion != "v0.2.0" || res.SHA256 != sha256Hex(archive) {
+		t.Fatalf("unexpected update result: %+v", res)
+	}
+	if srv.sawAuthHeader {
+		t.Error("updater sent an Authorization header during download")
+	}
+	got, err := os.ReadFile(execPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, newBin) {
+		t.Errorf("installed binary = %q, want %q", got, newBin)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(execPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o755 {
+			t.Errorf("binary mode = %o, want 755", st.Mode().Perm())
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "h8c" {
+		t.Errorf("leftover files in target dir: %v", entries)
+	}
+}
+
+func TestVersionComparisonMatrix(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	newBin := []byte("new-binary-payload")
+	archive010 := makeTarGz(t, []tarEntry{{name: "h8c", body: newBin}})
+	archive020rc := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("rc-binary")}})
+	srv.addRelease("v0.1.0", "linux", "amd64", archive010, nil, false, false)
+	srv.addRelease("v0.2.0-rc.1", "linux", "amd64", archive020rc, nil, false, true)
+	srv.addRelease("v0.3.0", "linux", "amd64", archive010, nil, true, false) // draft
+
+	cases := []struct {
+		name        string
+		curVer      string
+		curCommit   string
+		opts        Options
+		wantErr     string
+		wantUpdated bool
+		wantUpToDat bool
+		wantAvail   bool
+	}{
+		{
+			name:        "clean devel updates to v0.1.0",
+			curVer:      "devel",
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:        "clean devel with commit updates to v0.1.0",
+			curVer:      "devel",
+			curCommit:   "0123456789ab",
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:      "dirty devel refused without force",
+			curVer:    "devel",
+			curCommit: "0123456789ab-modified",
+			wantErr:   "dirty local build",
+		},
+		{
+			name:        "dirty devel allowed with force",
+			curVer:      "devel",
+			curCommit:   "0123456789ab-modified",
+			opts:        Options{Force: true},
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:        "dirty devel --check exits cleanly",
+			curVer:      "devel",
+			curCommit:   "0123456789ab-modified",
+			opts:        Options{Check: true},
+			wantUpdated: false,
+			wantAvail:   true,
+		},
+		{
+			name:    "dirty tagged build refused without force",
+			curVer:  "v0.1.0+dirty",
+			wantErr: "dirty local build",
+		},
+		{
+			name:        "dirty tagged build allowed with force",
+			curVer:      "v0.1.0+dirty",
+			opts:        Options{Force: true},
+			wantUpdated: true,
+		},
+		{
+			name:        "exact release up to date",
+			curVer:      "v0.1.0",
+			wantUpdated: false,
+			wantUpToDat: true,
+		},
+		{
+			name:        "exact release reinstalled with force",
+			curVer:      "v0.1.0",
+			opts:        Options{Force: true},
+			wantUpdated: true,
+			wantUpToDat: true,
+		},
+		{
+			name:    "newer release refuses implicit downgrade",
+			curVer:  "v0.2.0",
+			wantErr: "newer than latest release v0.1.0",
+		},
+		{
+			name:    "go pseudo-version ahead of latest refuses implicit downgrade",
+			curVer:  "v0.1.1-0.20261205000000-abcdef123456",
+			wantErr: "v0.1.1-0.20261205000000-abcdef123456 is newer than latest release v0.1.0",
+		},
+		{
+			name:        "go pseudo-version ahead allowed with explicit --version without v prefix",
+			curVer:      "v0.1.1-0.20261205000000-abcdef123456",
+			opts:        Options{Version: "0.1.0"},
+			wantUpdated: true,
+		},
+		{
+			name:        "go pseudo-version ahead allowed with --force",
+			curVer:      "v0.1.1-0.20261205000000-abcdef123456",
+			opts:        Options{Force: true},
+			wantUpdated: true,
+		},
+		{
+			name:        "pre-tag pseudo-version v0.0.0 updates cleanly",
+			curVer:      "v0.0.0-20261013104500-0123456789ab",
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:        "explicit prerelease install",
+			curVer:      "v0.1.0",
+			opts:        Options{Version: "0.2.0-rc.1"},
+			wantUpdated: true,
+			wantAvail:   true,
+		},
+		{
+			name:    "draft release rejected",
+			curVer:  "v0.1.0",
+			opts:    Options{Version: "v0.3.0"},
+			wantErr: "draft",
+		},
+		{
+			name:    "dirty pseudo-version refuses even explicit --version without --force",
+			curVer:  "v0.1.1-0.20261205000000-abcdef123456+dirty",
+			opts:    Options{Version: "v0.1.0"},
+			wantErr: "dirty local build",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			execPath := writeFakeBinary(t, dir, "h8c", "original")
+			u, _ := newTestUpdater(t, srv, "linux", "amd64", tc.curVer, tc.curCommit, execPath)
+			u.RunCmd = func(context.Context, string, ...string) (string, string, error) {
+				return "ActiveState=inactive\n", "", nil
+			}
+			res, err := u.Run(context.Background(), tc.opts)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				if got, _ := os.ReadFile(execPath); string(got) != "original" {
+					t.Errorf("failed update modified binary: %q", string(got))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Updated != tc.wantUpdated {
+				t.Errorf("Updated = %v, want %v", res.Updated, tc.wantUpdated)
+			}
+			if res.UpToDate != tc.wantUpToDat {
+				t.Errorf("UpToDate = %v, want %v", res.UpToDate, tc.wantUpToDat)
+			}
+			if res.UpdateAvailable != tc.wantAvail {
+				t.Errorf("UpdateAvailable = %v, want %v", res.UpdateAvailable, tc.wantAvail)
+			}
+			got, _ := os.ReadFile(execPath)
+			if tc.wantUpdated && string(got) == "original" {
+				t.Error("expected binary to be replaced, still original")
+			}
+			if !tc.wantUpdated && string(got) != "original" {
+				t.Errorf("expected binary untouched, got %q", string(got))
+			}
+		})
+	}
+}
+
+func TestIntegritySecurityAndErrorHandling(t *testing.T) {
+	t.Run("SHA-256 mismatch aborts before archive extraction", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		// Deliberately not even a valid gzip archive to prove SHA-256 runs first.
+		badBytes := []byte("not-a-gzip-archive")
+		wrongHash := strings.Repeat("a", 64)
+		cs := []byte(fmt.Sprintf("%s  h8c_v0.2.0_linux_amd64.tar.gz\n", wrongHash))
+		srv.addRelease("v0.2.0", "linux", "amd64", badBytes, cs, false, false)
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "SHA-256 checksum mismatch") {
+			t.Fatalf("err = %v, want SHA-256 checksum mismatch", err)
+		}
+		if got, _ := os.ReadFile(execPath); string(got) != "original" {
+			t.Errorf("binary modified on checksum mismatch")
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+			t.Errorf("leftover temp files: %v", entries)
+		}
+	})
+
+	t.Run("missing checksum entry", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("new")}})
+		cs := []byte(fmt.Sprintf("%s  h8c_v0.2.0_darwin_arm64.tar.gz\n", sha256Hex(archive)))
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, cs, false, false)
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "has no entry for") {
+			t.Fatalf("err = %v, want missing checksum entry", err)
+		}
+	})
+
+	t.Run("missing platform asset", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("new")}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "freebsd", "amd64", "v0.1.0", "", execPath)
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "freebsd/amd64") {
+			t.Fatalf("err = %v, want freebsd/amd64 missing asset error", err)
+		}
+	})
+
+	t.Run("archive exceeding size limit fails without silent truncation", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: bytes.Repeat([]byte("A"), 4096)}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.MaxArchiveBytes = 16
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "exceeded size limit") {
+			t.Fatalf("err = %v, want size limit error", err)
+		}
+	})
+
+	t.Run("truncated HTTP download rejected", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("payload")}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+		srv.rawHandlers["/download/v0.2.0/h8c_v0.2.0_linux_amd64.tar.gz"] = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(archive)+500))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archive[:4])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			// Hijack or just return early: Go's server closes without sending
+			// the remaining declared bytes, causing unexpected EOF on client.
+		}
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil {
+			t.Fatal("truncated download succeeded, want error")
+		}
+	})
+
+	t.Run("archive missing binary or symlink or empty rejected", func(t *testing.T) {
+		badTarCases := map[string][]tarEntry{
+			"missing binary":   {{name: "README.md", body: []byte("hi")}},
+			"nested directory": {{name: "bin/h8c", body: []byte("hi")}},
+			"symlink entry":    {{name: "h8c", typeflag: tar.TypeSymlink, linkname: "/etc/passwd"}},
+			"empty binary":     {{name: "h8c", body: nil}},
+		}
+		for name, entries := range badTarCases {
+			t.Run("tar/"+name, func(t *testing.T) {
+				srv := newFakeReleaseServer(t)
+				archive := makeTarGz(t, entries)
+				srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c", "original")
+				u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+				if _, err := u.Run(context.Background(), Options{}); err == nil {
+					t.Fatalf("case %s succeeded, want error", name)
+				}
+				if got, _ := os.ReadFile(execPath); string(got) != "original" {
+					t.Errorf("binary modified on bad archive %s", name)
+				}
+			})
+		}
+
+		badZipCases := map[string][]zipEntry{
+			"missing binary": {{name: "other.exe", body: []byte("hi")}},
+			"symlink entry":  {{name: "h8c.exe", body: []byte("/etc/passwd"), mode: os.ModeSymlink | 0o777}},
+			"empty binary":   {{name: "h8c.exe", body: nil}},
+		}
+		for name, entries := range badZipCases {
+			t.Run("zip/"+name, func(t *testing.T) {
+				srv := newFakeReleaseServer(t)
+				archive := makeZip(t, entries)
+				srv.addRelease("v0.2.0", "windows", "amd64", archive, nil, false, false)
+
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c.exe", "original")
+				u, _ := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+				if _, err := u.Run(context.Background(), Options{}); err == nil {
+					t.Fatalf("case %s succeeded, want error", name)
+				}
+				if got, _ := os.ReadFile(execPath); string(got) != "original" {
+					t.Errorf("binary modified on bad zip %s", name)
+				}
+			})
+		}
+	})
+
+	t.Run("non-HTTPS download URL on non-loopback host rejected", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		srv.latest = &Release{
+			TagName: "v0.2.0",
+			Assets: []Asset{
+				{Name: "h8c_v0.2.0_linux_amd64.tar.gz", BrowserDownloadURL: "http://example.com/h8c.tar.gz"},
+				{Name: "checksums.txt", BrowserDownloadURL: "http://example.com/checksums.txt"},
+			},
+		}
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		// Even with AllowLoopbackHTTP=true for the loopback test server, non-loopback HTTP must fail.
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "refusing non-HTTPS URL") {
+			t.Fatalf("err = %v, want refusing non-HTTPS URL", err)
+		}
+
+		// And when AllowLoopbackHTTP=false (production default), even loopback HTTP is rejected.
+		if _, err := validateURL("http://127.0.0.1:8080/h8c.tar.gz", false); err == nil {
+			t.Error("validateURL allowed loopback HTTP with AllowLoopbackHTTP=false")
+		}
+	})
+
+	t.Run("redirect to non-HTTPS non-loopback host rejected", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("ok")}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+		srv.rawHandlers["/download/v0.2.0/checksums.txt"] = func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://example.com/checksums.txt", http.StatusFound)
+		}
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		_, err := u.Run(context.Background(), Options{})
+		if err == nil || !strings.Contains(err.Error(), "refusing non-HTTPS URL") {
+			t.Fatalf("err = %v, want redirect non-HTTPS refusal", err)
+		}
+	})
+
+	t.Run("GitHub 404 and rate-limit errors", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "original")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+
+		_, err := u.Run(context.Background(), Options{Check: true})
+		if err == nil || !IsNotFound(err) || !strings.Contains(err.Error(), "no published release found") {
+			t.Fatalf("latest 404 err = %v", err)
+		}
+		_, err = u.Run(context.Background(), Options{Check: true, Version: "v9.9.9"})
+		if err == nil || !IsNotFound(err) || !strings.Contains(err.Error(), "release v9.9.9 not found") {
+			t.Fatalf("tag 404 err = %v", err)
+		}
+
+		resetAt := time.Date(2026, 12, 5, 1, 30, 0, 0, time.Local)
+		srv.rawHandlers["/repos/Hebi8/hebi8XC/releases/latest"] = func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "API rate limit exceeded"})
+		}
+		_, err = u.Run(context.Background(), Options{Check: true})
+		if err == nil || !strings.Contains(err.Error(), "rate limit reached") || !strings.Contains(err.Error(), resetAt.Format(time.TimeOnly)) {
+			t.Fatalf("rate limit err = %v", err)
+		}
+	})
+}
+
+func TestWindowsZipSwapFallbackRollbackAndRestart(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	newExe := []byte("MZ-new-h8c-v0.2.0")
+	zipBytes := makeZip(t, []zipEntry{{name: "h8c.exe", body: newExe}})
+	srv.addRelease("v0.2.0", "windows", "amd64", zipBytes, nil, false, false)
+
+	t.Run("normal swap and scheduled task restart excludes self PID", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old-h8c-v0.1.0")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.GetPID = func() int { return 9876 }
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if len(args) > 0 && strings.Contains(args[len(args)-1], "Get-ScheduledTask") {
+				return fmt.Sprintf("State=Running\nAction=conhost.exe --headless cmd.exe /d /c \"\"%s\" up\"\n", execPath), "", nil
+			}
+			return "", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("windows update failed: %v", err)
+		}
+		if !res.Updated || res.ServiceAction != "restarted" || res.ServiceName != windowsTaskName {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newExe) {
+			t.Errorf("new exe = %q, want %q", got, newExe)
+		}
+		if len(*cmds) != 2 {
+			t.Fatalf("expected 2 powershell calls, got %v", *cmds)
+		}
+		restartCmd := (*cmds)[1]
+		if restartCmd.name != "powershell.exe" {
+			t.Errorf("restart command = %q, want powershell.exe", restartCmd.name)
+		}
+		joined := strings.Join(restartCmd.args, " ")
+		for _, want := range []string{
+			"-NoProfile",
+			"-NonInteractive",
+			"Stop-ScheduledTask -TaskName 'hebi8XC node'",
+			"Where-Object { $_.Id -ne 9876 }",
+			"Stop-Process -Force",
+			"Start-ScheduledTask -TaskName 'hebi8XC node'",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("windows restart command missing %q:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, "h8c up") {
+			t.Errorf("restart command must never spawn h8c up: %s", joined)
+		}
+	})
+
+	t.Run("locked stale .old falls back to .old.<pid>", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old")
+		staleOld := execPath + ".old"
+		if err := os.WriteFile(staleOld, []byte("locked-older"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		u, _ := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.GetPID = func() int { return 7777 }
+		u.RunCmd = func(context.Context, string, ...string) (string, string, error) {
+			return "", "", errors.New("no task")
+		}
+		var renamedTo []string
+		u.Remove = func(p string) error {
+			if p == staleOld {
+				return errors.New("access denied: locked by older process")
+			}
+			return os.Remove(p)
+		}
+		u.Rename = func(oldp, newp string) error {
+			renamedTo = append(renamedTo, newp)
+			return os.Rename(oldp, newp)
+		}
+
+		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		wantFallback := execPath + ".old.7777"
+		if len(renamedTo) < 2 || renamedTo[0] != wantFallback || renamedTo[1] != execPath {
+			t.Errorf("renames = %v, want [%s, %s]", renamedTo, wantFallback, execPath)
+		}
+		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newExe) {
+			t.Errorf("new exe = %q, want %q", got, newExe)
+		}
+	})
+
+	t.Run("second rename failure rolls back original exe", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-original")
+		u, _ := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		renameCalls := 0
+		u.Rename = func(oldp, newp string) error {
+			renameCalls++
+			if renameCalls == 2 {
+				return errors.New("simulated install rename failure")
+			}
+			return os.Rename(oldp, newp)
+		}
+
+		_, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err == nil || !strings.Contains(err.Error(), "simulated install rename failure") {
+			t.Fatalf("err = %v, want simulated rename failure", err)
+		}
+		// Original binary must be rolled back intact and no staged file left behind.
+		if got, err := os.ReadFile(execPath); err != nil || string(got) != "MZ-original" {
+			t.Fatalf("after rollback execPath = (%q, %v), want MZ-original", string(got), err)
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 1 || entries[0].Name() != "h8c.exe" {
+			t.Errorf("unexpected leftover files after rollback: %v", entries)
+		}
+	})
+
+	t.Run("windows scheduled task pointing elsewhere warns and skips", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "State=Running\nAction=conhost.exe --headless cmd.exe /d /c \"\"D:\\other\\h8c.exe\" up\"\n", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if res.ServiceAction != "skipped" || len(*cmds) != 1 || len(res.Warnings) == 0 {
+			t.Fatalf("expected skipped with warning and no restart call; got res=%+v cmds=%v", res, *cmds)
+		}
+	})
+}
+
+func TestParseCodeSignOutput(t *testing.T) {
+	adhoc := `Executable=/Users/alice/.local/bin/h8c
+Identifier=h8c
+Format=Mach-O thin (arm64)
+Signature=adhoc
+TeamIdentifier=not set
+`
+	gotAdHoc := ParseCodeSignOutput(adhoc)
+	if !gotAdHoc.AdHoc || gotAdHoc.Authority != "" || gotAdHoc.Identifier != "h8c" {
+		t.Errorf("ParseCodeSignOutput(adhoc) = %+v", gotAdHoc)
+	}
+
+	chain := `Executable=/Users/alice/.local/bin/h8c
+Identifier=io.github.hebi8.h8c
+Format=Mach-O thin (arm64)
+Signature size=1688
+Authority=alice local signing
+Authority=Alice Intermediate CA
+Authority=Alice Root CA
+`
+	gotChain := ParseCodeSignOutput(chain)
+	if gotChain.AdHoc || !gotChain.Signed || gotChain.Authority != "alice local signing" || gotChain.Identifier != "io.github.hebi8.h8c" {
+		t.Errorf("ParseCodeSignOutput(chain) = %+v", gotChain)
+	}
+}
+
+func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	newBin := []byte("macho-new-v0.2.0")
+	archive := makeTarGz(t, []tarEntry{{name: "h8c", body: newBin}})
+	srv.addRelease("v0.2.0", "darwin", "arm64", archive, nil, false, false)
+
+	t.Run("preserves existing certificate signature before swap", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-old-v0.1.0")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+
+		var sawOldBeforeSign bool
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && len(args) >= 2 && args[0] == "-dvvv" {
+				// Details are on stderr, matching real macOS codesign.
+				return "", "Identifier=io.github.hebi8.h8c\nSignature size=1688\nAuthority=alice local signing\nAuthority=Alice Root\n", nil
+			}
+			if name == "codesign" && len(args) >= 6 && args[0] == "--force" {
+				// Confirm execPath is still the old binary while stagedPath is being signed.
+				cur, _ := os.ReadFile(execPath)
+				sawOldBeforeSign = string(cur) == "macho-old-v0.1.0"
+				staged := args[len(args)-1]
+				if staged == execPath {
+					t.Errorf("codesign ran on execPath instead of staged temp file")
+				}
+				if _, err := os.Stat(staged); err != nil {
+					t.Errorf("staged file missing during codesign: %v", err)
+				}
+				return "", "", nil
+			}
+			return "", "", errors.New("not loaded")
+		}
+
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatalf("darwin update failed: %v", err)
+		}
+		if !sawOldBeforeSign {
+			t.Error("expected execPath to remain untouched until after codesign succeeded")
+		}
+		if !res.Updated || !res.CodeSigned || res.CodeSignIdentity != "alice local signing" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if len(*cmds) != 2 {
+			t.Fatalf("expected 2 codesign calls, got %v", *cmds)
+		}
+		wantSignPrefix := []string{"--force", "--sign", "alice local signing", "--identifier", "io.github.hebi8.h8c"}
+		if !reflect.DeepEqual((*cmds)[1].args[:5], wantSignPrefix) {
+			t.Errorf("codesign args = %v, want prefix %v", (*cmds)[1].args, wantSignPrefix)
+		}
+		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newBin) {
+			t.Errorf("execPath content = %q, want %q", got, newBin)
+		}
+	})
+
+	t.Run("defaults missing Identifier to io.github.hebi8.h8c", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Authority=alice local signing\n", nil
+			}
+			return "", "", nil
+		}
+		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err != nil {
+			t.Fatal(err)
+		}
+		if (*cmds)[1].args[4] != DefaultCodeSignIdentifier {
+			t.Errorf("identifier = %q, want %q", (*cmds)[1].args[4], DefaultCodeSignIdentifier)
+		}
+	})
+
+	t.Run("ad-hoc signature skips re-signing", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Identifier=h8c\nSignature=adhoc\n", nil
+			}
+			return "", "", errors.New("unexpected command")
+		}
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.CodeSigned || len(*cmds) != 1 {
+			t.Fatalf("expected only inspect call and CodeSigned=false, got res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("--codesign override signs directly without inspecting old binary", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "", "", nil
+		}
+		res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: "alice custom cert"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.CodeSigned || res.CodeSignIdentity != "alice custom cert" || len(*cmds) != 1 {
+			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
+		}
+		wantPrefix := []string{"--force", "--sign", "alice custom cert", "--identifier", DefaultCodeSignIdentifier}
+		if !reflect.DeepEqual((*cmds)[0].args[:5], wantPrefix) {
+			t.Errorf("args = %v, want prefix %v", (*cmds)[0].args, wantPrefix)
+		}
+	})
+
+	t.Run("codesign failure aborts swap and leaves original binary intact", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-original-tcc-granted")
+		u, _ := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Identifier=io.github.hebi8.h8c\nAuthority=alice local signing\n", nil
+			}
+			return "", "errSecInternalComponent: keychain locked", errors.New("exit status 1")
+		}
+		_, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err == nil || !strings.Contains(err.Error(), "keychain locked") {
+			t.Fatalf("err = %v, want keychain locked error", err)
+		}
+		if got, _ := os.ReadFile(execPath); string(got) != "macho-original-tcc-granted" {
+			t.Errorf("original binary was clobbered after codesign failure: %q", string(got))
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "h8c" {
+			t.Errorf("staged temp file not cleaned up after codesign failure: %v", entries)
+		}
+	})
+
+	t.Run("--codesign rejected on non-darwin", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		if _, err := u.Run(context.Background(), Options{CodeSignIdentity: "alice"}); err == nil || !strings.Contains(err.Error(), "only supported on macOS") {
+			t.Fatalf("err = %v, want macOS-only error", err)
+		}
+	})
+}
+
+func TestServiceRestartMatrix(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	linArc := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("lin-v0.2.0")}})
+	darArc := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("dar-v0.2.0")}})
+	srv.addRelease("v0.2.0", "linux", "amd64", linArc, nil, false, false)
+	// Attach darwin asset to the same release.
+	srv.files["v0.2.0/h8c_v0.2.0_darwin_arm64.tar.gz"] = darArc
+	srv.files["v0.2.0/checksums.txt"] = []byte(fmt.Sprintf("%s  h8c_v0.2.0_linux_amd64.tar.gz\n%s  h8c_v0.2.0_darwin_arm64.tar.gz\n",
+		sha256Hex(linArc), sha256Hex(darArc)))
+	srv.latest.Assets = append(srv.latest.Assets, Asset{
+		Name:               "h8c_v0.2.0_darwin_arm64.tar.gz",
+		BrowserDownloadURL: srv.server.URL + "/download/v0.2.0/h8c_v0.2.0_darwin_arm64.tar.gz",
+		Size:               int64(len(darArc)),
+	})
+
+	t.Run("linux matching ExecStart restarts user service", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		linkPath := filepath.Join(dir, "h8c-link")
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(execPath, linkPath); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			linkPath = execPath
+		}
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "systemctl" && len(args) >= 2 && args[1] == "show" {
+				return fmt.Sprintf("ActiveState=active\nExecStart={ path=%s ; argv[]=%s up ; ignore_errors=no }\n", linkPath, linkPath), "", nil
+			}
+			return "", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "restarted" || res.ServiceName != "h8c.service" {
+			t.Fatalf("unexpected res: %+v", res)
+		}
+		wantRestart := recordedCmd{name: "systemctl", args: []string{"--user", "restart", "h8c.service"}}
+		if len(*cmds) != 2 || !reflect.DeepEqual((*cmds)[1], wantRestart) {
+			t.Errorf("cmds = %v, want second cmd %v", *cmds, wantRestart)
+		}
+	})
+
+	t.Run("linux mismatched ExecStart warns and skips restart", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "ActiveState=active\nExecStart={ path=/opt/other/h8c ; argv[]=/opt/other/h8c up }\n", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "skipped" || len(*cmds) != 1 {
+			t.Fatalf("expected skipped with no restart call; res=%+v cmds=%v", res, *cmds)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], "/opt/other/h8c") {
+			t.Errorf("expected mismatch warning naming /opt/other/h8c, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("linux active system unit prints sudo hint without running sudo", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "systemctl" && args[0] == "--user" {
+				return "ActiveState=inactive\n", "", nil
+			}
+			if name == "systemctl" && args[0] == "is-active" {
+				return "active\n", "", nil
+			}
+			return "", "", errors.New("unexpected")
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "manual" || len(*cmds) != 2 {
+			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
+		}
+		if len(res.Notes) == 0 || !strings.Contains(res.Notes[0], "sudo systemctl restart h8c.service") {
+			t.Errorf("expected sudo hint note, got %v", res.Notes)
+		}
+	})
+
+	t.Run("macos launchctl kickstart -k on matching program", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.GetUID = func() int { return 501 }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" {
+				return "", "Signature=adhoc\n", nil
+			}
+			if name == "launchctl" && args[0] == "print" {
+				return fmt.Sprintf("gui/501/io.github.hebi8.h8c = {\n\tstate = running\n\tprogram = %s\n}\n", execPath), "", nil
+			}
+			return "", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "restarted" || res.ServiceName != "io.github.hebi8.h8c" {
+			t.Fatalf("unexpected res: %+v", res)
+		}
+		wantKick := recordedCmd{name: "launchctl", args: []string{"kickstart", "-k", "gui/501/io.github.hebi8.h8c"}}
+		if len(*cmds) != 3 || !reflect.DeepEqual((*cmds)[2], wantKick) {
+			t.Errorf("cmds = %v, want %v", *cmds, wantKick)
+		}
+	})
+
+	t.Run("macos launchctl warns and skips on mismatched program", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" {
+				return "", "Signature=adhoc\n", nil
+			}
+			return "gui/501/io.github.hebi8.h8c = {\n\tprogram = /Users/alice/other/h8c\n}\n", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "skipped" || len(*cmds) != 2 || len(res.Warnings) == 0 {
+			t.Fatalf("expected skipped without kickstart; res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("--no-restart skips service commands and notes running node", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "skipped" || len(*cmds) != 0 {
+			t.Fatalf("expected no commands with --no-restart; res=%+v cmds=%v", res, *cmds)
+		}
+		if len(res.Notes) == 0 || !strings.Contains(res.Notes[0], "previous build") {
+			t.Errorf("expected running-node note, got %v", res.Notes)
+		}
+	})
+
+	t.Run("running unmanaged node prints reminder and never spawns h8c up", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, cmds := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "ActiveState=inactive\n", "", errors.New("inactive")
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.ServiceAction != "manual" || len(res.Notes) == 0 || !strings.Contains(res.Notes[0], "restart") {
+			t.Fatalf("expected manual reminder note, got %+v", res)
+		}
+		for _, c := range *cmds {
+			if c.name == "h8c" || strings.Contains(c.name, "h8c") || strings.Contains(strings.Join(c.args, " "), "up") {
+				t.Errorf("unexpected command spawning h8c up: %v", c)
+			}
+		}
+	})
+}
+
+func TestControlSocketRunningDetection(t *testing.T) {
+	dir := t.TempDir()
+	sock := filepath.Join(dir, "control.sock")
+	u := New(dir, sock)
+
+	running, err := u.isNodeRunning(context.Background())
+	if err != nil || running {
+		t.Fatalf("without socket: isNodeRunning = (%v, %v), want (false, nil)", running, err)
+	}
+
+	ln, err := control.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/status" {
+			_, _ = w.Write([]byte(`{"id":"0123456789abcdef","name":"alice-box","protocol":1}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() {
+		srv.Close()
+		ln.Close()
+	})
+
+	running, err = u.isNodeRunning(context.Background())
+	if err != nil || !running {
+		t.Fatalf("with listening socket: isNodeRunning = (%v, %v), want (true, nil)", running, err)
+	}
+}
+
+func TestInspectWindowsActionsAndSymlinkAndUnsignedDarwin(t *testing.T) {
+	t.Run("windows action path matching", func(t *testing.T) {
+		execPath := `C:\Users\alice\bin\h8c.exe`
+		matchAction := `conhost.exe --headless cmd.exe /d /c ""c:\users\alice\bin\h8c.exe" up --wake-cli "C:\Users\alice\bin\wake-cli.exe""`
+		if ok, other := inspectWindowsActions([]string{matchAction}, execPath); !ok || other != "" {
+			t.Errorf("expected match, got ok=%v other=%q", ok, other)
+		}
+		otherAction := `conhost.exe --headless cmd.exe /d /c ""D:\Program Files\hebi8xc\h8c.exe" up"`
+		if ok, other := inspectWindowsActions([]string{otherAction}, execPath); ok || other != `D:\Program Files\hebi8xc\h8c.exe` {
+			t.Errorf("expected other path, got ok=%v other=%q", ok, other)
+		}
+		envAction := `conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`
+		if ok, other := inspectWindowsActions([]string{envAction}, execPath); ok || other != "" {
+			t.Errorf("expected neutral env-var action, got ok=%v other=%q", ok, other)
+		}
+	})
+
+	t.Run("symlink executable resolves target and preserves symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks require elevated privileges on Windows")
+		}
+		srv := newFakeReleaseServer(t)
+		newBin := []byte("symlink-updated-v0.2.0")
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: newBin}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		linkDir := filepath.Join(root, "bin")
+		if err := os.MkdirAll(realDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		realBin := writeFakeBinary(t, realDir, "h8c", "old")
+		linkBin := filepath.Join(linkDir, "h8c")
+		if err := os.Symlink(realBin, linkBin); err != nil {
+			t.Fatal(err)
+		}
+
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", linkBin)
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resolvedReal, _ := filepath.EvalSymlinks(realBin)
+		if res.Executable != resolvedReal {
+			t.Errorf("Executable = %q, want %q", res.Executable, resolvedReal)
+		}
+		if got, _ := os.ReadFile(realBin); !bytes.Equal(got, newBin) {
+			t.Errorf("real binary = %q, want %q", got, newBin)
+		}
+		st, err := os.Lstat(linkBin)
+		if err != nil || st.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("symlink %s was not preserved: mode=%v err=%v", linkBin, st.Mode(), err)
+		}
+	})
+
+	t.Run("unsigned darwin binary updates without signing", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: []byte("macho-new")}})
+		srv.addRelease("v0.2.0", "darwin", "arm64", archive, nil, false, false)
+
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-unsigned")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "", execPath + ": code object is not signed at all\n", errors.New("exit status 1")
+		}
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Updated || res.CodeSigned || len(*cmds) != 1 {
+			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("latest returning prerelease is rejected", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		srv.latest = &Release{TagName: "v0.2.0-rc.1", Prerelease: true}
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		if _, err := u.Run(context.Background(), Options{Check: true}); err == nil || !strings.Contains(err.Error(), "prerelease") {
+			t.Fatalf("err = %v, want prerelease rejection", err)
+		}
+	})
+
+	t.Run("uncompressed binary exceeding MaxBinaryBytes is rejected", func(t *testing.T) {
+		srv := newFakeReleaseServer(t)
+		archive := makeTarGz(t, []tarEntry{{name: "h8c", body: bytes.Repeat([]byte("Z"), 2048)}})
+		srv.addRelease("v0.2.0", "linux", "amd64", archive, nil, false, false)
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old")
+		u, _ := newTestUpdater(t, srv, "linux", "amd64", "v0.1.0", "", execPath)
+		u.MaxBinaryBytes = 512
+		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
+			t.Fatalf("err = %v, want binary size limit error", err)
+		}
+	})
+}

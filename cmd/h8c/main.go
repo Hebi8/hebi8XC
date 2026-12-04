@@ -63,6 +63,8 @@ const usage = `usage: h8c [--data-dir DIR] <command>
   trust add <key>        trust a node's public key by hand (the "key" line of h8c id)
   trust list             list the keys trusted by hand
   trust remove <key|comment|fingerprint>
+  update [--check] [--version TAG] [--force] [--no-restart] [--codesign IDENTITY] [--json]
+                         update h8c from GitHub Releases
   version                show the version, commit and protocol of this h8c
 `
 
@@ -111,6 +113,8 @@ func run(args []string, out io.Writer) error {
 		return forgetSession(*dataDir, args[1:], out)
 	case "mcp":
 		return runMCP(*dataDir, args[1:], out)
+	case "update":
+		return runUpdate(*dataDir, args[1:], out)
 	case "up", "id", "name", "trust", "login", "roster":
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)

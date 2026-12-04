@@ -112,7 +112,18 @@ To check that the node answers on Windows, ask it (`h8c peers`, or `curl.exe htt
 
 ## Replacing the binary
 
-Machines do not have to be updated together. On each one: put the new file in place, then restart the service.
+Machines do not have to be updated together. On each one, run `h8c update`:
+
+```sh
+h8c update --check              # check for a newer release without changing anything
+h8c update                      # download, verify SHA-256, swap binary, restart matching service
+h8c update --version v0.1.0     # install a specific release tag (including prereleases or downgrades)
+h8c update --no-restart         # replace the binary without restarting the running service
+```
+
+`h8c update` verifies the archive against `checksums.txt` before unpacking, swaps the binary safely (using an atomic rename on POSIX and a `.old` rename with rollback on Windows while `h8c.exe` is running), and restarts only the matching OS service manager unit (`h8c.service`, `io.github.hebi8.h8c`, or `"hebi8XC node"`). It never spawns `h8c up` directly; if a Linux system unit or an unmanaged foreground node is running, it prints a reminder instead. On macOS, if the installed binary was signed with a local certificate (as described above), `h8c update` automatically re-signs the staged binary with the same leaf certificate and identifier before swapping (`--codesign "alice local signing"` overrides the identity), and aborts without touching the existing binary if signing fails so Documents access grants stay intact.
+
+To replace a binary by hand instead:
 
 - Linux: replace the file, `systemctl --user restart h8c.service`.
 - macOS: sign the new file as described above, replace the installed one, then `launchctl kickstart -k gui/$(id -u)/io.github.hebi8.h8c`.

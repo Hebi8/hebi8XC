@@ -8,13 +8,20 @@ What exists, what has been tried on real machines and what could come next: [doc
 
 ## Install
 
-Needs Go 1.27 or newer. No cgo.
+Prebuilt binaries for Linux, macOS and Windows (`amd64` and `arm64`) are published on [GitHub Releases](https://github.com/Hebi8/hebi8XC/releases) alongside `checksums.txt`. Download the archive for your platform, place `h8c` (or `h8c.exe`) on your `PATH`, and update it later with:
+
+```sh
+h8c update --check   # check whether a newer release exists
+h8c update           # verify SHA-256, replace the binary, and restart the service
+```
+
+Or install from source (needs Go 1.27 or newer, no cgo):
 
 ```sh
 go install github.com/Hebi8/hebi8XC/cmd/h8c@latest
 ```
 
-Or from a checkout:
+Or build from a checkout:
 
 ```sh
 go build -o h8c ./cmd/h8c
