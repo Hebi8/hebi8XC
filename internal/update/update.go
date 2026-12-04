@@ -296,8 +296,9 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 		}
 	}()
 
-	// On macOS, preserve local certificate signing (or apply --codesign)
-	// BEFORE replacing execPath so Documents TCC grants are never silently broken.
+	// On macOS, verify pre-signed release binaries against the installed
+	// designated requirement (or re-sign locally / apply --codesign) BEFORE
+	// replacing execPath so Documents TCC grants are never silently broken.
 	signed, signID, err := u.signStagedIfNeeded(ctx, execPath, stagedPath, opts.CodeSignIdentity)
 	if err != nil {
 		return res, err

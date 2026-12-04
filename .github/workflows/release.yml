@@ -9,13 +9,11 @@ permissions:
   contents: read
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     env:
       TAG: ${{ github.ref_name }}
-      DIST_DIR: /tmp/h8c-dist
+      ARTIFACTS_DIR: /tmp/h8c-artifacts
       STAGE_DIR: /tmp/h8c-stage
     steps:
       - name: Check out repository
@@ -34,7 +32,7 @@ jobs:
           go vet ./...
           go test -race ./...
 
-      - name: Build release archives
+      - name: Build release targets
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -42,8 +40,8 @@ jobs:
             exit 1
           fi
           test -z "$(git status --porcelain)"
-          rm -rf "$DIST_DIR" "$STAGE_DIR"
-          mkdir -p "$DIST_DIR" "$STAGE_DIR"
+          rm -rf "$ARTIFACTS_DIR" "$STAGE_DIR"
+          mkdir -p "$ARTIFACTS_DIR/dist" "$STAGE_DIR"
 
           build_tar() {
             local os="$1"
@@ -53,7 +51,16 @@ jobs:
             CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
               go build -trimpath -buildvcs=true -o "$dir/h8c" ./cmd/h8c
             chmod 0755 "$dir/h8c"
-            tar -C "$dir" -czf "$DIST_DIR/h8c_${TAG}_${os}_${arch}.tar.gz" h8c
+            tar -C "$dir" -czf "$ARTIFACTS_DIR/dist/h8c_${TAG}_${os}_${arch}.tar.gz" h8c
+          }
+
+          build_darwin_raw() {
+            local arch="$1"
+            local dir="$ARTIFACTS_DIR/darwin_${arch}"
+            mkdir -p "$dir"
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" \
+              go build -trimpath -buildvcs=true -o "$dir/h8c" ./cmd/h8c
+            chmod 0755 "$dir/h8c"
           }
 
           build_zip() {
@@ -65,29 +72,16 @@ jobs:
               go build -trimpath -buildvcs=true -o "$dir/h8c.exe" ./cmd/h8c
             (
               cd "$dir"
-              zip -q "$DIST_DIR/h8c_${TAG}_${os}_${arch}.zip" h8c.exe
+              zip -q "$ARTIFACTS_DIR/dist/h8c_${TAG}_${os}_${arch}.zip" h8c.exe
             )
           }
 
           build_tar linux amd64
           build_tar linux arm64
-          build_tar darwin amd64
-          build_tar darwin arm64
+          build_darwin_raw amd64
+          build_darwin_raw arm64
           build_zip windows amd64
           build_zip windows arm64
-
-          (
-            cd "$DIST_DIR"
-            LC_ALL=C sha256sum \
-              "h8c_${TAG}_darwin_amd64.tar.gz" \
-              "h8c_${TAG}_darwin_arm64.tar.gz" \
-              "h8c_${TAG}_linux_amd64.tar.gz" \
-              "h8c_${TAG}_linux_arm64.tar.gz" \
-              "h8c_${TAG}_windows_amd64.zip" \
-              "h8c_${TAG}_windows_arm64.zip" \
-              > checksums.txt
-            sha256sum -c checksums.txt
-          )
 
           test -z "$(git status --porcelain)"
 
@@ -96,7 +90,7 @@ jobs:
           set -euo pipefail
           check_dir="$(mktemp -d)"
           trap 'rm -rf "$check_dir"' EXIT
-          tar -xzf "$DIST_DIR/h8c_${TAG}_linux_amd64.tar.gz" -C "$check_dir"
+          tar -xzf "$ARTIFACTS_DIR/dist/h8c_${TAG}_linux_amd64.tar.gz" -C "$check_dir"
           test -x "$check_dir/h8c"
           out="$("$check_dir/h8c" version)"
           printf '%s\n' "$out"
@@ -117,21 +111,201 @@ jobs:
             echo "unexpected protocol line: ${lines[2]}" >&2
             exit 1
           fi
+          test -z "$(git status --porcelain)"
+
+      - name: Upload staged release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-stage
+          path: /tmp/h8c-artifacts
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    runs-on: macos-latest
+    needs: build
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-stage
+          path: ${{ runner.temp }}/stage
+
+      - name: Sign macOS binaries
+        env:
+          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
+          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_SIGN_LEAF_SHA1: ${{ secrets.MACOS_SIGN_LEAF_SHA1 }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/stage"
+          chmod 0755 "$STAGE_DIR/darwin_amd64/h8c" "$STAGE_DIR/darwin_arm64/h8c"
+
+          repo_lc="$(printf '%s' "${GITHUB_REPOSITORY:-}" | tr '[:upper:]' '[:lower:]')"
+          if [[ "$repo_lc" == "hebi8/hebi8xc" ]]; then
+            if [[ -z "${MACOS_SIGN_P12_BASE64:-}" || -z "${MACOS_SIGN_P12_PASSWORD:-}" ]]; then
+              echo "MACOS_SIGN_P12_BASE64 and MACOS_SIGN_P12_PASSWORD secrets are required on Hebi8/hebi8XC" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ -z "${MACOS_SIGN_P12_BASE64:-}" ]]; then
+            echo "Skipping macOS code signing on fork (MACOS_SIGN_P12_BASE64 not set)"
+            exit 0
+          fi
+
+          umask 077
+          SIGN_TMP="$RUNNER_TEMP/sign-tmp"
+          KC="$SIGN_TMP/h8c-sign.keychain-db"
+          rm -rf "$SIGN_TMP"
+          mkdir -p "$SIGN_TMP"
+
+          printf '%s' "$MACOS_SIGN_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$SIGN_TMP/id.p12"
+          test -s "$SIGN_TMP/id.p12"
+
+          KCPW="$(openssl rand -hex 24)"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+
+          existing_kcs=()
+          while IFS= read -r line; do
+            line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+            if [[ -n "$line" ]]; then
+              existing_kcs+=("$line")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KC" ${existing_kcs[@]+"${existing_kcs[@]}"}
+
+          security import "$SIGN_TMP/id.p12" \
+            -k "$KC" \
+            -f pkcs12 \
+            -P "$MACOS_SIGN_P12_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPW" "$KC" >/dev/null
+
+          sign_identity="${MACOS_SIGN_IDENTITY:-hebi8xc local signing}"
+          leaf_sha1=""
+          if [[ -n "${MACOS_SIGN_LEAF_SHA1:-}" ]]; then
+            leaf_sha1="$(printf '%s' "$MACOS_SIGN_LEAF_SHA1" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            sha1_re='^[0-9a-f]{40}$'
+            if [[ ! "$leaf_sha1" =~ $sha1_re ]]; then
+              echo "MACOS_SIGN_LEAF_SHA1 must be a 40-character hex SHA-1 digest" >&2
+              exit 1
+            fi
+          fi
+
+          for arch in amd64 arm64; do
+            bin="$STAGE_DIR/darwin_${arch}/h8c"
+            codesign --force \
+              --sign "$sign_identity" \
+              --keychain "$KC" \
+              --identifier io.github.hebi8.h8c \
+              "$bin"
+            if [[ -n "$leaf_sha1" ]]; then
+              req="identifier \"io.github.hebi8.h8c\" and certificate leaf = H\"${leaf_sha1}\""
+              codesign --verify "-R=${req}" "$bin"
+            else
+              codesign --verify --strict "$bin"
+              req_out="$(codesign -d -r- "$bin" 2>&1)"
+              printf '%s\n' "$req_out"
+              if [[ "$req_out" != *'identifier "io.github.hebi8.h8c"'* ]]; then
+                echo "unexpected designated requirement for $bin" >&2
+                exit 1
+              fi
+            fi
+          done
+
+      - name: Verify darwin/arm64 binary, pack macOS archives, and generate checksums
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$RUNNER_TEMP/stage"
+          DIST_DIR="$STAGE_DIR/dist"
+          chmod 0755 "$STAGE_DIR/darwin_amd64/h8c" "$STAGE_DIR/darwin_arm64/h8c"
+
+          out="$("$STAGE_DIR/darwin_arm64/h8c" version)"
+          printf '%s\n' "$out"
+          line_count="$(printf '%s\n' "$out" | wc -l | tr -d '[:space:]')"
+          line1="$(printf '%s\n' "$out" | sed -n '1p')"
+          line2="$(printf '%s\n' "$out" | sed -n '2p')"
+          line3="$(printf '%s\n' "$out" | sed -n '3p')"
+          commit_re='^commit [0-9a-f]{12}$'
+          proto_re='^protocol [0-9]+$'
+          if [[ "$line_count" -ne 3 ]]; then
+            echo "unexpected darwin/arm64 version output line count: $line_count (want 3)" >&2
+            exit 1
+          fi
+          if [[ "$line1" != "h8c ${TAG}" ]]; then
+            echo "unexpected darwin/arm64 version header: $line1 (want: h8c ${TAG})" >&2
+            exit 1
+          fi
+          if [[ ! "$line2" =~ $commit_re ]]; then
+            echo "unexpected darwin/arm64 commit line: $line2" >&2
+            exit 1
+          fi
+          if [[ ! "$line3" =~ $proto_re ]]; then
+            echo "unexpected darwin/arm64 protocol line: $line3" >&2
+            exit 1
+          fi
+
+          for arch in amd64 arm64; do
+            dir="$STAGE_DIR/darwin_${arch}"
+            archive="$DIST_DIR/h8c_${TAG}_darwin_${arch}.tar.gz"
+            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "$dir" -czf "$archive" h8c
+            entries="$(tar -tzf "$archive")"
+            if [[ "$entries" != "h8c" ]]; then
+              echo "unexpected tar entries in $archive: $entries" >&2
+              exit 1
+            fi
+          done
+
+          (
+            cd "$DIST_DIR"
+            LC_ALL=C shasum -a 256 \
+              "h8c_${TAG}_darwin_amd64.tar.gz" \
+              "h8c_${TAG}_darwin_arm64.tar.gz" \
+              "h8c_${TAG}_linux_amd64.tar.gz" \
+              "h8c_${TAG}_linux_arm64.tar.gz" \
+              "h8c_${TAG}_windows_amd64.zip" \
+              "h8c_${TAG}_windows_arm64.zip" \
+              > checksums.txt
+            shasum -a 256 -c checksums.txt
+            test "$(wc -l < checksums.txt | tr -d '[:space:]')" -eq 6
+          )
+
+          file_count="$(find "$DIST_DIR" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+          if [[ "$file_count" -ne 7 ]]; then
+            echo "expected 7 release files in $DIST_DIR, found $file_count" >&2
+            ls -la "$DIST_DIR" >&2
+            exit 1
+          fi
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DIST_DIR"/* --clobber
+          DIST_DIR="$RUNNER_TEMP/stage/dist"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DIST_DIR"/* --clobber -R "$GITHUB_REPOSITORY"
             if [[ "$TAG" == *-* ]]; then
-              gh release edit "$TAG" --prerelease
+              gh release edit "$TAG" --prerelease -R "$GITHUB_REPOSITORY"
             fi
           else
             args=(--verify-tag --generate-notes)
             if [[ "$TAG" == *-* ]]; then
               args+=(--prerelease)
             fi
-            gh release create "$TAG" "$DIST_DIR"/* "${args[@]}"
+            gh release create "$TAG" "$DIST_DIR"/* "${args[@]}" -R "$GITHUB_REPOSITORY"
           fi
+
+      - name: Clean up ephemeral signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign-tmp/h8c-sign.keychain-db" >/dev/null 2>&1 || true
+          rm -rf "$RUNNER_TEMP/sign-tmp"

@@ -85,7 +85,7 @@ codesign --force --sign "alice local signing" --identifier io.github.hebi8.wake-
 codesign -d -r- h8c    # identifier "io.github.hebi8.h8c" and certificate leaf = H"…"
 ```
 
-Replace `alice local signing` with the name of a code-signing identity in your keychain. For builds made on your own machines and copied without a quarantine attribute a self-signed one is enough; it does not get downloaded builds past Gatekeeper. Allow access once for the first build signed this way. Whoever can use the private key can sign a program that macOS takes for `h8c`, so keep the key where only you can use it.
+Replace `alice local signing` with the name of a code-signing identity in your keychain. Official macOS release archives of `h8c` already carry a consistent signature with identifier `io.github.hebi8.h8c`, so local signing is only needed for self-built `h8c` binaries, custom identities, or `wake-cli`. For builds made on your own machines and copied without a quarantine attribute a self-signed one is enough; it does not get downloaded builds past Gatekeeper. Allow access once for the first build signed this way. Whoever can use the private key can sign a program that macOS takes for `h8c`, so keep the key where only you can use it.
 
 ## Windows: task at logon
 
@@ -121,7 +121,7 @@ h8c update --version v0.1.0     # install a specific release tag (including prer
 h8c update --no-restart         # replace the binary without restarting the running service
 ```
 
-`h8c update` verifies the archive against `checksums.txt` before unpacking, swaps the binary safely (using an atomic rename on POSIX and a `.old` rename with rollback on Windows while `h8c.exe` is running), and restarts only the matching OS service manager unit (`h8c.service`, `io.github.hebi8.h8c`, or `"hebi8XC node"`). It never spawns `h8c up` directly; if a Linux system unit or an unmanaged foreground node is running, it prints a reminder instead. On macOS, if the installed binary was signed with a local certificate (as described above), `h8c update` automatically re-signs the staged binary with the same leaf certificate and identifier before swapping (`--codesign "alice local signing"` overrides the identity), and aborts without touching the existing binary if signing fails so Documents access grants stay intact.
+`h8c update` verifies the archive against `checksums.txt` before unpacking, swaps the binary safely (using an atomic rename on POSIX and a `.old` rename with rollback on Windows while `h8c.exe` is running), and restarts only the matching OS service manager unit (`h8c.service`, `io.github.hebi8.h8c`, or `"hebi8XC node"`). It never spawns `h8c up` directly; if a Linux system unit or an unmanaged foreground node is running, it prints a reminder instead. On macOS, official release archives carry a consistent signature (`io.github.hebi8.h8c`): if the installed binary has a non-adhoc certificate signature, `h8c update` first verifies the staged binary against the installed binary's designated requirement (`codesign -d -r-` and `codesign --verify -R=...`), so updates from official releases keep Documents access intact without needing a local signing key on each Mac. If the staged binary does not satisfy that requirement (for example, when the installed binary uses a different local certificate or the downloaded archive is unsigned) or `--codesign "alice local signing"` is given, it falls back to local `codesign` before swapping, and aborts without touching the existing binary if signing fails.
 
 To replace a binary by hand instead:
 

@@ -45,6 +45,38 @@ func ParseCodeSignOutput(output string) CodeSignInfo {
 	return info
 }
 
+// ParseDesignatedRequirement extracts the designated code requirement from
+// `codesign -d -r- <binary>` output. On macOS, `codesign -d -r-` writes
+// `Executable=<path>` to stderr and `designated => <requirement>` (or
+// `# designated => <requirement>` when implicit) to stdout; explicit lines
+// take precedence over implicit `# designated =>` lines.
+func ParseDesignatedRequirement(stdout, stderr string) string {
+	var implicit string
+	for _, output := range []string{stdout, stderr} {
+		for _, raw := range strings.Split(output, "\n") {
+			line := strings.TrimSpace(raw)
+			if rest, ok := strings.CutPrefix(line, "designated =>"); ok {
+				if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+					if req := strings.TrimSpace(rest); req != "" {
+						return req
+					}
+				}
+				continue
+			}
+			if implicit == "" {
+				if hashRest, ok := strings.CutPrefix(line, "#"); ok {
+					if rest, ok := strings.CutPrefix(strings.TrimSpace(hashRest), "designated =>"); ok {
+						if len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+							implicit = strings.TrimSpace(rest)
+						}
+					}
+				}
+			}
+		}
+	}
+	return implicit
+}
+
 func (u *Updater) inspectCodeSign(ctx context.Context, execPath string) (CodeSignInfo, error) {
 	stdout, stderr, err := u.runCmd(ctx, "codesign", "-dvvv", execPath)
 	if err != nil {
@@ -61,6 +93,19 @@ func (u *Updater) inspectCodeSign(ctx context.Context, execPath string) (CodeSig
 		details = stdout
 	}
 	return ParseCodeSignOutput(details), nil
+}
+
+func (u *Updater) designatedRequirement(ctx context.Context, execPath string) (string, error) {
+	stdout, stderr, err := u.runCmd(ctx, "codesign", "-d", "-r-", execPath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		// If the designated requirement cannot be read, fall back to local
+		// keychain signing rather than skipping verification.
+		return "", nil
+	}
+	return ParseDesignatedRequirement(stdout, stderr), nil
 }
 
 func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, overrideIdentity string) (signed bool, identity string, err error) {
@@ -81,12 +126,29 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 		identifier = info.Identifier
 	}
 
-	var signIdentity string
+	var signIdentity, existingReq string
 	if overrideIdentity != "" {
 		signIdentity = overrideIdentity
 	} else {
 		if info.AdHoc || info.Authority == "" {
 			return false, "", nil
+		}
+		// If the staged binary (for example, a pre-signed official CI archive)
+		// already satisfies the installed binary's designated code requirement,
+		// macOS TCC grants carry over with no local signing key required.
+		req, err := u.designatedRequirement(ctx, execPath)
+		if err != nil {
+			return false, "", err
+		}
+		existingReq = req
+		if req != "" {
+			_, _, verifyErr := u.runCmd(ctx, "codesign", "--verify", "-R="+req, stagedPath)
+			if verifyErr == nil {
+				return true, info.Authority, nil
+			}
+			if ctx.Err() != nil {
+				return false, "", ctx.Err()
+			}
 		}
 		signIdentity = info.Authority
 	}
@@ -94,6 +156,11 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 	_, signStderr, err := u.runCmd(ctx, "codesign", "--force", "--sign", signIdentity, "--identifier", identifier, stagedPath)
 	if err != nil {
 		return false, "", formatCmdError(fmt.Sprintf("signing updated binary with %q", signIdentity), signStderr, err)
+	}
+	if existingReq != "" {
+		if _, verifyStderr, verifyErr := u.runCmd(ctx, "codesign", "--verify", "-R="+existingReq, stagedPath); verifyErr != nil {
+			return false, "", formatCmdError("verifying re-signed binary against existing designated requirement", verifyStderr, verifyErr)
+		}
 	}
 	return true, signIdentity, nil
 }

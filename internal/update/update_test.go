@@ -1090,23 +1090,168 @@ Authority=Alice Root CA
 	}
 }
 
+func TestParseDesignatedRequirement(t *testing.T) {
+	selfSignedReq := `identifier "io.github.hebi8.h8c" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"`
+	devIDReq := `anchor apple generic and identifier "io.github.hebi8.h8c" and (certificate leaf[field.1.2.840.113635.100.6.1.9] /* exists */ or certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = "ABCDE12345")`
+
+	cases := []struct {
+		name   string
+		stdout string
+		stderr string
+		want   string
+	}{
+		{
+			name:   "self-signed requirement on stdout with Executable on stderr",
+			stdout: "designated => " + selfSignedReq + "\n",
+			stderr: "Executable=/Users/alice/.local/bin/h8c\n",
+			want:   selfSignedReq,
+		},
+		{
+			name:   "Apple Developer ID requirement",
+			stdout: "designated => " + devIDReq + "\n",
+			stderr: "Executable=/Users/alice/.local/bin/h8c\n",
+			want:   devIDReq,
+		},
+		{
+			name: "multiline output ignores comments and other requirement types",
+			stdout: strings.Join([]string{
+				`# designated => identifier "ignored"`,
+				`host => identifier "com.apple.launchd"`,
+				`guest => identifier "io.github.hebi8.guest"`,
+				"designated => \t" + selfSignedReq + "  \r",
+				`library => identifier "io.github.hebi8.lib"`,
+			}, "\n"),
+			stderr: "Executable=/Users/alice/.local/bin/h8c\n",
+			want:   selfSignedReq,
+		},
+		{
+			name:   "implicit # designated => fallback when explicit absent",
+			stdout: "# designated => " + selfSignedReq + "\n",
+			stderr: "Executable=/Users/alice/.local/bin/h8c\n",
+			want:   selfSignedReq,
+		},
+		{
+			name:   "requirement written to stderr fallback",
+			stdout: "",
+			stderr: "Executable=/Users/alice/.local/bin/h8c\ndesignated => " + selfSignedReq + "\n",
+			want:   selfSignedReq,
+		},
+		{
+			name:   "unsigned binary output",
+			stdout: "",
+			stderr: "/Users/alice/.local/bin/h8c: code object is not signed at all\n",
+			want:   "",
+		},
+		{
+			name:   "empty designated line",
+			stdout: "designated =>   \n",
+			stderr: "Executable=/Users/alice/.local/bin/h8c\n",
+			want:   "",
+		},
+		{
+			name:   "empty streams",
+			stdout: "",
+			stderr: "",
+			want:   "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ParseDesignatedRequirement(tc.stdout, tc.stderr); got != tc.want {
+				t.Errorf("ParseDesignatedRequirement() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 	srv := newFakeReleaseServer(t)
 	newBin := []byte("macho-new-v0.2.0")
 	archive := makeTarGz(t, []tarEntry{{name: "h8c", body: newBin}})
 	srv.addRelease("v0.2.0", "darwin", "arm64", archive, nil, false, false)
 
-	t.Run("preserves existing certificate signature before swap", func(t *testing.T) {
+	const testReq = `identifier "io.github.hebi8.h8c" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"`
+
+	t.Run("pre-signed CI archive satisfies designated requirement without local signing", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old-v0.1.0")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
 
-		var sawOldBeforeSign bool
+		var sawOldBeforeVerify bool
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && len(args) >= 2 && args[0] == "-dvvv" {
+				return "", "Identifier=io.github.hebi8.h8c\nSignature size=1688\nAuthority=alice local signing\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "-d" && args[1] == "-r-" {
+				// Real macOS codesign -d -r- writes Executable= to stderr and designated => to stdout.
+				return "designated => " + testReq + "\n", "Executable=" + execPath + "\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "--verify" {
+				cur, _ := os.ReadFile(execPath)
+				sawOldBeforeVerify = string(cur) == "macho-old-v0.1.0"
+				staged := args[2]
+				if staged == execPath {
+					t.Errorf("codesign --verify ran on execPath instead of staged temp file")
+				}
+				if _, err := os.Stat(staged); err != nil {
+					t.Errorf("staged file missing during codesign --verify: %v", err)
+				}
+				return "", "", nil
+			}
+			return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
+		}
+
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatalf("darwin pre-signed update failed: %v", err)
+		}
+		if !sawOldBeforeVerify {
+			t.Error("expected execPath to remain untouched until after codesign --verify succeeded")
+		}
+		if !res.Updated || !res.CodeSigned || res.CodeSignIdentity != "alice local signing" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if len(*cmds) != 3 {
+			t.Fatalf("expected 3 codesign calls (-dvvv, -d -r-, --verify), got %v", *cmds)
+		}
+		if !reflect.DeepEqual((*cmds)[1], recordedCmd{name: "codesign", args: []string{"-d", "-r-", execPath}}) {
+			t.Errorf("second cmd = %v", (*cmds)[1])
+		}
+		if (*cmds)[2].name != "codesign" || (*cmds)[2].args[0] != "--verify" || (*cmds)[2].args[1] != "-R="+testReq {
+			t.Errorf("verify cmd = %v, want --verify -R=%s <staged>", (*cmds)[2], testReq)
+		}
+		for _, c := range *cmds {
+			if len(c.args) > 0 && c.args[0] == "--force" {
+				t.Errorf("unexpected local codesign --force --sign call: %v", c)
+			}
+		}
+		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newBin) {
+			t.Errorf("execPath content = %q, want %q", got, newBin)
+		}
+	})
+
+	t.Run("mismatched archive falls back to local keychain signing before swap", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-old-v0.1.0")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+
+		var sawOldBeforeSign, signedStaged bool
 		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
 			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
 			if name == "codesign" && len(args) >= 2 && args[0] == "-dvvv" {
 				// Details are on stderr, matching real macOS codesign.
 				return "", "Identifier=io.github.hebi8.h8c\nSignature size=1688\nAuthority=alice local signing\nAuthority=Alice Root\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "-d" && args[1] == "-r-" {
+				return "designated => " + testReq + "\n", "Executable=" + execPath + "\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "--verify" {
+				if signedStaged {
+					return "", "", nil
+				}
+				return "", "test-requirement: code failed to satisfy specified code requirement(s)\n", errors.New("exit status 3")
 			}
 			if name == "codesign" && len(args) >= 6 && args[0] == "--force" {
 				// Confirm execPath is still the old binary while stagedPath is being signed.
@@ -1119,6 +1264,7 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 				if _, err := os.Stat(staged); err != nil {
 					t.Errorf("staged file missing during codesign: %v", err)
 				}
+				signedStaged = true
 				return "", "", nil
 			}
 			return "", "", errors.New("not loaded")
@@ -1134,19 +1280,82 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if !res.Updated || !res.CodeSigned || res.CodeSignIdentity != "alice local signing" {
 			t.Fatalf("unexpected result: %+v", res)
 		}
-		if len(*cmds) != 2 {
-			t.Fatalf("expected 2 codesign calls, got %v", *cmds)
+		if len(*cmds) != 5 {
+			t.Fatalf("expected 5 codesign calls (-dvvv, -d -r-, --verify, --force, --verify), got %v", *cmds)
 		}
 		wantSignPrefix := []string{"--force", "--sign", "alice local signing", "--identifier", "io.github.hebi8.h8c"}
-		if !reflect.DeepEqual((*cmds)[1].args[:5], wantSignPrefix) {
-			t.Errorf("codesign args = %v, want prefix %v", (*cmds)[1].args, wantSignPrefix)
+		if !reflect.DeepEqual((*cmds)[3].args[:5], wantSignPrefix) {
+			t.Errorf("codesign args = %v, want prefix %v", (*cmds)[3].args, wantSignPrefix)
 		}
 		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newBin) {
 			t.Errorf("execPath content = %q, want %q", got, newBin)
 		}
 	})
 
-	t.Run("defaults missing Identifier to io.github.hebi8.h8c", func(t *testing.T) {
+	t.Run("fallback signing with mismatched same-named cert aborts before swap", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-original-tcc-granted")
+		u, _ := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Identifier=io.github.hebi8.h8c\nAuthority=alice local signing\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "-d" && args[1] == "-r-" {
+				return "designated => " + testReq + "\n", "Executable=" + execPath + "\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "--verify" {
+				return "", "test-requirement: code failed to satisfy specified code requirement(s)\n", errors.New("exit status 3")
+			}
+			if name == "codesign" && args[0] == "--force" {
+				return "", "", nil
+			}
+			return "", "", errors.New("unexpected command")
+		}
+		_, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err == nil || !strings.Contains(err.Error(), "verifying re-signed binary") {
+			t.Fatalf("err = %v, want post-sign verification error", err)
+		}
+		if got, _ := os.ReadFile(execPath); string(got) != "macho-original-tcc-granted" {
+			t.Errorf("original binary was clobbered after mismatched cert signing: %q", string(got))
+		}
+	})
+
+	t.Run("mismatched archive aborts before swap when local keychain lacks signing key", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "macho-original-tcc-granted")
+		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == "codesign" && args[0] == "-dvvv" {
+				return "", "Identifier=io.github.hebi8.h8c\nAuthority=alice local signing\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "-d" && args[1] == "-r-" {
+				return "designated => " + testReq + "\n", "Executable=" + execPath + "\n", nil
+			}
+			if name == "codesign" && len(args) == 3 && args[0] == "--verify" {
+				return "", "code object is not signed at all\n", errors.New("exit status 1")
+			}
+			if name == "codesign" && args[0] == "--force" {
+				return "", "alice local signing: no identity found\n", errors.New("exit status 1")
+			}
+			return "", "", errors.New("unexpected command")
+		}
+		_, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err == nil || !strings.Contains(err.Error(), "no identity found") {
+			t.Fatalf("err = %v, want no identity found error", err)
+		}
+		if len(*cmds) != 4 {
+			t.Fatalf("expected 4 codesign calls, got %v", *cmds)
+		}
+		if got, _ := os.ReadFile(execPath); string(got) != "macho-original-tcc-granted" {
+			t.Errorf("original binary was clobbered after fallback signing failure: %q", string(got))
+		}
+		if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "h8c" {
+			t.Errorf("staged temp file not cleaned up after fallback signing failure: %v", entries)
+		}
+	})
+
+	t.Run("defaults missing Identifier to io.github.hebi8.h8c when requirement absent", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
@@ -1160,8 +1369,11 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err != nil {
 			t.Fatal(err)
 		}
-		if (*cmds)[1].args[4] != DefaultCodeSignIdentifier {
-			t.Errorf("identifier = %q, want %q", (*cmds)[1].args[4], DefaultCodeSignIdentifier)
+		if len(*cmds) != 3 {
+			t.Fatalf("expected 3 codesign calls (-dvvv, -d -r-, --force), got %v", *cmds)
+		}
+		if (*cmds)[2].args[4] != DefaultCodeSignIdentifier {
+			t.Errorf("identifier = %q, want %q", (*cmds)[2].args[4], DefaultCodeSignIdentifier)
 		}
 	})
 
@@ -1185,7 +1397,7 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		}
 	})
 
-	t.Run("--codesign override preserves custom certificate Identifier", func(t *testing.T) {
+	t.Run("--codesign override forces local signing and preserves custom certificate Identifier", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
@@ -1194,7 +1406,10 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 			if name == "codesign" && args[0] == "-dvvv" {
 				return "", "Identifier=com.alice.custom.h8c\nSignature size=1688\nAuthority=alice old cert\n", nil
 			}
-			return "", "", nil
+			if name == "codesign" && args[0] == "--force" {
+				return "", "", nil
+			}
+			return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
 		}
 		res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: "alice custom cert"})
 		if err != nil {
