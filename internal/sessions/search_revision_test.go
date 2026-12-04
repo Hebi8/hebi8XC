@@ -147,25 +147,17 @@ func TestLocalSearchFiltersBeforeLimit(t *testing.T) {
 		t.Fatal(r, e)
 	}
 }
-func TestEmptySearchDocsAndSchemaMigration(t *testing.T) {
+func TestChunkIndexLayoutAndSchema3(t *testing.T) {
 	desk, laptop, net := pair(t)
 	desk.src.put("codex:example", "Example", 1000, "needle")
 	net.sync()
 	laptop.readAll("desk", "codex:example", 50)
-	var empty int
-	e := laptop.Store.db.QueryRow("SELECT count(*) FROM search_docs WHERE text='' OR text IS NULL").Scan(&empty)
-	if e != nil || empty != 0 {
-		t.Fatal(empty, e)
-	}
-	// Simulate the prior additive search schema with redundant rows.
-	laptop.Store.db.Exec("DELETE FROM meta WHERE k='search_schema'")
-	laptop.Store.db.Exec("INSERT INTO search_docs(node,key,gen,id,field,call,text) VALUES('d1','codex:example',1,1,'thinking',-1,'')")
-	if e = laptop.Store.migrateSearch(); e != nil {
-		t.Fatal(e)
-	}
-	laptop.Store.db.QueryRow("SELECT count(*) FROM search_docs WHERE text=''").Scan(&empty)
-	if empty != 0 {
-		t.Fatal(empty)
+	var chunks, idxRows, legacy int
+	if e := laptop.Store.db.QueryRow(`
+		SELECT (SELECT count(*) FROM message_chunks),
+		       (SELECT count(*) FROM chunk_index),
+		       (SELECT count(*) FROM sqlite_master WHERE name IN ('messages','search_docs','search_fts'))`).Scan(&chunks, &idxRows, &legacy); e != nil || chunks != 1 || idxRows != 1 || legacy != 0 {
+		t.Fatalf("schema3 layout: chunks=%d idx=%d legacy=%d err=%v", chunks, idxRows, legacy, e)
 	}
 }
 func TestSearchPathsValuesAndErrors(t *testing.T) {

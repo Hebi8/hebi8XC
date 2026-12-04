@@ -125,6 +125,7 @@ type sessionCacheKey struct {
 	ftsFormat   string
 	ftsValid    bool
 	msgCount    int64
+	maxMsgID    int64
 	valid       bool
 	structured  string
 }
@@ -152,12 +153,13 @@ type sessionsSnapshot struct {
 type Index struct {
 	path string
 
-	mu        sync.Mutex
-	db        *sql.DB
-	Log       *slog.Logger
-	said      map[string]bool
-	snap      *sessionsSnapshot
-	sessCache map[string]cachedSession
+	mu         sync.Mutex
+	db         *sql.DB
+	Log        *slog.Logger
+	said       map[string]bool
+	snap       *sessionsSnapshot
+	sessCache  map[string]cachedSession
+	maxStRowID int64
 
 	// Optional test hooks for verifying cache behavior deterministically.
 	onFastPathHit func()
@@ -180,6 +182,7 @@ func (x *Index) Close() {
 	}
 	x.snap = nil
 	x.sessCache = nil
+	x.maxStRowID = 0
 }
 
 // open returns the checked database, opening it first if necessary.
@@ -225,6 +228,7 @@ func (x *Index) fail(db *sql.DB) {
 		x.db = nil
 		x.snap = nil
 		x.sessCache = nil
+		x.maxStRowID = 0
 	}
 }
 
@@ -370,6 +374,7 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 	x.mu.Lock()
 	snap := x.snap
 	prevCache := x.sessCache
+	prevMaxStRowID := x.maxStRowID
 	if snap != nil && snap.db == db && connID != 0 && snap.connID == connID &&
 		snap.dataVersion == dataVersion && snap.schemaVersion == schemaVersion &&
 		snap.structured == structured && snap.ftsValid == ftsFormat.Valid && snap.ftsFormat == ftsFormat.String &&
@@ -386,23 +391,25 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 	x.mu.Unlock()
 
 	type baseRow struct {
-		s       sessions.Session
-		mtime   int64
-		size    int64
-		total   sql.NullInt64
-		stStamp string
-		stRowID int64
-		msgCnt  int64
-		valid   bool
+		s        sessions.Session
+		mtime    int64
+		size     int64
+		total    sql.NullInt64
+		stStamp  string
+		stRowID  int64
+		msgCnt   int64
+		maxMsgID int64
+		valid    bool
 	}
 
+	var curMaxStRowID int64
 	var query string
 	var args []any
 	if structured == "" {
 		query = `SELECT s.key,agent_id,title,project_name,project_path,coalesce(git_branch,''),
  coalesce(model,''),coalesce(created_at,0),coalesce(updated_at,0),coalesce(message_count,0),parent_key,spawned,coalesce(archived,0),
  coalesce(s.file_mtime,0),coalesce(s.file_size,0),coalesce(source,''),s.tokens_used,
- '', 0, 0, 0, NULL
+ '', 0, 0, 0, 0, NULL
  FROM sessions s WHERE host=''`
 	} else {
 		stRowIDExpr := "0"
@@ -412,6 +419,9 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 		}
 		if !strings.Contains(strings.ToUpper(ddl), "WITHOUT ROWID") {
 			stRowIDExpr = "coalesce(st.rowid,0)"
+			if err := tx.QueryRowContext(ctx, "SELECT coalesce(max(rowid), 0) FROM structure_sessions").Scan(&curMaxStRowID); err != nil {
+				return nil, err
+			}
 		}
 		stMatchExpr := "0"
 		if ftsFormat.Valid {
@@ -424,6 +434,7 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
  coalesce(st.file_mtime,'') || ':' || coalesce(st.file_size,'') || ':' || coalesce(st.fts_format,'') || ':' || coalesce(st.rows,'') || ':' || coalesce(st.format,''),
  ` + stRowIDExpr + `,
  (SELECT count(*) FROM messages m WHERE m.session_key=s.key),
+ (SELECT coalesce(max(m.id), 0) FROM messages m WHERE m.session_key=s.key),
  ` + stMatchExpr + `,
  st.rows
  FROM sessions s ` + structureJoin + ` WHERE host=''`
@@ -442,7 +453,7 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 			&r.s.Key, &r.s.Agent, &r.s.Title, &r.s.Project, &r.s.ProjectPath, &r.s.Branch,
 			&r.s.Model, &r.s.CreatedAt, &r.s.UpdatedAt, &r.s.Messages, &r.s.Parent, &r.s.Spawned, &r.s.Archived,
 			&r.mtime, &r.size, &r.s.App, &r.total,
-			&r.stStamp, &r.stRowID, &r.msgCnt, &stMatch, &stRows,
+			&r.stStamp, &r.stRowID, &r.msgCnt, &r.maxMsgID, &stMatch, &stRows,
 		); err != nil {
 			rows.Close()
 			return nil, err
@@ -487,10 +498,12 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 			ftsFormat:   fts,
 			ftsValid:    ftsFormat.Valid,
 			msgCount:    r.msgCnt,
+			maxMsgID:    r.maxMsgID,
 			valid:       r.valid,
 			structured:  structured,
 		}
-		if prev, ok := prevCache[r.s.Key]; ok && prev.key == ck {
+		canReuse := !r.valid || (r.stRowID > 0 && prevMaxStRowID > 0 && r.stRowID < min(prevMaxStRowID, curMaxStRowID))
+		if prev, ok := prevCache[r.s.Key]; ok && canReuse && prev.key == ck {
 			nextCache[r.s.Key] = prev
 			out = append(out, cloneSession(prev.session))
 			continue
@@ -538,6 +551,7 @@ func (x *Index) Sessions(ctx context.Context) (result []sessions.Session, err er
 	x.mu.Lock()
 	if x.db == db {
 		x.sessCache = nextCache
+		x.maxStRowID = curMaxStRowID
 		if stampBefore.main.exists && stampBefore == stampAfter && connID != 0 {
 			x.snap = &sessionsSnapshot{
 				db:            db,

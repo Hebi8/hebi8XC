@@ -588,7 +588,9 @@ func TestRemovedSessionLeavesThePeersCache(t *testing.T) {
 		t.Errorf("reading the removed session: err = %v, want ErrNotFound", err)
 	}
 	var left int
-	if err := laptop.Store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM messages WHERE key = 'claude:b') +
+	if err := laptop.Store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM message_chunks WHERE key = 'claude:b') +
+		(SELECT COUNT(*) FROM chunk_index WHERE key = 'claude:b') +
+		(SELECT COUNT(*) FROM search_files WHERE key = 'claude:b') +
 		(SELECT COUNT(*) FROM content WHERE key = 'claude:b')`).Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d rows of the removed session are still cached (%v)", left, err)
 	}
@@ -761,7 +763,7 @@ func TestFailedCopyKeepsTheOldOne(t *testing.T) {
 		t.Fatalf("the copy was made in %d requests; the test needs it to take several", asked)
 	}
 	var copies int
-	if err := laptop.Store.db.QueryRow(`SELECT COUNT(DISTINCT gen) FROM messages`).Scan(&copies); err != nil || copies != 1 {
+	if err := laptop.Store.db.QueryRow(`SELECT COUNT(DISTINCT gen) FROM message_chunks`).Scan(&copies); err != nil || copies != 1 {
 		t.Errorf("%d copies are stored, want only the one in use (%v)", copies, err)
 	}
 
@@ -952,8 +954,8 @@ func TestFeedThatMisbehavesIsRefused(t *testing.T) {
 		t.Error("a session that repeats itself was accepted")
 	}
 	var left int
-	if err := laptop.Store.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&left); err != nil || left != 0 {
-		t.Errorf("%d messages of the refused copy were kept (%v)", left, err)
+	if err := laptop.Store.db.QueryRow(`SELECT COUNT(*) FROM message_chunks`).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d chunks of the refused copy were kept (%v)", left, err)
 	}
 }
 
@@ -1058,7 +1060,7 @@ func (n *network) messageRequests() int {
 func (m *machine) cachedRows() int {
 	m.t.Helper()
 	var rows int
-	if err := m.Store.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&rows); err != nil {
+	if err := m.Store.db.QueryRow(`SELECT COALESCE(SUM(msg_count), 0) FROM message_chunks`).Scan(&rows); err != nil {
 		m.t.Fatal(err)
 	}
 	return rows

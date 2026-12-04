@@ -127,7 +127,10 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 			s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 			return
 		}
-		if probe.Format <= have.Format && (have.StructureLevel != nil || probe.StructureLevel == nil) {
+		noUpgrade := probe.Format <= have.Format &&
+			(have.StructureLevel != nil || probe.StructureLevel == nil) &&
+			(have.StructureLevel == nil || probe.StructureLevel == nil || *probe.StructureLevel <= *have.StructureLevel)
+		if noUpgrade {
 			s.mu.Lock()
 			if s.probed == nil {
 				s.probed = map[[2]string]int64{}
@@ -259,7 +262,8 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 	var rev, after int64
 	format := 0
 	var level *int
-	size, writtenBytes, complete, sourceIncomplete := 0, int64(0), false, false
+	size, complete, sourceIncomplete := 0, false, false
+	prefixHash := ""
 pages:
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
@@ -309,7 +313,7 @@ pages:
 				return Cached{}, false, errors.New("the session does not go forward")
 			}
 			after = m.ID
-			m = clampMessage(m)
+			m = clampArchiveMessage(m)
 			ms := MessageSize(m)
 			if size += ms; size > maxCopyBytes {
 				if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
@@ -317,7 +321,7 @@ pages:
 				}
 				break pages
 			}
-			writtenBytes += int64(ms)
+			prefixHash = nextPrefixHash(prefixHash, m)
 			keep = append(keep, m)
 		}
 		if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
@@ -328,7 +332,7 @@ pages:
 			break
 		}
 	}
-	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, gen, rev, complete, format, level, writtenBytes, true); err != nil {
+	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, gen, rev, complete, format, level, prefixHash, true); err != nil {
 		return Cached{}, false, err
 	}
 	s.mu.Lock()

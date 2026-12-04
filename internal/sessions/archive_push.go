@@ -47,9 +47,12 @@ func pushStatePath(after *pushCursor) string {
 }
 
 type pushCandidate struct {
-	Key       string `json:"key"`
-	Rev       int64  `json:"rev"`
-	UpdatedAt int64  `json:"updated_at,omitempty"`
+	Key            string `json:"key"`
+	Rev            int64  `json:"rev"`
+	UpdatedAt      int64  `json:"updated_at,omitempty"`
+	HaveGen        int64  `json:"have_gen,omitempty"`
+	HaveLastID     int64  `json:"have_last_id,omitempty"`
+	HavePrefixHash string `json:"have_prefix_hash,omitempty"`
 }
 
 type pushStateReply struct {
@@ -85,6 +88,9 @@ type pushMessagesRequest struct {
 	StructureLevel *int      `json:"structure_level,omitempty"`
 	Messages       []Message `json:"messages"`
 	More           bool      `json:"more"`
+	AppendBaseGen  int64     `json:"append_base_gen,omitempty"`
+	AppendAfterID  int64     `json:"append_after_id,omitempty"`
+	AppendBaseHash string    `json:"append_base_hash,omitempty"`
 }
 
 type pushMessagesReply struct {
@@ -97,16 +103,19 @@ type pushMessagesReply struct {
 // pushDraft is immutable once stored in s.pushDrafts so pointer identity
 // prevents ABA races during two-phase TTL/cap sweeps.
 type pushDraft struct {
-	gen          int64
-	page         int
-	epoch        string
-	rev          int64
-	lastID       int64
-	format       int
-	level        *int
-	size         int
-	writtenBytes int64
-	updatedAt    time.Time
+	gen            int64
+	page           int
+	epoch          string
+	rev            int64
+	lastID         int64
+	format         int
+	level          *int
+	size           int
+	prefixHash     string
+	appendBaseGen  int64
+	appendAfterID  int64
+	appendBaseHash string
+	updatedAt      time.Time
 }
 
 type draftCand struct {
@@ -421,7 +430,17 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 			more = true
 			break
 		}
-		cands = append(cands, pushCandidate{Key: r.Key, Rev: r.Rev, UpdatedAt: r.UpdatedAt})
+		cand := pushCandidate{Key: r.Key, Rev: r.Rev, UpdatedAt: r.UpdatedAt}
+		// Rolling-upgrade invariant: older archive builds never emit have_prefix_hash
+		// in /v1/archive/push/state, so its presence proves to Origin that this
+		// archive understands AppendBaseGen/AppendAfterID/AppendBaseHash.
+		if r.HasCopy && r.Complete && !epochMismatch && r.Format >= 1 && r.StructureLevel != nil &&
+			r.Gen > 0 && r.LastID > 0 && r.PrefixHash != "" {
+			cand.HaveGen = r.Gen
+			cand.HaveLastID = r.LastID
+			cand.HavePrefixHash = r.PrefixHash
+		}
+		cands = append(cands, cand)
 	}
 	var next *pushCursor
 	if more && len(cands) > 0 {
@@ -497,9 +516,18 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	return pushSessionsReply{Epoch: req.Epoch, Cursor: next}, nil
 }
 
+func minLevelPtr(a, b *int) *int {
+	if a == nil || b == nil {
+		return nil
+	}
+	v := min(*a, *b)
+	return &v
+}
+
 // AcceptPushMessages serves POST /v1/archive/push/messages on an archive node.
 // Multi-page copies stream one page at a time under a per-key lock without
-// holding locks across HTTP requests.
+// holding locks across HTTP requests. Supports both full replacement pushes
+// and append-delta pushes (when AppendBaseGen/AppendAfterID/AppendBaseHash are set).
 func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushMessagesRequest) (pushMessagesReply, error) {
 	if !s.Archive {
 		return pushMessagesReply{}, ErrNotFound
@@ -510,12 +538,24 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	if req.Key == "" || req.Epoch == "" || req.Rev <= 0 || req.Page < 0 || req.Page >= maxCopyPages || len(req.Messages) > MaxPage {
 		return pushMessagesReply{}, pushBadRequestError{"the request is not a valid page of a session"}
 	}
-	if req.Page > 0 && req.Gen <= 0 {
+	isAppend := req.AppendBaseGen != 0 || req.AppendAfterID != 0 || req.AppendBaseHash != ""
+	if isAppend {
+		if req.AppendBaseGen <= 0 || req.AppendAfterID <= 0 || req.AppendBaseHash == "" {
+			return pushMessagesReply{}, pushBadRequestError{"incomplete append-delta parameters"}
+		}
+		if req.Page > 0 && req.Gen >= 0 {
+			return pushMessagesReply{}, pushBadRequestError{"missing staged append generation on continuation page"}
+		}
+	} else if req.Page > 0 && req.Gen <= 0 {
 		return pushMessagesReply{}, pushBadRequestError{"missing generation on continuation page"}
 	}
 
 	defer s.lockCopy(caller.ID, req.Key)()
 	draftKey := [2]string{caller.ID, req.Key}
+
+	if isAppend {
+		return s.acceptAppendPushLocked(ctx, caller, draftKey, req)
+	}
 
 	if req.Page == 0 {
 		s.discardPushDraft(ctx, draftKey)
@@ -558,7 +598,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		}
 		var lastID int64
 		size := 0
-		writtenBytes := int64(0)
+		prefixHash := ""
 		cutAtMax := false
 		keep := make([]Message, 0, len(req.Messages))
 		for _, m := range req.Messages {
@@ -567,13 +607,13 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 				return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
 			}
 			lastID = m.ID
-			m = clampMessage(m)
+			m = clampArchiveMessage(m)
 			ms := MessageSize(m)
 			if size += ms; size > maxCopyBytes {
 				cutAtMax = true
 				break
 			}
-			writtenBytes += int64(ms)
+			prefixHash = nextPrefixHash(prefixHash, m)
 			keep = append(keep, m)
 		}
 		if len(keep) > 0 {
@@ -586,7 +626,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		done := !req.More || len(req.Messages) == 0 || cutAtMax || req.Page == maxCopyPages-1
 		if done {
 			complete := !cutAtMax && (!req.More || len(req.Messages) == 0)
-			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, gen, req.Rev, complete, req.Format, req.StructureLevel, writtenBytes, false); err != nil {
+			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, gen, req.Rev, complete, req.Format, req.StructureLevel, prefixHash, false); err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
 			}
@@ -595,23 +635,23 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		}
 
 		s.savePushDraft(ctx, draftKey, pushDraft{
-			gen:          gen,
-			page:         0,
-			epoch:        req.Epoch,
-			rev:          req.Rev,
-			lastID:       lastID,
-			format:       req.Format,
-			level:        cloneIntPtr(req.StructureLevel),
-			size:         size,
-			writtenBytes: writtenBytes,
-			updatedAt:    s.now(),
+			gen:        gen,
+			page:       0,
+			epoch:      req.Epoch,
+			rev:        req.Rev,
+			lastID:     lastID,
+			format:     req.Format,
+			level:      cloneIntPtr(req.StructureLevel),
+			size:       size,
+			prefixHash: prefixHash,
+			updatedAt:  s.now(),
 		})
 		return pushMessagesReply{OK: true, Gen: gen, Done: false}, nil
 	}
 
 	// Continuation page (req.Page > 0).
 	draft, ok := s.getPushDraft(ctx, draftKey)
-	if !ok || draft.gen != req.Gen || req.Page != draft.page+1 || draft.epoch != req.Epoch || draft.rev != req.Rev {
+	if !ok || draft.gen != req.Gen || draft.appendBaseGen != 0 || req.Page != draft.page+1 || draft.epoch != req.Epoch || draft.rev != req.Rev {
 		if ok && draft.gen == req.Gen {
 			s.deletePushDraft(draftKey)
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
@@ -645,7 +685,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 
 	lastID := draft.lastID
 	size := draft.size
-	writtenBytes := draft.writtenBytes
+	prefixHash := draft.prefixHash
 	cutAtMax := false
 	keep := make([]Message, 0, len(req.Messages))
 	for _, m := range req.Messages {
@@ -655,13 +695,13 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
 		}
 		lastID = m.ID
-		m = clampMessage(m)
+		m = clampArchiveMessage(m)
 		ms := MessageSize(m)
 		if size += ms; size > maxCopyBytes {
 			cutAtMax = true
 			break
 		}
-		writtenBytes += int64(ms)
+		prefixHash = nextPrefixHash(prefixHash, m)
 		keep = append(keep, m)
 	}
 	if len(keep) > 0 {
@@ -673,17 +713,13 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	}
 
 	format := min(draft.format, req.Format)
-	var level *int
-	if draft.level != nil && req.StructureLevel != nil {
-		v := min(*draft.level, *req.StructureLevel)
-		level = &v
-	}
+	level := minLevelPtr(draft.level, req.StructureLevel)
 
 	done := !req.More || cutAtMax || req.Page == maxCopyPages-1
 	if done {
 		s.deletePushDraft(draftKey)
 		complete := !cutAtMax && !req.More
-		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, draft.gen, draft.rev, complete, format, level, writtenBytes, false); err != nil {
+		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, draft.gen, draft.rev, complete, format, level, prefixHash, false); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
@@ -696,7 +732,202 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	draft.format = format
 	draft.level = level
 	draft.size = size
-	draft.writtenBytes = writtenBytes
+	draft.prefixHash = prefixHash
+	draft.updatedAt = s.now()
+	s.savePushDraft(ctx, draftKey, draft)
+	return pushMessagesReply{OK: true, Gen: draft.gen, Done: false}, nil
+}
+
+func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draftKey [2]string, req pushMessagesRequest) (pushMessagesReply, error) {
+	if req.Page == 0 {
+		s.discardPushDraft(ctx, draftKey)
+		live, _, err := s.Store.liveInEpoch(ctx, caller.ID, req.Key, req.Epoch)
+		if err != nil {
+			return pushMessagesReply{}, err
+		}
+		if !live {
+			return pushMessagesReply{}, ErrFeedChanged
+		}
+		have, cached, err := s.Store.Cached(ctx, caller.ID, req.Key)
+		if err != nil {
+			return pushMessagesReply{}, err
+		}
+		if !cached || have.Epoch != req.Epoch || !have.Complete ||
+			have.gen != req.AppendBaseGen || have.LastID != req.AppendAfterID || have.PrefixHash != req.AppendBaseHash {
+			return pushMessagesReply{}, ErrFeedChanged
+		}
+		noUpgrade := req.Format <= have.Format &&
+			(have.StructureLevel != nil || req.StructureLevel == nil) &&
+			(have.StructureLevel == nil || req.StructureLevel == nil || *req.StructureLevel <= *have.StructureLevel)
+		if have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade) {
+			if have.Format < 1 || have.StructureLevel == nil {
+				s.setProbed(caller.ID, req.Key, req.Rev)
+			}
+			return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+		}
+
+		format := req.Format
+		level := cloneIntPtr(req.StructureLevel)
+
+		// Metadata-only revision bump: zero chunk writes.
+		if len(req.Messages) == 0 {
+			if req.More {
+				return pushMessagesReply{}, pushBadRequestError{"empty append page with more=true"}
+			}
+			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, format, level, req.AppendBaseHash); err != nil {
+				return pushMessagesReply{}, err
+			}
+			s.updatePushProbed(caller.ID, req.Key, req.Rev, format, level)
+			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
+		}
+
+		existingBytes, err := s.Store.copyRawBytes(ctx, caller.ID, req.Key, have.gen)
+		if err != nil {
+			return pushMessagesReply{}, err
+		}
+		lastID := req.AppendAfterID
+		size := int(existingBytes)
+		prefixHash := req.AppendBaseHash
+		cutAtMax := false
+		keep := make([]Message, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			if m.ID <= lastID {
+				return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+			}
+			lastID = m.ID
+			m = clampArchiveMessage(m)
+			ms := MessageSize(m)
+			if size += ms; size > maxCopyBytes {
+				cutAtMax = true
+				break
+			}
+			prefixHash = nextPrefixHash(prefixHash, m)
+			keep = append(keep, m)
+		}
+
+		done := !req.More || cutAtMax || req.Page == maxCopyPages-1
+		if done {
+			complete := !cutAtMax && !req.More
+			if err := s.Store.AppendToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, req.AppendBaseHash, keep, prefixHash); err != nil {
+				return pushMessagesReply{}, err
+			}
+			s.updatePushProbed(caller.ID, req.Key, req.Rev, format, level)
+			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
+		}
+
+		// Multi-page delta: stage delta chunks under negative staging gen so
+		// concurrent readers of active have.gen never see partial delta chunks.
+		stagedGen, err := s.Store.NewAppendCopy(ctx, caller.ID, req.Key, have.gen)
+		if err != nil {
+			return pushMessagesReply{}, err
+		}
+		if len(keep) > 0 {
+			if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, stagedGen, keep); err != nil {
+				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, stagedGen)
+				return pushMessagesReply{}, err
+			}
+		}
+		s.savePushDraft(ctx, draftKey, pushDraft{
+			gen:            stagedGen,
+			page:           0,
+			epoch:          req.Epoch,
+			rev:            req.Rev,
+			lastID:         lastID,
+			format:         format,
+			level:          level,
+			size:           size,
+			prefixHash:     prefixHash,
+			appendBaseGen:  have.gen,
+			appendAfterID:  req.AppendAfterID,
+			appendBaseHash: req.AppendBaseHash,
+			updatedAt:      s.now(),
+		})
+		return pushMessagesReply{OK: true, Gen: stagedGen, Done: false}, nil
+	}
+
+	// Multi-page append-delta continuation (req.Page > 0).
+	draft, ok := s.getPushDraft(ctx, draftKey)
+	if !ok || draft.gen != req.Gen || draft.gen >= 0 || req.Page != draft.page+1 ||
+		draft.epoch != req.Epoch || draft.rev != req.Rev ||
+		draft.appendBaseGen != req.AppendBaseGen || draft.appendAfterID != req.AppendAfterID || draft.appendBaseHash != req.AppendBaseHash {
+		if ok && draft.gen == req.Gen {
+			s.deletePushDraft(draftKey)
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		}
+		return pushMessagesReply{}, ErrFeedChanged
+	}
+	if len(req.Messages) == 0 {
+		s.deletePushDraft(draftKey)
+		s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		return pushMessagesReply{}, ErrFeedChanged
+	}
+	live, _, err := s.Store.liveInEpoch(ctx, caller.ID, req.Key, draft.epoch)
+	if err != nil {
+		return pushMessagesReply{}, err
+	}
+	valid := false
+	if live {
+		valid, err = s.Store.stagedAppendValid(ctx, caller.ID, req.Key, draft.appendBaseGen, draft.appendBaseHash, draft.gen, draft.lastID)
+		if err != nil {
+			return pushMessagesReply{}, err
+		}
+	}
+	if !live || !valid {
+		s.deletePushDraft(draftKey)
+		s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		return pushMessagesReply{}, ErrFeedChanged
+	}
+
+	lastID := draft.lastID
+	size := draft.size
+	prefixHash := draft.prefixHash
+	cutAtMax := false
+	keep := make([]Message, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		if m.ID <= lastID {
+			s.deletePushDraft(draftKey)
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+		}
+		lastID = m.ID
+		m = clampArchiveMessage(m)
+		ms := MessageSize(m)
+		if size += ms; size > maxCopyBytes {
+			cutAtMax = true
+			break
+		}
+		prefixHash = nextPrefixHash(prefixHash, m)
+		keep = append(keep, m)
+	}
+	if len(keep) > 0 {
+		if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, draft.gen, keep); err != nil {
+			s.deletePushDraft(draftKey)
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			return pushMessagesReply{}, err
+		}
+	}
+
+	format := min(draft.format, req.Format)
+	level := minLevelPtr(draft.level, req.StructureLevel)
+
+	done := !req.More || cutAtMax || req.Page == maxCopyPages-1
+	if done {
+		s.deletePushDraft(draftKey)
+		complete := !cutAtMax && !req.More
+		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, draft.appendBaseHash, prefixHash); err != nil {
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			return pushMessagesReply{}, err
+		}
+		s.updatePushProbed(caller.ID, req.Key, draft.rev, format, level)
+		return pushMessagesReply{OK: true, Gen: draft.appendBaseGen, Done: true}, nil
+	}
+
+	draft.page = req.Page
+	draft.lastID = lastID
+	draft.format = format
+	draft.level = level
+	draft.size = size
+	draft.prefixHash = prefixHash
 	draft.updatedAt = s.now()
 	s.savePushDraft(ctx, draftKey, draft)
 	return pushMessagesReply{OK: true, Gen: draft.gen, Done: false}, nil
@@ -910,6 +1141,113 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 	}
 }
 
+func isPushConflict(err error) bool {
+	if errors.Is(err, ErrFeedChanged) {
+		return true
+	}
+	var st *link.StatusError
+	return errors.As(err, &st) && st.Status == http.StatusConflict
+}
+
+func (s *Service) verifyLocalPrefix(ctx context.Context, cand pushCandidate) (matched, alreadyFresh bool, epoch string, rev int64, format int, level *int, err error) {
+	var after int64
+	prefixHash := ""
+	size := 0
+	for page := 0; page < maxCopyPages; page++ {
+		pg, err := s.LocalArchiveMessages(ctx, cand.Key, after, MaxPage)
+		if err != nil {
+			return false, false, "", 0, 0, nil, &pushLocalError{err: err}
+		}
+		if page == 0 {
+			if cand.Rev > pg.Rev {
+				return false, true, "", 0, 0, nil, nil
+			}
+			epoch = pg.Epoch
+			rev = pg.Rev
+			format = pg.Format
+			level = pg.StructureLevel
+		} else {
+			if pg.Epoch != epoch {
+				return false, false, "", 0, 0, nil, ErrFeedChanged
+			}
+			format = min(format, pg.Format)
+			level = minLevelPtr(level, pg.StructureLevel)
+		}
+		if format < 1 || level == nil {
+			return false, false, "", 0, 0, nil, nil
+		}
+		for _, m := range pg.Messages {
+			if m.ID > cand.HaveLastID {
+				return false, false, "", 0, 0, nil, nil
+			}
+			size += MessageSize(m)
+			if size > maxCopyBytes {
+				return false, false, "", 0, 0, nil, nil
+			}
+			prefixHash = nextPrefixHash(prefixHash, m)
+			if m.ID == cand.HaveLastID {
+				if prefixHash == cand.HavePrefixHash {
+					return true, false, epoch, rev, format, level, nil
+				}
+				return false, false, "", 0, 0, nil, nil
+			}
+			after = m.ID
+		}
+		if !pg.More || len(pg.Messages) == 0 {
+			return false, false, "", 0, 0, nil, nil
+		}
+	}
+	return false, false, "", 0, 0, nil, nil
+}
+
+func (s *Service) pushDeltaSession(ctx context.Context, p Peer, cand pushCandidate, epoch string, rev int64, prefixFormat int, prefixLevel *int) (alreadyFresh, fallback bool, err error) {
+	after := cand.HaveLastID
+	var gen int64
+	for page := 0; page < maxCopyPages; page++ {
+		pg, err := s.LocalArchiveMessages(ctx, cand.Key, after, MaxPage)
+		if err != nil {
+			return false, false, &pushLocalError{err: err}
+		}
+		if pg.Epoch != epoch {
+			return false, false, ErrFeedChanged
+		}
+		format := prefixFormat
+		level := prefixLevel
+		if len(pg.Messages) > 0 {
+			format = min(prefixFormat, pg.Format)
+			level = minLevelPtr(prefixLevel, pg.StructureLevel)
+		}
+		req := pushMessagesRequest{
+			Key:            cand.Key,
+			Page:           page,
+			Gen:            gen,
+			Epoch:          epoch,
+			Rev:            rev,
+			Format:         format,
+			StructureLevel: level,
+			Messages:       pg.Messages,
+			More:           pg.More,
+			AppendBaseGen:  cand.HaveGen,
+			AppendAfterID:  cand.HaveLastID,
+			AppendBaseHash: cand.HavePrefixHash,
+		}
+		var rep pushMessagesReply
+		if err := s.Post(ctx, p, "/v1/archive/push/messages", req, &rep); err != nil {
+			if page == 0 && isPushConflict(err) {
+				// Base copy may have changed concurrently; fall back to a full page=0 push.
+				return false, true, nil
+			}
+			return false, false, err
+		}
+		if rep.Done || !pg.More || len(pg.Messages) == 0 {
+			return rep.AlreadyFresh, false, nil
+		}
+		gen = rep.Gen
+		after = pg.Messages[len(pg.Messages)-1].ID
+	}
+	return false, false, nil
+}
+
 func (s *Service) pushOneSession(ctx context.Context, p Peer, cand pushCandidate) (bool, error) {
 	if cand.Rev > 0 {
 		_, localRev, ok, err := s.Store.Lookup(ctx, s.Self.ID, cand.Key)
@@ -923,10 +1261,32 @@ func (s *Service) pushOneSession(ctx context.Context, p Peer, cand pushCandidate
 			return true, nil
 		}
 	}
+	// Rolling-upgrade invariant: Origin ONLY attempts append-delta mode when the
+	// archive explicitly advertised have_prefix_hash in /v1/archive/push/state.
+	// Older archive builds never emit have_prefix_hash and thus always receive
+	// full page=0 pushes starting from id=0, preventing data loss.
+	if cand.HaveGen > 0 && cand.HaveLastID > 0 && cand.HavePrefixHash != "" {
+		matched, alreadyFresh, epoch, rev, prefixFormat, prefixLevel, err := s.verifyLocalPrefix(ctx, cand)
+		if err != nil {
+			return false, err
+		}
+		if alreadyFresh {
+			return true, nil
+		}
+		if matched {
+			af, fallback, err := s.pushDeltaSession(ctx, p, cand, epoch, rev, prefixFormat, prefixLevel)
+			if err != nil {
+				return false, err
+			}
+			if !fallback {
+				return af, nil
+			}
+		}
+	}
 	var after, gen, rev int64
 	var epoch string
 	for page := 0; page < maxCopyPages; page++ {
-		pg, err := s.LocalMessages(ctx, cand.Key, after, MaxPage)
+		pg, err := s.LocalArchiveMessages(ctx, cand.Key, after, MaxPage)
 		if err != nil {
 			return false, &pushLocalError{err: err}
 		}

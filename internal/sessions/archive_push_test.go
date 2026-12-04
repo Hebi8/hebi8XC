@@ -835,7 +835,7 @@ func TestPushArchiveConflictsDraftTTLAndCursorReset(t *testing.T) {
 	}
 	countStaged := func(key string, gen int64) int {
 		var n int
-		if err := arch.Store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE node='d1' AND key=? AND gen=?`, key, gen).Scan(&n); err != nil {
+		if err := arch.Store.db.QueryRow(`SELECT COALESCE(SUM(msg_count), 0) FROM message_chunks WHERE node='d1' AND key=? AND gen=?`, key, gen).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n
@@ -1461,7 +1461,7 @@ func TestPushArchiveEmptyContinuationPageAborts(t *testing.T) {
 
 	// Staged gen rows must be cleaned up AND the committed 2-message rev-1 copy must remain intact!
 	var staged int
-	if err := arch.Store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE node='d1' AND key='claude:trunc' AND gen=?`, r0.Gen).Scan(&staged); err != nil {
+	if err := arch.Store.db.QueryRow(`SELECT COUNT(*) FROM message_chunks WHERE node='d1' AND key='claude:trunc' AND gen=?`, r0.Gen).Scan(&staged); err != nil {
 		t.Fatal(err)
 	}
 	if staged != 0 {
@@ -1501,7 +1501,7 @@ func TestPushArchiveDraftSweepTwoPhaseSafety(t *testing.T) {
 
 	countStaged := func(key string, gen int64) int {
 		var n int
-		if err := arch.Store.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE node='d1' AND key=? AND gen=?`, key, gen).Scan(&n); err != nil {
+		if err := arch.Store.db.QueryRow(`SELECT COALESCE(SUM(msg_count), 0) FROM message_chunks WHERE node='d1' AND key=? AND gen=?`, key, gen).Scan(&n); err != nil {
 			t.Fatal(err)
 		}
 		return n

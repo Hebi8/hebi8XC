@@ -39,73 +39,6 @@ type Store struct {
 	exportMu sync.Mutex
 }
 
-const schema = `
-CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
-
--- rev is the revision of the node's feed at which the row last changed. For
--- this machine's rows it is assigned here; deleted rows stay, as a mark for
--- peers that have not seen the deletion. For other nodes' rows it is theirs,
--- and a deleted session is simply removed.
-CREATE TABLE IF NOT EXISTS sessions (
-  node         TEXT NOT NULL,
-  key          TEXT NOT NULL,
-  rev          INTEGER NOT NULL,
-  deleted      INTEGER NOT NULL DEFAULT 0,
-  print        TEXT NOT NULL DEFAULT '',
-  agent        TEXT NOT NULL DEFAULT '',
-  title        TEXT NOT NULL DEFAULT '',
-  project      TEXT NOT NULL DEFAULT '',
-  project_path TEXT NOT NULL DEFAULT '',
-  branch       TEXT NOT NULL DEFAULT '',
-  model        TEXT NOT NULL DEFAULT '',
-  created_at   INTEGER NOT NULL DEFAULT 0,
-  updated_at   INTEGER NOT NULL DEFAULT 0,
-  messages     INTEGER NOT NULL DEFAULT 0,
-  parent       TEXT NOT NULL DEFAULT '',
-  spawned      INTEGER NOT NULL DEFAULT 0,
-  archived     INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (node, key)
-) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS sessions_rev ON sessions(node, rev);
-CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
-
--- What is known about the feed of another node: which feed it was (epoch),
--- how far it has been read (cursor), and when it was last read to the end.
-CREATE TABLE IF NOT EXISTS nodes (
-  node      TEXT PRIMARY KEY,
-  name      TEXT NOT NULL DEFAULT '',
-  epoch     TEXT NOT NULL DEFAULT '',
-  cursor    INTEGER NOT NULL DEFAULT 0,
-  synced_at INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
-
--- The cached messages of another node's session. gen names the copy in
--- use; a new copy is written under the next gen and replaces the old one
--- only when it is complete.
-CREATE TABLE IF NOT EXISTS content (
-  node       TEXT NOT NULL,
-  key        TEXT NOT NULL,
-  gen        INTEGER NOT NULL,
-  rev        INTEGER NOT NULL,
-  complete   INTEGER NOT NULL,
-  fetched_at INTEGER NOT NULL,
-  PRIMARY KEY (node, key)
-) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS messages (
-  node      TEXT NOT NULL,
-  key       TEXT NOT NULL,
-  gen       INTEGER NOT NULL,
-  id        INTEGER NOT NULL,
-  seq       INTEGER NOT NULL,
-  sidechain TEXT NOT NULL DEFAULT '',
-  role      TEXT NOT NULL DEFAULT '',
-  ts        INTEGER NOT NULL DEFAULT 0,
-  text      TEXT NOT NULL,
-  truncated INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (node, key, gen, id)
-) WITHOUT ROWID;
-`
-
 // OpenStore opens the database at path, creating it for this user only.
 func OpenStore(path string, now func() time.Time) (*Store, error) {
 	// SQLite gives its journal the permissions of the database file.
@@ -127,33 +60,81 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 	// database locked by another.
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, now: now, path: path, searchBusyTimeout: 5 * time.Second}
-	if _, err := db.Exec(schema); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("%s: %w", path, err)
+
+	closeOnErr := func(e error) (*Store, error) {
+		if s.db != nil {
+			s.db.Close()
+		}
+		return nil, e
 	}
-	if err := s.migrateStructure(); err != nil {
-		db.Close()
-		return nil, err
+
+	var tableCount int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table'`).Scan(&tableCount); err != nil {
+		return closeOnErr(fmt.Errorf("%s: %w", path, err))
 	}
-	if err := s.migrateExport(); err != nil {
-		db.Close()
-		return nil, err
+
+	if tableCount == 0 {
+		// Brand-new store: initialize directly at Schema 3 in WAL mode inside
+		// a single atomic transaction so a crash cannot leave partial tables.
+		if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`); err != nil {
+			return closeOnErr(fmt.Errorf("%s: %w", path, err))
+		}
+		tx, err := db.Begin()
+		if err != nil {
+			return closeOnErr(fmt.Errorf("%s: %w", path, err))
+		}
+		if _, err := tx.Exec(schemaV3Tables + archiveSchema +
+			`CREATE INDEX IF NOT EXISTS session_state_pending_forget ON session_state(node, key) WHERE pending_forget = 1;` +
+			copyStructureSchema + archiveTriggers +
+			`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', '3'), ('archive_schema', '3');`); err != nil {
+			tx.Rollback()
+			return closeOnErr(fmt.Errorf("%s: %w", path, err))
+		}
+		if err := tx.Commit(); err != nil {
+			return closeOnErr(fmt.Errorf("%s: %w", path, err))
+		}
+	} else {
+		var version string
+		if hasMeta, err := sqliteHasTable(db, "meta"); err != nil {
+			return closeOnErr(fmt.Errorf("%s: %w", path, err))
+		} else if hasMeta {
+			err = db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&version)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return closeOnErr(fmt.Errorf("%s: %w", path, err))
+			}
+		}
+		switch version {
+		case "3":
+			if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`); err != nil {
+				return closeOnErr(fmt.Errorf("%s: %w", path, err))
+			}
+			if _, err := db.Exec(schemaV3Tables + copyStructureSchema); err != nil {
+				return closeOnErr(fmt.Errorf("%s: %w", path, err))
+			}
+			if err := s.migrateArchive(); err != nil {
+				return closeOnErr(err)
+			}
+		case "", "1", "2":
+			if version == "" {
+				if err := s.migrateStructure(); err != nil {
+					return closeOnErr(err)
+				}
+			}
+			if version == "" || version == "1" {
+				if err := s.migrateExport(); err != nil {
+					return closeOnErr(err)
+				}
+			}
+			if err := s.migrateV3(); err != nil {
+				return closeOnErr(err)
+			}
+		default:
+			return closeOnErr(fmt.Errorf("unsupported sessions schema %q", version))
+		}
 	}
-	if err := s.migrateSearch(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if _, err := db.Exec(copyStructureSchema); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if err := s.migrateArchive(); err != nil {
-		db.Close()
-		return nil, err
-	}
+
 	if _, err := s.Epoch(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return closeOnErr(fmt.Errorf("%s: %w", path, err))
 	}
 	return s, nil
 }
@@ -299,10 +280,11 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 			return 0, err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			for _, table := range []string{"content", "messages"} {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, self, sess.Key); err != nil {
-					return 0, err
-				}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, self, sess.Key); err != nil {
+				return 0, err
+			}
+			if err := deleteCopyAllGensInTx(ctx, tx, self, sess.Key); err != nil {
+				return 0, err
 			}
 		}
 	}
@@ -573,20 +555,14 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 						}
 					}
 				}
-				// Remove any orphaned messages belonging to copies that do not exist.
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM messages WHERE node = ?
-					  AND NOT EXISTS (SELECT 1 FROM content c WHERE c.node = messages.node AND c.key = messages.key AND c.gen = messages.gen)`, node); err != nil {
+				// Remove any orphaned chunk data belonging to copies that do not exist.
+				if err := deleteNodeOrphanedCopiesInTx(ctx, tx, node); err != nil {
 					return err
 				}
 			}
 		} else {
-			for _, table := range []string{"sessions", "content", "messages"} {
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM `+table+` WHERE node = ?
-					  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)`, node, node); err != nil {
-					return err
-				}
+			if err := deleteNodeNonGoneCopiesInTx(ctx, tx, node); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM session_state WHERE node = ? AND gone = 0 AND purged = 0 AND pending_forget = 0`, node); err != nil {
@@ -605,10 +581,11 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		}
 
 		if c.Deleted && c.Purged {
-			for _, table := range []string{"content", "messages"} {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, node, c.Key); err != nil {
-					return err
-				}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, node, c.Key); err != nil {
+				return err
+			}
+			if err := deleteCopyAllGensInTx(ctx, tx, node, c.Key); err != nil {
+				return err
 			}
 			if archive {
 				ar, err := nextSeq()
@@ -747,10 +724,13 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 			if isGone {
 				continue
 			}
-			for _, table := range []string{"sessions", "content", "messages"} {
+			for _, table := range []string{"sessions", "content"} {
 				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, node, c.Key); err != nil {
 					return err
 				}
+			}
+			if err := deleteCopyAllGensInTx(ctx, tx, node, c.Key); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0 AND pending_forget = 0`, node, c.Key); err != nil {
 				return err
@@ -1052,6 +1032,9 @@ type Cached struct {
 	Epoch          string // origin feed epoch the copy was made from, if recorded
 	Complete       bool   // false if the copy stops before the end of the session
 	FetchedAt      time.Time
+	LastID         int64
+	MsgCount       int64
+	PrefixHash     string
 	gen            int64
 }
 
@@ -1059,12 +1042,12 @@ type Cached struct {
 func (s *Store) Cached(ctx context.Context, node, key string) (c Cached, ok bool, err error) {
 	var fetched int64
 	err = s.db.QueryRowContext(ctx, `
-		SELECT c.gen, c.rev, c.complete, c.fetched_at, c.format, cs.level, COALESCE(ss.copy_epoch, '')
+		SELECT c.gen, c.rev, c.complete, c.fetched_at, c.format, c.last_id, c.msg_count, c.prefix_hash, cs.level, COALESCE(ss.copy_epoch, '')
 		FROM content c
 		LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev
 		LEFT JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
 		WHERE c.node=? AND c.key=?`,
-		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.StructureLevel, &c.Epoch)
+		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.LastID, &c.MsgCount, &c.PrefixHash, &c.StructureLevel, &c.Epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cached{}, false, nil
 	}
@@ -1087,7 +1070,7 @@ func (s *Store) NewCopy(ctx context.Context, node, key string) (gen int64, err e
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ? AND gen <> ?`, node, key, inUse); err != nil {
+	if err := deleteCopyOtherGensInTx(ctx, tx, node, key, inUse); err != nil {
 		return 0, err
 	}
 	return inUse + 1, tx.Commit()
@@ -1095,20 +1078,16 @@ func (s *Store) NewCopy(ctx context.Context, node, key string) (gen int64, err e
 
 // AddToCopy appends messages to a copy.
 func (s *Store) AddToCopy(ctx context.Context, node, key string, gen int64, msgs []Message) error {
+	if len(msgs) == 0 {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	for _, m := range msgs {
-		calls, _ := json.Marshal(m.Calls)
-		usage, _ := json.Marshal(m.Usage)
-		if _, err := tx.ExecContext(ctx, `
-			INSERT OR REPLACE INTO messages(node, key, gen, id, seq, sidechain, role, ts, text, truncated, kind, thinking, calls, usage, model, calls_dropped)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			node, key, gen, m.ID, m.Seq, m.Sidechain, m.Role, m.Time, m.Text, m.Truncated, m.Kind, m.Thinking, string(calls), string(usage), m.Model, m.CallsDropped); err != nil {
-			return err
-		}
+	if err := addToCopyInTx(ctx, tx, node, key, gen, msgs); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1122,10 +1101,10 @@ var ErrFeedChanged = errors.New("the node's session feed changed meanwhile")
 // another one by now, or the session is gone from it, the copy describes
 // something that no longer exists and ErrFeedChanged is returned instead.
 func (s *Store) UseCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int) error {
-	return s.useCopy(ctx, node, key, epoch, gen, rev, complete, format, level, -1, false)
+	return s.useCopy(ctx, node, key, epoch, gen, rev, complete, format, level, "", false)
 }
 
-func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int, copyBytes int64, allowArchive bool) error {
+func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int, prefixHash string, allowArchive bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1163,16 +1142,21 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 		return ErrFeedChanged
 	}
 	now := s.now().UnixMilli()
-	if copyBytes < 0 {
-		if copyBytes, err = estimateCopyBytes(ctx, tx, node, key, gen); err != nil {
-			return err
-		}
+	lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, node, key, gen, prefixHash)
+	if err != nil {
+		return err
+	}
+	copyBytes, err := estimateCopyBytes(ctx, tx, node, key, gen)
+	if err != nil {
+		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO content(node, key, gen, rev, complete, fetched_at, format) VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node, key) DO UPDATE SET gen = excluded.gen, rev = excluded.rev,
-		  complete = excluded.complete, fetched_at = excluded.fetched_at, format=excluded.format`,
-		node, key, gen, rev, complete, now, format); err != nil {
+		  complete = excluded.complete, fetched_at = excluded.fetched_at, format = excluded.format,
+		  last_id = excluded.last_id, msg_count = excluded.msg_count, prefix_hash = excluded.prefix_hash`,
+		node, key, gen, rev, complete, now, format, lastID, msgCount, prefixHash); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, gen, rev, level); err != nil {
@@ -1191,7 +1175,7 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ? AND gen <> ?`, node, key, gen); err != nil {
+	if err := deleteCopyOtherGensInTx(ctx, tx, node, key, gen); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1199,54 +1183,26 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 
 // DropCopy removes a copy that will not be used.
 func (s *Store) DropCopy(ctx context.Context, node, key string, gen int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ? AND gen = ?`, node, key, gen)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := deleteCopyGenInTx(ctx, tx, node, key, gen); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // CachedMessages returns messages of the copy in use with an ID above
 // after, in order: at most limit, and no more than fit into budget bytes,
 // but always one. more says whether the copy goes on.
 func (s *Store) CachedMessages(ctx context.Context, node, key string, c Cached, after int64, limit, budget int) ([]Message, bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, seq, sidechain, role, ts, text, truncated, kind, thinking, calls, usage, model, calls_dropped FROM messages
-		WHERE node = ? AND key = ? AND gen = ? AND id > ? ORDER BY id LIMIT ?`, node, key, c.gen, after, limit+1)
-	if err != nil {
-		return nil, false, err
-	}
-	out, more, err := scanMessages(rows, limit, budget)
+	out, more, err := readChunkMessages(ctx, s.db, node, key, c.gen, after, limit, budget)
 	if err != nil {
 		return nil, false, err
 	}
 	s.touchCopyMeta(ctx, node, key)
-	return out, more, nil
-}
-
-func scanMessages(rows *sql.Rows, limit, budget int) ([]Message, bool, error) {
-	defer rows.Close()
-	var out []Message
-	size := 0
-	more := false
-	for rows.Next() {
-		var m Message
-		var calls, usage string
-		if err := rows.Scan(&m.ID, &m.Seq, &m.Sidechain, &m.Role, &m.Time, &m.Text, &m.Truncated, &m.Kind, &m.Thinking, &calls, &usage, &m.Model, &m.CallsDropped); err != nil {
-			return nil, false, err
-		}
-		if err := json.Unmarshal([]byte(calls), &m.Calls); err != nil {
-			return nil, false, err
-		}
-		if err := json.Unmarshal([]byte(usage), &m.Usage); err != nil {
-			return nil, false, err
-		}
-		size += MessageSize(m)
-		if len(out) == limit || (size > budget && len(out) > 0) {
-			more = true
-			break
-		}
-		out = append(out, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, err
-	}
 	return out, more, nil
 }
 
@@ -1297,7 +1253,7 @@ func (s *Store) migrateExport() error {
 	if err := tx.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&version); err != nil {
 		return err
 	}
-	if version == "2" {
+	if version == "2" || version == "3" {
 		return nil
 	}
 	if version != "1" {

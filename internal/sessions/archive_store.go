@@ -12,11 +12,9 @@ import (
 	"time"
 )
 
-// Additive tables for Stage 1 archive mirroring, retention (gone), explicit
-// forget (purged), light-node LRU copy eviction, direct-epoch tracking,
-// retryable forget delivery, and archive relay cursors.
-// meta.schema stays "2" and no existing table columns change so older builds
-// can still open sessions.db cleanly on rollback.
+// Tables for archive mirroring, retention (gone), explicit forget (purged),
+// light-node LRU copy eviction, direct-epoch tracking, retryable forget
+// delivery, and archive relay cursors.
 const archiveSchema = `
 CREATE TABLE IF NOT EXISTS copy_meta (
   node         TEXT NOT NULL,
@@ -278,13 +276,13 @@ func (s *Store) migrateArchive() error {
 		  copy_epoch = CASE WHEN session_state.copy_epoch = '' THEN excluded.copy_epoch ELSE session_state.copy_epoch END`); err != nil {
 		return err
 	}
-	// Backfill copy_meta for any copies created or updated by an earlier or rolled-back build.
+	// Backfill copy_meta for any copies whose copy_meta row was invalidated or absent.
 	if _, err := tx.Exec(`
 		INSERT OR IGNORE INTO copy_meta(node, key, bytes, last_read_at)
 		SELECT c.node, c.key,
-		  COALESCE((SELECT SUM(length(CAST(m.text AS blob)) + length(CAST(m.thinking AS blob)) +
-		                       length(CAST(m.calls AS blob)) + length(CAST(m.usage AS blob)) + 64)
-		            FROM messages m WHERE m.node=c.node AND m.key=c.key AND m.gen=c.gen), 0),
+		  COALESCE((SELECT SUM(length(mc.data) + 64) FROM message_chunks mc WHERE mc.node=c.node AND mc.key=c.key AND mc.gen=c.gen), 0)
+		  + COALESCE((SELECT SUM(ci.gram_count * 2 + 64) FROM chunk_index ci WHERE ci.node=c.node AND ci.key=c.key AND ci.gen=c.gen), 0)
+		  + COALESCE((SELECT COUNT(*) * 80 FROM search_files sf WHERE sf.node=c.node AND sf.key=c.key AND sf.gen=c.gen), 0),
 		  c.fetched_at
 		FROM content c
 		WHERE NOT EXISTS (SELECT 1 FROM copy_meta cm WHERE cm.node=c.node AND cm.key=c.key)`); err != nil {
@@ -521,10 +519,13 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 		}
 
 		if c.Deleted && c.Purged {
-			for _, table := range []string{"sessions", "content", "messages"} {
+			for _, table := range []string{"sessions", "content"} {
 				if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, c.Node, c.Key); err != nil {
 					return err
 				}
+			}
+			if err := deleteCopyAllGensInTx(ctx, tx, c.Node, c.Key); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
@@ -565,13 +566,8 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			// Archive synced with origin more recently than this node's last
 			// direct contact: adopt the rebuilt origin epoch while keeping any
 			// retained gone=1 sessions from the superseded epoch.
-			for _, table := range []string{"sessions", "content", "messages"} {
-				if _, err := tx.ExecContext(ctx, `
-					DELETE FROM `+table+` WHERE node = ?
-					  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)`,
-					c.Node, c.Node); err != nil {
-					return err
-				}
+			if err := deleteNodeNonGoneCopiesInTx(ctx, tx, c.Node); err != nil {
+				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
 				DELETE FROM session_state WHERE node = ? AND gone = 0 AND purged = 0 AND pending_forget = 0`,
@@ -611,10 +607,13 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			// Never let a different-epoch archive entry touch a directly
 			// observed feed, and never delete if already gone or newer locally.
 			if epochMatchesDirect && !isGone && haveRow && (c.NodeEpoch == "" || rowEpoch == "" || c.NodeEpoch == rowEpoch) && haveRev <= c.Rev {
-				for _, table := range []string{"sessions", "content", "messages"} {
+				for _, table := range []string{"sessions", "content"} {
 					if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, c.Node, c.Key); err != nil {
 						return err
 					}
+				}
+				if err := deleteCopyAllGensInTx(ctx, tx, c.Node, c.Key); err != nil {
+					return err
 				}
 				if _, err := tx.ExecContext(ctx, `DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0 AND pending_forget = 0`, c.Node, c.Key); err != nil {
 					return err
@@ -770,10 +769,13 @@ func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self string, c
 // cached copies, emits a tombstone at next local rev in sessions, and marks
 // session_state.purged=1 so SetLocal never re-imports key.
 func purgeLocalInTx(ctx context.Context, tx *sql.Tx, self, key string) error {
-	for _, table := range []string{"archived_self", "content", "messages"} {
+	for _, table := range []string{"archived_self", "content"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, self, key); err != nil {
 			return err
 		}
+	}
+	if err := deleteCopyAllGensInTx(ctx, tx, self, key); err != nil {
+		return err
 	}
 	var selfEpoch string
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'feed_epoch'), (SELECT v FROM meta WHERE k = 'epoch'), '')`).Scan(&selfEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -874,10 +876,11 @@ func (s *Store) forget(ctx context.Context, self, node, key string, archive, per
 		return tx.Commit()
 	}
 
-	for _, table := range []string{"content", "messages"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, node, key); err != nil {
-			return err
-		}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, node, key); err != nil {
+		return err
+	}
+	if err := deleteCopyAllGensInTx(ctx, tx, node, key); err != nil {
+		return err
 	}
 	var nodeEpoch string
 	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM nodes WHERE node = ?`, node).Scan(&nodeEpoch); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1063,7 +1066,7 @@ func (s *Store) EvictOneCopy(ctx context.Context, node, key string) (freed int64
 	if _, err := tx.ExecContext(ctx, `DELETE FROM content WHERE node = ? AND key = ?`, node, key); err != nil {
 		return 0, false, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE node = ? AND key = ?`, node, key); err != nil {
+	if err := deleteCopyAllGensInTx(ctx, tx, node, key); err != nil {
 		return 0, false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1206,12 +1209,7 @@ func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after
 		return messagesPage{}, err
 	}
 
-	rows, err := tx.QueryContext(ctx, `SELECT id, seq, sidechain, role, ts, text, truncated, kind, thinking, calls, usage, model, calls_dropped FROM messages
-		WHERE node = ? AND key = ? AND gen = ? AND id > ? ORDER BY id LIMIT ?`, node, key, gen, after, limit+1)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	msgs, more, err := scanMessages(rows, limit, budget)
+	msgs, more, err := readChunkMessages(ctx, tx, node, key, gen, after, limit, budget)
 	if err != nil {
 		return messagesPage{}, err
 	}
@@ -1446,9 +1444,10 @@ func (s *Store) touchCopyMeta(ctx context.Context, node, key string) {
 func estimateCopyBytes(ctx context.Context, tx *sql.Tx, node, key string, gen int64) (int64, error) {
 	var n int64
 	err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(length(CAST(text AS blob)) + length(CAST(thinking AS blob)) +
-		                    length(CAST(calls AS blob)) + length(CAST(usage AS blob)) + 64), 0)
-		FROM messages WHERE node = ? AND key = ? AND gen = ?`, node, key, gen).Scan(&n)
+		SELECT COALESCE((SELECT SUM(length(data) + 64) FROM message_chunks WHERE node = ? AND key = ? AND gen = ?), 0)
+		     + COALESCE((SELECT SUM(gram_count * 2 + 64) FROM chunk_index WHERE node = ? AND key = ? AND gen = ?), 0)
+		     + COALESCE((SELECT COUNT(*) * 80 FROM search_files WHERE node = ? AND key = ? AND gen = ?), 0)`,
+		node, key, gen, node, key, gen, node, key, gen).Scan(&n)
 	return n, err
 }
 
@@ -1466,6 +1465,10 @@ type pushCandidateRow struct {
 	CopyEpoch      string
 	NodeEpoch      string
 	HasCopy        bool
+	Gen            int64
+	Complete       bool
+	LastID         int64
+	PrefixHash     string
 	CopyRev        int64
 	Format         int
 	StructureLevel *int
@@ -1496,6 +1499,10 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (
 		       COALESCE(ss.copy_epoch, ''),
 		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')),
 		       CASE WHEN c.node IS NOT NULL THEN 1 ELSE 0 END,
+		       COALESCE(c.gen, 0),
+		       COALESCE(c.complete, 0),
+		       COALESCE(c.last_id, 0),
+		       COALESCE(c.prefix_hash, ''),
 		       COALESCE(c.rev, 0),
 		       COALESCE(c.format, 0),
 		       cs.level
@@ -1528,7 +1535,8 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (
 	defer qrows.Close()
 	for qrows.Next() {
 		var r pushCandidateRow
-		if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+		if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy,
+			&r.Gen, &r.Complete, &r.LastID, &r.PrefixHash, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
 			return Feed{}, nil, err
 		}
 		rows = append(rows, r)
@@ -1561,19 +1569,46 @@ func (s *Store) liveInEpoch(ctx context.Context, node, key, epoch string) (live 
 	return true, msgCount, nil
 }
 
+func liveInEpochTx(ctx context.Context, tx *sql.Tx, node, key, epoch string) (bool, error) {
+	var listed int
+	err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM sessions s
+		JOIN nodes n ON n.node = s.node
+		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		WHERE s.node = ? AND s.key = ? AND s.deleted = 0
+		  AND COALESCE(ss.purged, 0) = 0
+		  AND COALESCE(ss.gone, 0) = 0
+		  AND COALESCE(NULLIF(ss.node_epoch, ''), n.epoch) = ?`,
+		node, key, epoch).Scan(&listed)
+	return listed > 0, err
+}
+
 // hasCopyMessages reports whether generation gen of (node, key) currently
-// holds at least one message row.
+// holds at least one message chunk.
 func (s *Store) hasCopyMessages(ctx context.Context, node, key string, gen int64) (bool, error) {
 	var exists bool
 	err := s.db.QueryRowContext(ctx, `
-		SELECT EXISTS(SELECT 1 FROM messages WHERE node = ? AND key = ? AND gen = ?)`,
+		SELECT EXISTS(SELECT 1 FROM message_chunks WHERE node = ? AND key = ? AND gen = ?)`,
 		node, key, gen).Scan(&exists)
 	return exists, err
 }
 
+// copyRawBytes returns the exact sum of MessageSize(m) across all stored
+// messages in generation gen of (node, key). Because encodeChunk marshals a
+// JSON array [m1,m2,...], each non-empty chunk's raw_bytes equals
+// (SUM(MessageSize(m_i))) + 1.
+func (s *Store) copyRawBytes(ctx context.Context, node, key string, gen int64) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(raw_bytes - 1), 0) FROM message_chunks
+		WHERE node = ? AND key = ? AND gen = ? AND msg_count > 0`,
+		node, key, gen).Scan(&n)
+	return n, err
+}
+
 // stagedCopyValid reports whether the committed generation for (node, key) is
-// still gen-1 and the previously written message lastID for staged generation
-// gen is still intact.
+// still gen-1 and the previously written chunk ending at lastID for staged
+// generation gen is still intact.
 func (s *Store) stagedCopyValid(ctx context.Context, node, key string, gen, lastID int64) (bool, error) {
 	var inUse int64
 	err := s.db.QueryRowContext(ctx, `SELECT gen FROM content WHERE node = ? AND key = ?`, node, key).Scan(&inUse)
@@ -1586,7 +1621,7 @@ func (s *Store) stagedCopyValid(ctx context.Context, node, key string, gen, last
 	if lastID > 0 {
 		var exists bool
 		err = s.db.QueryRowContext(ctx, `
-			SELECT EXISTS(SELECT 1 FROM messages WHERE node = ? AND key = ? AND gen = ? AND id = ?)`,
+			SELECT EXISTS(SELECT 1 FROM message_chunks WHERE node = ? AND key = ? AND gen = ? AND last_id = ?)`,
 			node, key, gen, lastID).Scan(&exists)
 		if err != nil || !exists {
 			return false, err
@@ -1595,13 +1630,313 @@ func (s *Store) stagedCopyValid(ctx context.Context, node, key string, gen, last
 	return true, nil
 }
 
-// DropStagedCopy deletes staged messages for gen only if gen is not the active
-// generation in content.
+// NewAppendCopy removes any leftover negative staging generations for (node, key)
+// and returns the negative staging generation for appending to baseGen.
+func (s *Store) NewAppendCopy(ctx context.Context, node, key string, baseGen int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen < 0)`,
+		node, key); err != nil {
+		return 0, err
+	}
+	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen < 0`, node, key); err != nil {
+			return 0, err
+		}
+	}
+	return -baseGen, tx.Commit()
+}
+
+// stagedAppendValid reports whether content still holds (baseGen, baseHash) and
+// the staged negative generation still ends at lastID.
+func (s *Store) stagedAppendValid(ctx context.Context, node, key string, baseGen int64, baseHash string, stagedGen, lastID int64) (bool, error) {
+	var inUse int64
+	var curHash string
+	err := s.db.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&inUse, &curHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if inUse != baseGen || curHash != baseHash {
+		return false, nil
+	}
+	var exists bool
+	err = s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM message_chunks WHERE node = ? AND key = ? AND gen = ? AND last_id = ?)`,
+		node, key, stagedGen, lastID).Scan(&exists)
+	return exists, err
+}
+
+// BumpCopyRev updates a copy's revision after a metadata-only revision bump
+// with zero chunk writes, verifying baseGen and baseHash atomically.
+func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGen, rev int64, format int, level *int, baseHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return ErrFeedChanged
+	}
+	var curGen int64
+	var curHash string
+	err = tx.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&curGen, &curHash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
+		return ErrFeedChanged
+	}
+	if err != nil {
+		return err
+	}
+	var oldBytes, oldReadAt int64
+	err = tx.QueryRowContext(ctx, `SELECT bytes, last_read_at FROM copy_meta WHERE node = ? AND key = ?`, node, key).Scan(&oldBytes, &oldReadAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		if oldBytes, err = estimateCopyBytes(ctx, tx, node, key, baseGen); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	now := s.now().UnixMilli()
+	if oldReadAt == 0 {
+		oldReadAt = now
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE content SET rev = ?, fetched_at = ?, format = ?
+		WHERE node = ? AND key = ? AND gen = ? AND prefix_hash = ?`,
+		rev, now, format, node, key, baseGen, baseHash); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
+		node, key, oldBytes, oldReadAt); err != nil {
+		return err
+	}
+	if epoch != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
+			VALUES (?, ?, 0, 0, 0, ?, ?)
+			ON CONFLICT(node, key) DO UPDATE SET copy_epoch = excluded.copy_epoch`,
+			node, key, epoch, epoch); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// AppendToCopy atomically appends a single-page delta to baseGen (coalescing a
+// small tail chunk when eligible) without rewriting earlier immutable chunks.
+func (s *Store) AppendToCopy(ctx context.Context, node, key, epoch string, baseGen, rev int64, complete bool, format int, level *int, baseHash string, msgs []Message, newPrefixHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return ErrFeedChanged
+	}
+	var curGen int64
+	var curHash string
+	err = tx.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&curGen, &curHash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
+		return ErrFeedChanged
+	}
+	if err != nil {
+		return err
+	}
+	if err := addToCopyInTx(ctx, tx, node, key, baseGen, msgs); err != nil {
+		return err
+	}
+	lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, node, key, baseGen, newPrefixHash)
+	if err != nil {
+		return err
+	}
+	copyBytes, err := estimateCopyBytes(ctx, tx, node, key, baseGen)
+	if err != nil {
+		return err
+	}
+	now := s.now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?
+		WHERE node = ? AND key = ? AND gen = ?`,
+		rev, complete, now, format, lastID, msgCount, prefixHash, node, key, baseGen); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
+		node, key, copyBytes, now); err != nil {
+		return err
+	}
+	if epoch != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
+			VALUES (?, ?, 0, 0, 0, ?, ?)
+			ON CONFLICT(node, key) DO UPDATE SET copy_epoch = excluded.copy_epoch`,
+			node, key, epoch, epoch); err != nil {
+			return err
+		}
+	}
+	if err := deleteCopyOtherGensInTx(ctx, tx, node, key, baseGen); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CommitAppendCopy atomically moves chunks staged under negative stagedGen into
+// active baseGen (coalescing the boundary chunk if the tail of baseGen is small)
+// and updates content/copy_structure/copy_meta in one transaction.
+func (s *Store) CommitAppendCopy(ctx context.Context, node, key, epoch string, baseGen, stagedGen, rev int64, complete bool, format int, level *int, baseHash, newPrefixHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
+	if err != nil {
+		return err
+	}
+	if !live {
+		return ErrFeedChanged
+	}
+	var curGen int64
+	var curHash string
+	err = tx.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&curGen, &curHash)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
+		return ErrFeedChanged
+	}
+	if err != nil {
+		return err
+	}
+
+	// Boundary coalescing: if baseGen's tail chunk is small (< 16 msgs and < 48 KiB),
+	// merge it with stagedGen's head chunk before adopting the rest of stagedGen.
+	var tailID int64
+	var tailCount, tailRaw, tailCodec int
+	var tailData []byte
+	tailErr := tx.QueryRowContext(ctx, `
+		SELECT chunk_id, msg_count, raw_bytes, codec, data
+		FROM message_chunks WHERE node = ? AND key = ? AND gen = ?
+		ORDER BY first_id DESC LIMIT 1`, node, key, baseGen).Scan(&tailID, &tailCount, &tailRaw, &tailCodec, &tailData)
+	if tailErr != nil && !errors.Is(tailErr, sql.ErrNoRows) {
+		return tailErr
+	}
+	if tailErr == nil && tailCount < coalesceChunkMsgs && tailRaw < coalesceChunkRawBytes {
+		var headID int64
+		var headCodec int
+		var headData []byte
+		headErr := tx.QueryRowContext(ctx, `
+			SELECT chunk_id, codec, data
+			FROM message_chunks WHERE node = ? AND key = ? AND gen = ?
+			ORDER BY first_id ASC LIMIT 1`, node, key, stagedGen).Scan(&headID, &headCodec, &headData)
+		if headErr != nil && !errors.Is(headErr, sql.ErrNoRows) {
+			return headErr
+		}
+		if headErr == nil {
+			tailMsgs, err := decodeChunk(tailCodec, tailData)
+			if err != nil {
+				return err
+			}
+			headMsgs, err := decodeChunk(headCodec, headData)
+			if err != nil {
+				return err
+			}
+			if err := deleteChunkByIDInTx(ctx, tx, tailID); err != nil {
+				return err
+			}
+			if err := deleteChunkByIDInTx(ctx, tx, headID); err != nil {
+				return err
+			}
+			combined := make([]Message, 0, len(tailMsgs)+len(headMsgs))
+			combined = append(combined, tailMsgs...)
+			combined = append(combined, headMsgs...)
+			for _, chunk := range splitMessageChunks(combined) {
+				if _, err := insertChunkInTx(ctx, tx, node, key, baseGen, chunk); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// Atomically move all remaining staged chunks into baseGen.
+	for _, table := range []string{"message_chunks", "chunk_index", "search_files"} {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET gen = ? WHERE node = ? AND key = ? AND gen = ?`,
+			baseGen, node, key, stagedGen); err != nil {
+			return err
+		}
+	}
+
+	lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, node, key, baseGen, newPrefixHash)
+	if err != nil {
+		return err
+	}
+	copyBytes, err := estimateCopyBytes(ctx, tx, node, key, baseGen)
+	if err != nil {
+		return err
+	}
+	now := s.now().UnixMilli()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?
+		WHERE node = ? AND key = ? AND gen = ?`,
+		rev, complete, now, format, lastID, msgCount, prefixHash, node, key, baseGen); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
+		node, key, copyBytes, now); err != nil {
+		return err
+	}
+	if epoch != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
+			VALUES (?, ?, 0, 0, 0, ?, ?)
+			ON CONFLICT(node, key) DO UPDATE SET copy_epoch = excluded.copy_epoch`,
+			node, key, epoch, epoch); err != nil {
+			return err
+		}
+	}
+	if err := deleteCopyOtherGensInTx(ctx, tx, node, key, baseGen); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DropStagedCopy deletes staged chunks/indexes for gen only if gen is not the
+// active generation in content.
 func (s *Store) DropStagedCopy(ctx context.Context, node, key string, gen int64) error {
-	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM messages
-		WHERE node = ? AND key = ? AND gen = ?
-		  AND NOT EXISTS (SELECT 1 FROM content c WHERE c.node = messages.node AND c.key = messages.key AND c.gen = messages.gen)`,
-		node, key, gen)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var active bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM content WHERE node = ? AND key = ? AND gen = ?)`,
+		node, key, gen).Scan(&active); err != nil {
+		return err
+	}
+	if active {
+		return nil
+	}
+	if err := deleteCopyGenInTx(ctx, tx, node, key, gen); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

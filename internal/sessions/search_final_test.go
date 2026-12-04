@@ -3,7 +3,6 @@ package sessions
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -88,33 +87,43 @@ func TestBusySearchStillReportsCopies(t *testing.T) {
 	desk.src.put("codex:example", "Example", 1000, "text")
 	net.sync()
 	laptop.readAll("desk", "codex:example", 50)
-	writer, e := sql.Open("sqlite", laptop.Store.path)
-	if e != nil {
-		t.Fatal(e)
+	lockExclusive := func() {
+		t.Helper()
+		// In WAL mode plain BEGIN EXCLUSIVE allows concurrent readers; acquiring
+		// PRAGMA locking_mode=EXCLUSIVE on the store's own connection with a write
+		// transaction deterministically blocks the separate read-only search
+		// connection with SQLITE_BUSY.
+		if _, e := laptop.Store.db.Exec("PRAGMA locking_mode=EXCLUSIVE"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := laptop.Store.db.Exec("BEGIN EXCLUSIVE"); e != nil {
+			t.Fatal(e)
+		}
+		if _, e := laptop.Store.db.Exec("UPDATE meta SET v=v WHERE k='schema'"); e != nil {
+			t.Fatal(e)
+		}
 	}
-	defer writer.Close()
-	writer.SetMaxOpenConns(1)
-	if _, e = writer.Exec("BEGIN EXCLUSIVE"); e != nil {
-		t.Fatal(e)
+	unlockExclusive := func() {
+		t.Helper()
+		_, _ = laptop.Store.db.Exec("ROLLBACK")
+		_, _ = laptop.Store.db.Exec("PRAGMA locking_mode=NORMAL")
+		_, _ = laptop.Store.db.Exec("SELECT 1 FROM meta LIMIT 1")
 	}
-	defer writer.Exec("ROLLBACK")
+	lockExclusive()
+	defer unlockExclusive()
 	laptop.Store.searchBusyTimeout = time.Millisecond
 	r, held, e := laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"text"}, Limit: 50})
 	if e != nil || !held || !r.Partial || !strings.Contains(r.Note, "waited for a writer") || strings.Contains(r.Note, "database is locked") {
 		raw, _ := json.Marshal(r)
 		t.Fatal(held, e, string(raw))
 	}
-	if _, e = writer.Exec("ROLLBACK"); e != nil {
-		t.Fatal(e)
-	}
+	unlockExclusive()
 	peers := laptop.Peers
 	calls := 0
 	laptop.Peers = func() []Peer {
 		calls++
 		if calls == 2 {
-			if _, e := writer.Exec("BEGIN EXCLUSIVE"); e != nil {
-				t.Fatal(e)
-			}
+			lockExclusive()
 		}
 		return peers()
 	}

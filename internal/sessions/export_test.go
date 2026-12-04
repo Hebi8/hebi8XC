@@ -569,7 +569,7 @@ func TestExportSchemaMigrationOnce(t *testing.T) {
  ALTER TABLE sessions DROP COLUMN tokens; ALTER TABLE sessions DROP COLUMN files; ALTER TABLE sessions DROP COLUMN structure;
  UPDATE meta SET v='1' WHERE k='schema'`)
 	f.restart()
-	if f.number(`SELECT v FROM meta WHERE k='schema'`) != 2 {
+	if f.number(`SELECT v FROM meta WHERE k='schema'`) != 3 {
 		t.Fatal("migration did not advance schema")
 	}
 	if f.number(`SELECT count(*) FROM nodes WHERE node='remote' AND epoch='peer-epoch' AND cursor=0 AND synced_at=1000`) != 1 {

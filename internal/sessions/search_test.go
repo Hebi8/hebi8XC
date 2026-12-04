@@ -83,37 +83,36 @@ func TestSearchCopyFormatsAndMaintenance(t *testing.T) {
 	if e != nil || len(r.Hits) != 0 || !r.Nodes[0].Partial {
 		t.Fatal(r, e)
 	}
-	// An old writer replacing or deleting content must update the new indexes.
-	if _, e := laptop.Store.db.Exec(`UPDATE messages SET text='replacement' WHERE key='codex:plain'`); e != nil {
+	// Replacing or evicting a copy updates chunk_index and message_chunks cleanly.
+	gen, e := laptop.Store.NewCopy(ctx, desk.Self.ID, "codex:plain")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := laptop.Store.AddToCopy(ctx, desk.Self.ID, "codex:plain", gen, []Message{{ID: 1, Seq: 1, Role: "user", Time: 1000, Text: "replacement"}}); e != nil {
+		t.Fatal(e)
+	}
+	feed, _ := laptop.Store.Feed(ctx, desk.Self.ID)
+	if e := laptop.Store.UseCopy(ctx, desk.Self.ID, "codex:plain", feed.Epoch, gen, 2, true, 0, nil); e != nil {
 		t.Fatal(e)
 	}
 	r, e = laptop.Search(ctx, SearchQuery{Terms: []string{"replacement"}, Node: "desk", Limit: 50})
 	if e != nil || len(r.Hits) != 1 {
 		t.Fatal(r, e)
 	}
-	if _, e := laptop.Store.db.Exec(`DELETE FROM messages WHERE key='codex:plain'`); e != nil {
-		t.Fatal(e)
+	if _, evicted, e := laptop.Store.EvictOneCopy(ctx, desk.Self.ID, "codex:plain"); e != nil || !evicted {
+		t.Fatal(evicted, e)
 	}
 	var n int
-	if e := laptop.Store.db.QueryRow(`SELECT count(*) FROM search_fts WHERE search_fts MATCH 'replacement'`).Scan(&n); e != nil || n != 0 {
+	if e := laptop.Store.db.QueryRow(`SELECT (SELECT count(*) FROM message_chunks WHERE key='codex:plain') + (SELECT count(*) FROM chunk_index WHERE key='codex:plain')`).Scan(&n); e != nil || n != 0 {
 		t.Fatal(n, e)
 	}
 }
-func TestSearchBackfillAndSchema2Rollback(t *testing.T) {
+func TestSearchSchema3IdempotentReopen(t *testing.T) {
 	desk, laptop, net := pair(t)
 	desk.src.put("codex:plain", "Plain", 1000, "backfill needle")
 	net.sync()
 	laptop.readAll("desk", "codex:plain", 50)
-	for _, sql := range []string{"DELETE FROM meta WHERE k='search_schema'", "DROP TRIGGER search_messages_insert", "DROP TRIGGER search_messages_replace", "DROP TRIGGER search_messages_update", "DROP TRIGGER search_messages_delete", "DROP TABLE search_fts", "DROP TABLE search_docs", "DROP TABLE search_files"} {
-		if _, e := laptop.Store.db.Exec(sql); e != nil {
-			t.Fatal(e)
-		}
-	}
-	if e := laptop.Store.migrateSearch(); e != nil {
-		t.Fatal(e)
-	}
-	// These migration functions are unchanged from Phase 2 and reject any
-	// unrecognized meta.schema. They must still open the additive migration.
+	// Earlier migrations remain no-ops on Schema 3.
 	if e := laptop.Store.migrateStructure(); e != nil {
 		t.Fatal(e)
 	}
@@ -124,12 +123,16 @@ func TestSearchBackfillAndSchema2Rollback(t *testing.T) {
 	if e != nil || !held || len(r.Hits) != 1 {
 		t.Fatal(r, held, e)
 	}
-	if e := laptop.Store.migrateSearch(); e != nil {
+	path := laptop.Store.path
+	laptop.Store.Close()
+	reopened, e := OpenStore(path, func() time.Time { return net.now })
+	if e != nil {
 		t.Fatal(e)
 	}
-	r, _, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"needle"}, Limit: 50})
-	if e != nil || len(r.Hits) != 1 {
-		t.Fatal(r, e)
+	laptop.Store = reopened
+	r, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"needle"}, Limit: 50})
+	if e != nil || !held || len(r.Hits) != 1 {
+		t.Fatal(r, held, e)
 	}
 }
 func TestSearchAPIAndAround(t *testing.T) {
@@ -283,65 +286,31 @@ func TestSearchCopiesCallOutputAndUpgradeBackfill(t *testing.T) {
 		t.Fatalf("beyond-4k output matched = %+v, %v", r, e)
 	}
 
-	// Simulate an existing search_schema=2 store from before output indexing:
-	// drop search_output_schema, remove field='output' docs, and drop triggers
-	// as if an older binary created the DB; migrateSearch must recreate triggers
-	// and backfill existing copies.
-	if _, e := laptop.Store.db.Exec(`
-		DELETE FROM meta WHERE k='search_output_schema';
-		DELETE FROM search_docs WHERE field='output';
-		DROP TRIGGER search_messages_insert;
-		DROP TRIGGER search_messages_update;
-	`); e != nil {
+	// Schema 3 uses message_chunks + chunk_index (no search_docs or search_fts).
+	var schemaVer string
+	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer); e != nil || schemaVer != "3" {
+		t.Fatalf("meta.schema = %q (%v), want 3", schemaVer, e)
+	}
+	var legacyTables int
+	if e := laptop.Store.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name IN ('messages','search_docs','search_fts')`).Scan(&legacyTables); e != nil || legacyTables != 0 {
+		t.Fatalf("legacy tables present = %d (%v), want 0", legacyTables, e)
+	}
+	// Replacing the copy updates chunk_fts gram index for output search.
+	gen, e := laptop.Store.NewCopy(ctx, desk.Self.ID, "codex:out")
+	if e != nil {
 		t.Fatal(e)
 	}
-	lr, held, e := laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, Limit: 50})
-	if e != nil || !held || len(lr.Hits) != 0 {
-		t.Fatalf("pre-upgrade search expected 0 hits, got %+v held=%v err=%v", lr, held, e)
-	}
-	if e := laptop.Store.migrateSearch(); e != nil {
+	updated := Message{ID: 1, Seq: 1, Role: "assistant", Kind: "text", Time: 2000, Text: "ran tool", Calls: []Call{{Call: "c9", Tool: "Bash", Output: "updated_out_trigger"}}}
+	if e := laptop.Store.AddToCopy(ctx, desk.Self.ID, "codex:out", gen, []Message{updated}); e != nil {
 		t.Fatal(e)
 	}
-	var schemaVer, searchVer, outputVer string
-	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer); e != nil || schemaVer != "2" {
-		t.Fatalf("meta.schema = %q (%v), want 2", schemaVer, e)
-	}
-	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer); e != nil || searchVer != "2" {
-		t.Fatalf("meta.search_schema = %q (%v), want 2", searchVer, e)
-	}
-	if e := laptop.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer); e != nil || outputVer != "2" {
-		t.Fatalf("meta.search_output_schema = %q (%v), want 2", outputVer, e)
-	}
-	// Backfilled output is now searchable in both flat and grouped modes.
-	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, Limit: 50})
-	if e != nil || !held || len(lr.Hits) != 1 || lr.Hits[0].Call == nil || *lr.Hits[0].Call != 1 {
-		t.Fatalf("post-upgrade backfill hit = %+v held=%v err=%v", lr, held, e)
-	}
-	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"err77"}, BySession: true, Limit: 50})
-	if e != nil || !held || len(lr.Sessions) != 1 || lr.Sessions[0].Hits != 1 {
-		t.Fatalf("post-upgrade backfill grouped = %+v held=%v err=%v", lr, held, e)
-	}
-	// Calling migrateSearch again is idempotent and keeps existing migrations happy.
-	if e := laptop.Store.migrateSearch(); e != nil {
+	feed, _ := laptop.Store.Feed(ctx, desk.Self.ID)
+	if e := laptop.Store.UseCopy(ctx, desk.Self.ID, "codex:out", feed.Epoch, gen, 2, true, 1, ptrLevel(2)); e != nil {
 		t.Fatal(e)
 	}
-	if e := laptop.Store.migrateStructure(); e != nil {
-		t.Fatal(e)
-	}
-	if e := laptop.Store.migrateExport(); e != nil {
-		t.Fatal(e)
-	}
-	var outDocs int
-	if e := laptop.Store.db.QueryRow(`SELECT count(*) FROM search_docs WHERE field='output'`).Scan(&outDocs); e != nil || outDocs != 4 {
-		t.Fatalf("output docs count = %d (%v), want 4", outDocs, e)
-	}
-	// Recreated triggers keep output FTS synchronized on UPDATE (including by an older writer).
-	if _, e := laptop.Store.db.Exec(`UPDATE messages SET calls='[{"call":"c9","tool":"Bash","output":"updated_out_trigger"}]' WHERE key='codex:out'`); e != nil {
-		t.Fatal(e)
-	}
-	lr, held, e = laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"updated_out_trigger"}, Limit: 50})
+	lr, held, e := laptop.Store.SearchCopies(ctx, desk.Self.ID, SearchQuery{Terms: []string{"updated_out_trigger"}, Limit: 50})
 	if e != nil || !held || len(lr.Hits) != 1 || lr.Hits[0].Call == nil || *lr.Hits[0].Call != 0 {
-		t.Fatalf("post-upgrade trigger update hit = %+v held=%v err=%v", lr, held, e)
+		t.Fatalf("post-update output hit = %+v held=%v err=%v", lr, held, e)
 	}
 }
 

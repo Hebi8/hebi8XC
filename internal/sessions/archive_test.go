@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -127,13 +128,14 @@ func TestLightNodeLRUCopyEviction(t *testing.T) {
 	if got := titles(laptop.list(Query{})); len(got) != 3 {
 		t.Fatalf("eviction removed feed rows: %v", got)
 	}
-	// Triggers must have cleaned up copy_meta, copy_structure, search_docs and messages for s2.
+	// Eviction must clean up copy_meta, copy_structure, message_chunks, chunk_index and search_files for s2.
 	var leftovers int
 	if err := laptop.Store.db.QueryRow(`
 		SELECT (SELECT count(*) FROM copy_meta WHERE key='claude:s2') +
 		       (SELECT count(*) FROM copy_structure WHERE key='claude:s2') +
-		       (SELECT count(*) FROM messages WHERE key='claude:s2') +
-		       (SELECT count(*) FROM search_docs WHERE key='claude:s2')`).Scan(&leftovers); err != nil || leftovers != 0 {
+		       (SELECT count(*) FROM message_chunks WHERE key='claude:s2') +
+		       (SELECT count(*) FROM chunk_index WHERE key='claude:s2') +
+		       (SELECT count(*) FROM search_files WHERE key='claude:s2')`).Scan(&leftovers); err != nil || leftovers != 0 {
 		t.Fatalf("evicted copy left %d rows (%v)", leftovers, err)
 	}
 
@@ -563,21 +565,15 @@ func TestStage1Schema2RollbackSafety(t *testing.T) {
 	desk.SyncLocal(ctx)
 	arch.Round(ctx)
 
-	var schemaVer, searchVer string
-	if err := arch.Store.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer); err != nil || schemaVer != "2" {
-		t.Fatalf("meta.schema = %q (%v), want 2", schemaVer, err)
+	var schemaVer string
+	if err := arch.Store.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer); err != nil || schemaVer != "3" {
+		t.Fatalf("meta.schema = %q (%v), want 3", schemaVer, err)
 	}
-	if err := arch.Store.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer); err != nil || searchVer != "2" {
-		t.Fatalf("meta.search_schema = %q (%v), want 2", searchVer, err)
-	}
-	// Existing migrations remain no-ops on schema 2.
+	// Earlier schema migrations remain no-ops on schema 3.
 	if err := arch.Store.migrateStructure(); err != nil {
 		t.Fatal(err)
 	}
 	if err := arch.Store.migrateExport(); err != nil {
-		t.Fatal(err)
-	}
-	if err := arch.Store.migrateSearch(); err != nil {
 		t.Fatal(err)
 	}
 	// Old-binary DELETE FROM content triggers copy_meta cleanup.
@@ -737,7 +733,7 @@ func TestCopyFreshnessVerifiesEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := laptop.Store.useCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil, 0, true); !errors.Is(err, ErrFeedChanged) {
+	if err := laptop.Store.useCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil, "", true); !errors.Is(err, ErrFeedChanged) {
 		t.Fatalf("useCopy(allowArchive) with wrong epoch = %v, want ErrFeedChanged", err)
 	}
 	if err := laptop.Store.UseCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil); !errors.Is(err, ErrFeedChanged) {
@@ -792,7 +788,7 @@ func TestArchiveMessagesPreservesIncompleteFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	lvl := 2
-	if err := arch.Store.useCopy(ctx, "d1", "claude:big", e1, gen, 1, false, 1, &lvl, -1, false); err != nil {
+	if err := arch.Store.useCopy(ctx, "d1", "claude:big", e1, gen, 1, false, 1, &lvl, "", false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1247,9 +1243,12 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 	if err != nil || beforeBytes <= 0 {
 		t.Fatalf("initial CopyBytes = %d, %v", beforeBytes, err)
 	}
-	bigText := strings.Repeat("R", 2000)
-	if _, err := arch.Store.db.Exec(`
-		INSERT INTO messages(node, key, gen, id, seq, role, ts, text) VALUES ('d1', 'claude:a', 99, 1, 1, 'user', 1000, ?)`, bigText); err != nil {
+	var bigBuf strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&bigBuf, "rollback-payload-%04d-%x ", i, i*2654435761)
+	}
+	bigText := bigBuf.String()
+	if err := arch.Store.AddToCopy(ctx, "d1", "claude:a", 99, []Message{{ID: 1, Seq: 1, Role: "user", Time: 1000, Text: bigText}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := arch.Store.db.Exec(`
@@ -1883,12 +1882,10 @@ func TestMigrateArchiveAdditiveColumnsFromEarlierStage1(t *testing.T) {
 	if err := st.db.QueryRow(`SELECT synced_at FROM node_direct WHERE node='d1'`).Scan(&directSynced); err != nil || directSynced != 1700000123000 {
 		t.Fatalf("backfilled node_direct.synced_at = %d (%v), want 1700000123000", directSynced, err)
 	}
-	var schemaVer, searchVer, outputVer, archVer string
+	var schemaVer, archVer string
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer)
-	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_schema'`).Scan(&searchVer)
-	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='search_output_schema'`).Scan(&outputVer)
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='archive_schema'`).Scan(&archVer)
-	if schemaVer != "2" || searchVer != "2" || outputVer != "2" || archVer != "3" {
-		t.Fatalf("meta versions = schema:%q search:%q output:%q archive:%q", schemaVer, searchVer, outputVer, archVer)
+	if schemaVer != "3" || archVer != "3" {
+		t.Fatalf("meta versions = schema:%q archive:%q", schemaVer, archVer)
 	}
 }

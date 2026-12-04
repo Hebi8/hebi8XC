@@ -96,20 +96,66 @@ func TestStructureMigrationRepublishesOnce(t *testing.T) {
 
 func removeStructureSchema(t *testing.T, store *Store) {
 	t.Helper()
-	// Drop structured-session additions to reproduce a stock store with a feed.
+	// Snapshot any active copies so we can materialize them into a pre-Phase-1 v0
+	// messages table and exercise the full v0 -> v1 -> v2 -> v3 upgrade chain.
+	type copyRow struct {
+		node, key          string
+		gen, rev, complete int64
+		fetchedAt          int64
+		msgs               []Message
+	}
+	var saved []copyRow
+	crows, err := store.db.Query(`SELECT node, key, gen, rev, complete, fetched_at FROM content`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for crows.Next() {
+		var c copyRow
+		if err := crows.Scan(&c.node, &c.key, &c.gen, &c.rev, &c.complete, &c.fetchedAt); err != nil {
+			crows.Close()
+			t.Fatal(err)
+		}
+		saved = append(saved, c)
+	}
+	crows.Close()
+	for i := range saved {
+		msgs, _, err := readChunkMessages(ctx, store.db, saved[i].node, saved[i].key, saved[i].gen, 0, MaxPage, PageBudget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved[i].msgs = msgs
+	}
+
+	// Drop v1/v2/v3 additions to reproduce a stock store with a feed.
 	for _, q := range []string{
 		"DROP TRIGGER IF EXISTS sessions_purged_insert", "DROP TRIGGER IF EXISTS sessions_purged_update",
-		"DROP TRIGGER search_messages_insert", "DROP TRIGGER search_messages_replace", "DROP TRIGGER search_messages_update", "DROP TRIGGER search_messages_delete",
-		"DROP TABLE search_fts", "DROP TABLE search_docs", "DROP TABLE search_files",
+		"DROP TRIGGER IF EXISTS session_state_archive_rev_insert", "DROP TRIGGER IF EXISTS session_state_archive_rev_update", "DROP TRIGGER IF EXISTS session_state_archive_rev_delete",
+		"DROP TRIGGER IF EXISTS copy_meta_insert", "DROP TRIGGER IF EXISTS copy_meta_update", "DROP TRIGGER IF EXISTS copy_meta_delete",
+		"DROP TRIGGER IF EXISTS copy_structure_insert", "DROP TRIGGER IF EXISTS copy_structure_update", "DROP TRIGGER IF EXISTS copy_structure_delete",
+		"DROP TRIGGER IF EXISTS node_direct_epoch_update",
+		"DROP TABLE IF EXISTS message_chunks", "DROP TABLE IF EXISTS chunk_index", "DROP TABLE IF EXISTS chunk_fts", "DROP TABLE IF EXISTS search_files",
 		"DELETE FROM meta WHERE k IN ('schema','search_schema','archive_schema')",
 		"ALTER TABLE sessions DROP COLUMN tokens", "ALTER TABLE sessions DROP COLUMN files", "ALTER TABLE sessions DROP COLUMN structure",
 		"DROP TABLE export_log", "DROP TABLE export_state", "DROP TABLE export_scan", "DROP TABLE export_messages",
 		"ALTER TABLE sessions DROP COLUMN app", "ALTER TABLE sessions DROP COLUMN reader", "ALTER TABLE sessions DROP COLUMN tool_calls", "ALTER TABLE sessions DROP COLUMN tool_errors",
-		"ALTER TABLE content DROP COLUMN format",
-		"ALTER TABLE messages DROP COLUMN kind", "ALTER TABLE messages DROP COLUMN thinking", "ALTER TABLE messages DROP COLUMN calls", "ALTER TABLE messages DROP COLUMN usage", "ALTER TABLE messages DROP COLUMN model", "ALTER TABLE messages DROP COLUMN calls_dropped",
+		"DROP TABLE content",
+		`CREATE TABLE content (node TEXT NOT NULL, key TEXT NOT NULL, gen INTEGER NOT NULL, rev INTEGER NOT NULL, complete INTEGER NOT NULL, fetched_at INTEGER NOT NULL, PRIMARY KEY (node, key)) WITHOUT ROWID`,
+		`CREATE TABLE messages (node TEXT NOT NULL, key TEXT NOT NULL, gen INTEGER NOT NULL, id INTEGER NOT NULL, seq INTEGER NOT NULL, sidechain TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, truncated INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (node, key, gen, id)) WITHOUT ROWID`,
 	} {
 		if _, err := store.db.Exec(q); err != nil {
 			t.Fatal(err)
+		}
+	}
+	for _, c := range saved {
+		if _, err := store.db.Exec(`INSERT INTO content(node, key, gen, rev, complete, fetched_at) VALUES (?, ?, ?, ?, ?, ?)`,
+			c.node, c.key, c.gen, c.rev, c.complete, c.fetchedAt); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range c.msgs {
+			if _, err := store.db.Exec(`INSERT INTO messages(node, key, gen, id, seq, sidechain, role, ts, text, truncated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				c.node, c.key, c.gen, m.ID, m.Seq, m.Sidechain, m.Role, m.Time, m.Text, m.Truncated); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

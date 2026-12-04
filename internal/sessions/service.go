@@ -470,6 +470,16 @@ func (s *Service) LocalChanges(ctx context.Context, after int64, limit int) (cha
 // LocalMessages answers a peer that reads a session of this machine. Only
 // sessions that are in the feed can be read.
 func (s *Service) LocalMessages(ctx context.Context, key string, after int64, limit int) (messagesPage, error) {
+	return s.localMessages(ctx, key, after, limit, clampMessage)
+}
+
+// LocalArchiveMessages reads a local session page with ArchiveCallBytes (64 KiB)
+// call fidelity for outbound archive push.
+func (s *Service) LocalArchiveMessages(ctx context.Context, key string, after int64, limit int) (messagesPage, error) {
+	return s.localMessages(ctx, key, after, limit, clampArchiveMessage)
+}
+
+func (s *Service) localMessages(ctx context.Context, key string, after int64, limit int, clampFn func(Message) Message) (messagesPage, error) {
 	if s.Source == nil {
 		return messagesPage{}, ErrNotFound
 	}
@@ -493,7 +503,7 @@ func (s *Service) LocalMessages(ctx context.Context, key string, after int64, li
 	}
 	format := messageFormat(msgs)
 	for i := range msgs {
-		msgs[i] = clampMessage(msgs[i])
+		msgs[i] = clampFn(msgs[i])
 	}
 	return messagesPage{Epoch: epoch, Rev: rev, Messages: msgs, More: more, Format: format, StructureLevel: structureLevel(sess, msgs)}, nil
 }
@@ -1059,7 +1069,8 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 	var rev, after int64
 	format := 0
 	var level *int
-	size, writtenBytes, complete := 0, int64(0), false
+	size, complete := 0, false
+	prefixHash := ""
 pages:
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
@@ -1107,7 +1118,7 @@ pages:
 				}
 				break pages
 			}
-			writtenBytes += int64(ms)
+			prefixHash = nextPrefixHash(prefixHash, m)
 			keep = append(keep, m)
 		}
 		if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
@@ -1118,7 +1129,7 @@ pages:
 			break
 		}
 	}
-	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level, writtenBytes, false); err != nil {
+	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level, prefixHash, false); err != nil {
 		return Cached{}, err
 	}
 	s.mu.Lock()
@@ -1128,8 +1139,26 @@ pages:
 	return made, err
 }
 
-// clampMessage cuts a message received from a peer to what one may hold.
+const (
+	peerCallBytes      = 4 << 10
+	peerCallsBudget    = 512 << 10
+	ArchiveCallBytes   = 64 << 10
+	ArchiveCallsBudget = 2 << 20
+)
+
+// clampMessage cuts a message received from a peer (/v1/sessions/messages) to
+// the Protocol 1 wire limits (4 KiB per call input/output, 512 KiB calls budget).
 func clampMessage(m Message) Message {
+	return clampMessageWith(m, peerCallBytes, peerCallsBudget)
+}
+
+// clampArchiveMessage cuts a message for archive push and archive reads to
+// higher call fidelity (64 KiB per call input/output, 2 MiB calls budget).
+func clampArchiveMessage(m Message) Message {
+	return clampMessageWith(m, ArchiveCallBytes, ArchiveCallsBudget)
+}
+
+func clampMessageWith(m Message, callBytes, callsBudget int) Message {
 	if len(m.Text) > MaxText { // bytes; only then count characters
 		if r := []rune(m.Text); len(r) > MaxText {
 			m.Text, m.Truncated = string(r[:MaxText]), true
@@ -1149,13 +1178,13 @@ func clampMessage(m Message) Message {
 			*f, _ = cutBytes(*f, maxField)
 		}
 		var clipped bool
-		c.Input, clipped = cutBytes(c.Input, 4<<10)
+		c.Input, clipped = cutBytes(c.Input, callBytes)
 		c.Truncated = c.Truncated || clipped
-		c.Output, clipped = cutBytes(c.Output, 4<<10)
+		c.Output, clipped = cutBytes(c.Output, callBytes)
 		c.Truncated = c.Truncated || clipped
 		raw, _ := json.Marshal(c)
 		size += len(raw) + 1
-		if size > 512<<10 {
+		if size > callsBudget {
 			m.CallsDropped += len(calls) - i
 			calls = calls[:i]
 			break

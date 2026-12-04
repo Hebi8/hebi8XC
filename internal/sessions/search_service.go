@@ -460,6 +460,14 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		out.Rev = cp.Rev
 		firstRev = cp.Rev
 		firstFrom = out.From
+		// Jump directly to the chunk window preceding id using message_chunks_span
+		// metadata without decompressing earlier chunks.
+		if fID, startAfter, e := s.Store.CachedAroundStart(ctx, n.ID, key, cp, id, before, after); e == nil && fID != 0 {
+			firstID = fID
+			cursor = startAfter
+		} else if e != nil {
+			return Reading{}, e
+		}
 	}
 
 	finish := func(partial bool) (Reading, error) {

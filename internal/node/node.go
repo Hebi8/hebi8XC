@@ -133,6 +133,7 @@ type Node struct {
 	peerSrv *http.Server
 	ctlSrv  *http.Server
 	webSrv  *http.Server // nil if the web interface is off
+	srvWG   sync.WaitGroup
 	kick    chan struct{}
 	after   func(time.Duration) <-chan time.Time // time.After, except in tests
 
@@ -372,19 +373,24 @@ func (n *Node) sessionsLoop(ctx context.Context) {
 
 // Start begins serving both listeners in the background.
 func (n *Node) Start() {
+	n.srvWG.Add(2)
 	go func() {
-		if err := n.peerSrv.ServeTLS(n.cfg.Listener, "", ""); !errors.Is(err, http.ErrServerClosed) {
+		defer n.srvWG.Done()
+		if err := n.peerSrv.ServeTLS(n.cfg.Listener, "", ""); !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			n.log.Error("peer link stopped", "err", err)
 		}
 	}()
 	go func() {
-		if err := n.ctlSrv.Serve(n.cfg.Control); !errors.Is(err, http.ErrServerClosed) {
+		defer n.srvWG.Done()
+		if err := n.ctlSrv.Serve(n.cfg.Control); !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 			n.log.Error("control socket stopped", "err", err)
 		}
 	}()
 	if n.webSrv != nil {
+		n.srvWG.Add(1)
 		go func() {
-			if err := n.webSrv.Serve(n.cfg.Web); !errors.Is(err, http.ErrServerClosed) {
+			defer n.srvWG.Done()
+			if err := n.webSrv.Serve(n.cfg.Web); !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 				n.log.Error("web interface stopped", "err", err)
 			}
 		}()
@@ -398,6 +404,16 @@ func (n *Node) Close() {
 	if n.webSrv != nil {
 		n.webSrv.Close()
 	}
+	if n.cfg.Listener != nil {
+		n.cfg.Listener.Close()
+	}
+	if n.cfg.Control != nil {
+		n.cfg.Control.Close()
+	}
+	if n.cfg.Web != nil {
+		n.cfg.Web.Close()
+	}
+	n.srvWG.Wait()
 	if err := n.cfg.Table.Save(true); err != nil {
 		n.log.Error("saving peers", "err", err)
 	}

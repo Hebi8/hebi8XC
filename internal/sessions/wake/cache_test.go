@@ -46,6 +46,13 @@ func TestSessionsCacheFastPathAndIncrementalUpdate(t *testing.T) {
 			{Call: "c3", Tool: "edit", Output: "ok", Files: []sessions.File{{Path: "/proj/b.go", Op: "change"}}},
 		},
 	})
+	d.Put(waketest.Session{Key: "claude:three", Agent: "claude", UpdatedAt: 3000},
+		waketest.Message{Role: "user", Text: "start three"},
+		waketest.Message{Role: "assistant", Text: "reply three"})
+	d.Structure("claude:three", 2, sessions.Message{
+		Usage: &sessions.Usage{Input: 3, Output: 2},
+		Calls: []sessions.Call{{Call: "c0", Tool: "edit", Output: "ok"}},
+	})
 
 	x := Open(d.Path)
 	defer x.Close()
@@ -55,13 +62,13 @@ func TestSessionsCacheFastPathAndIncrementalUpdate(t *testing.T) {
 	x.onFastPathHit = func() { fastHits++ }
 	x.onDetailQuery = func(key string) { queried = append(queried, key) }
 
-	// First call populates both sessions.
+	// First call populates all three sessions.
 	first, err := x.Sessions(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	slices.Sort(queried)
-	if fastHits != 0 || !slices.Equal(queried, []string{"claude:one", "codex:two"}) {
+	if fastHits != 0 || !slices.Equal(queried, []string{"claude:one", "claude:three", "codex:two"}) {
 		t.Fatalf("first call: fastHits=%d queried=%v", fastHits, queried)
 	}
 
@@ -85,7 +92,8 @@ func TestSessionsCacheFastPathAndIncrementalUpdate(t *testing.T) {
 		t.Fatalf("cache was mutated by caller: %+v", m2["claude:one"])
 	}
 
-	// Update only claude:one; codex:two must NOT be re-queried in tool_calls/message_extras/tool_files.
+	// Update only claude:one; non-highest unchanged codex:two must NOT be re-queried
+	// (only updated claude:one and at most the 1 highest-rowid claude:three may refresh).
 	d.Append("claude:one", waketest.Message{Role: "assistant", Text: "more"})
 	d.Structure("claude:one", 3, sessions.Message{
 		Usage: &sessions.Usage{Input: 30, Output: 15, CacheRead: 3, CacheWrite: 4},
@@ -99,8 +107,9 @@ func TestSessionsCacheFastPathAndIncrementalUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fastHits != 1 || !slices.Equal(queried, []string{"claude:one"}) {
-		t.Fatalf("after updating one session: fastHits=%d queried=%v, want [claude:one]", fastHits, queried)
+	slices.Sort(queried)
+	if fastHits != 1 || !slices.Contains(queried, "claude:one") || slices.Contains(queried, "codex:two") {
+		t.Fatalf("after updating one session: fastHits=%d queried=%v, want claude:one without codex:two", fastHits, queried)
 	}
 	m3 := byKey(third)
 	one := m3["claude:one"]
@@ -112,14 +121,14 @@ func TestSessionsCacheFastPathAndIncrementalUpdate(t *testing.T) {
 		t.Fatalf("unchanged codex:two = %+v", two)
 	}
 
-	// Deleting codex:two prunes it from the session cache.
+	// Deleting codex:two prunes it from the session cache while older claude:three hits cache.
 	d.Delete("codex:two")
 	queried = nil
 	fourth, err := x.Sessions(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(fourth) != 1 || fourth[0].Key != "claude:one" || len(queried) != 0 {
+	if len(fourth) != 2 || slices.Contains(queried, "claude:three") {
 		t.Fatalf("after delete: len=%d queried=%v", len(fourth), queried)
 	}
 	x.mu.Lock()
@@ -146,6 +155,12 @@ func TestSessionsCacheInvalidatesOnStockReparseAndFormatChange(t *testing.T) {
 		Usage: &sessions.Usage{Input: 9, Output: 4},
 		Calls: []sessions.Call{{Call: "c2", Tool: "edit", Output: "ok", Files: []sessions.File{{Path: "/p/y.go", Op: "change"}}}},
 	})
+	d.Put(waketest.Session{Key: "codex:tail", Agent: "codex", UpdatedAt: 3000},
+		waketest.Message{Role: "assistant", Text: "tail"})
+	d.Structure("codex:tail", 1, sessions.Message{
+		Usage: &sessions.Usage{Input: 1, Output: 1},
+		Calls: []sessions.Call{{Call: "c3", Tool: "edit", Output: "ok"}},
+	})
 
 	x := Open(d.Path)
 	defer x.Close()
@@ -156,7 +171,7 @@ func TestSessionsCacheInvalidatesOnStockReparseAndFormatChange(t *testing.T) {
 	x.onDetailQuery = func(key string) { queried = append(queried, key) }
 
 	list, err := x.Sessions(ctx)
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 3 {
 		t.Fatalf("initial: %d %v", len(list), err)
 	}
 
@@ -164,11 +179,11 @@ func TestSessionsCacheInvalidatesOnStockReparseAndFormatChange(t *testing.T) {
 	d.Exec(`INSERT INTO messages(session_key,seq,role,text) VALUES ('codex:one',2,'assistant','stock reparse')`)
 	queried = nil
 	list, err = x.Sessions(ctx)
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 3 {
 		t.Fatalf("after stock reparse: %d %v", len(list), err)
 	}
-	if len(queried) != 0 {
-		t.Fatalf("neither stale codex:one nor unchanged codex:two should query detail tables, got %v", queried)
+	if slices.Contains(queried, "codex:one") || slices.Contains(queried, "codex:two") {
+		t.Fatalf("neither stale codex:one nor older unchanged codex:two should query detail tables, got %v", queried)
 	}
 	m := byKey(list)
 	one := m["codex:one"]
@@ -215,11 +230,79 @@ func TestSessionsCacheInvalidatesOnStockReparseAndFormatChange(t *testing.T) {
 	x.fail(db)
 	queried = nil
 	list, err = x.Sessions(ctx)
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 3 {
 		t.Fatalf("after fail(): %d %v", len(list), err)
 	}
 	if !slices.Equal(queried, []string{"codex:two"}) {
 		t.Fatalf("after fail() expected detail query for valid codex:two, got %v", queried)
+	}
+}
+
+func TestSessionsCacheRefreshesSoleSessionRowIDReuse(t *testing.T) {
+	ctx := context.Background()
+	d := waketest.New(t, t.TempDir())
+	d.Put(waketest.Session{Key: "claude:sole", Agent: "claude", UpdatedAt: 1000},
+		waketest.Message{Role: "assistant", Text: "sole message"})
+	d.Structure("claude:sole", 1, sessions.Message{
+		Usage: &sessions.Usage{Input: 10, Output: 5},
+		Calls: []sessions.Call{{
+			Call: "c1", Tool: "edit", Output: "ok", Error: false,
+			Files: []sessions.File{{Path: "/proj/sole.go", Op: "change"}},
+		}},
+	})
+
+	x := Open(d.Path)
+	defer x.Close()
+
+	var fastHits int
+	var queried []string
+	x.onFastPathHit = func() { fastHits++ }
+	x.onDetailQuery = func(key string) { queried = append(queried, key) }
+
+	list, err := x.Sessions(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("initial: %d %v", len(list), err)
+	}
+	if list[0].ToolErrors == nil || *list[0].ToolErrors != 0 {
+		t.Fatalf("initial ToolErrors = %v, want 0", list[0].ToolErrors)
+	}
+
+	// Unchanged DB still takes the snapshot fast path with 0 detail queries.
+	queried = nil
+	if _, err := x.Sessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fastHits != 1 || len(queried) != 0 {
+		t.Fatalf("second call: fastHits=%d queried=%v, want fast path hit", fastHits, queried)
+	}
+
+	// Rebuild structure_sessions (DELETE + INSERT reusing st.rowid == 1) and flip
+	// tool_calls.is_error 0 -> 1 while keeping file_mtime, file_size, rows, format identical.
+	d.Exec(`
+		DELETE FROM tool_calls WHERE session_key = 'claude:sole';
+		INSERT INTO tool_calls(session_key, seq, idx, call_id, name, input, output, is_error, child_id)
+		VALUES ('claude:sole', 1, 0, 'c1', 'edit', '', 'failed', 1, '');
+		CREATE TEMP TABLE saved_st AS SELECT * FROM structure_sessions WHERE session_key = 'claude:sole';
+		DELETE FROM structure_sessions WHERE session_key = 'claude:sole';
+		INSERT INTO structure_sessions SELECT * FROM saved_st;
+		DROP TABLE saved_st;
+	`)
+
+	var rowid int64
+	if err := x.db.QueryRowContext(ctx, `SELECT rowid FROM structure_sessions WHERE session_key = 'claude:sole'`).Scan(&rowid); err != nil || rowid != 1 {
+		t.Fatalf("expected reused st.rowid == 1, got %d (%v)", rowid, err)
+	}
+
+	queried = nil
+	refreshed, err := x.Sessions(ctx)
+	if err != nil || len(refreshed) != 1 {
+		t.Fatalf("after sole reparse: %d %v", len(refreshed), err)
+	}
+	if !slices.Equal(queried, []string{"claude:sole"}) {
+		t.Fatalf("sole session reparse did not re-query detail tables: queried=%v", queried)
+	}
+	if refreshed[0].ToolErrors == nil || *refreshed[0].ToolErrors != 1 {
+		t.Fatalf("refreshed ToolErrors = %v, want 1", refreshed[0].ToolErrors)
 	}
 }
 
