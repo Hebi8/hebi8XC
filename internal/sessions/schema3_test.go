@@ -1223,3 +1223,187 @@ func TestChunkFTSUnicodeExpansionAndLongQuerySampling(t *testing.T) {
 		t.Fatalf("long >64-gram search = %+v held=%v err=%v", r, held, err)
 	}
 }
+
+func TestSearchCopiesFlatEarlyStopUsesLimitMinusOne(t *testing.T) {
+	desk, laptop, net := pair(t)
+	desk.src.put("codex:newest", "Newest", 50000,
+		"earlystopneedle hit1",
+		"earlystopneedle hit2",
+		"earlystopneedle old3")
+	desk.src.messages["codex:newest"][0].Time = 50000
+	desk.src.messages["codex:newest"][1].Time = 50000
+	desk.src.messages["codex:newest"][2].Time = 1000 // pins Hits[Limit] far in the past
+
+	desk.src.put("codex:older", "Older", 40000, "earlystopneedle should-not-decompress")
+	desk.src.messages["codex:older"][0].Time = 40000
+
+	net.sync()
+	if _, _, err := laptop.readAll("desk", "codex:newest", 50); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := laptop.readAll("desk", "codex:older", 50); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt codex:older's compressed payload: if early stop checks Hits[Limit-1]
+	// (50000 > 40000) instead of Hits[Limit] (1000 < 40000), codex:older is never
+	// decompressed and the search succeeds cleanly with More=true.
+	if _, err := laptop.Store.db.Exec(`UPDATE message_chunks SET data = X'DEADBEEF' WHERE node = 'd1' AND key = 'codex:older'`); err != nil {
+		t.Fatal(err)
+	}
+
+	r, held, err := laptop.Store.SearchCopies(ctx, "d1", SearchQuery{Terms: []string{"earlystopneedle"}, Limit: 2})
+	if err != nil || !held || !r.More || len(r.Hits) != 2 {
+		t.Fatalf("flat early stop failed: hits=%d more=%v held=%v err=%v", len(r.Hits), r.More, held, err)
+	}
+	if r.Hits[0].Time != 50000 || r.Hits[1].Time != 50000 {
+		t.Fatalf("unexpected hit times: %+v", r.Hits)
+	}
+}
+
+func TestSearchCopiesMonotonicThroughOnCandidateLimit(t *testing.T) {
+	now := func() time.Time { return time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC) }
+	st, err := OpenStore(filepath.Join(t.TempDir(), "sessions.db"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	writeCopy := func(key string, updated int64, msgs []Message) {
+		t.Helper()
+		gen, err := st.NewCopy(ctx, "d1", key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AddToCopy(ctx, "d1", key, gen, msgs); err != nil {
+			t.Fatal(err)
+		}
+		lvl := 2
+		if err := st.useCopy(ctx, "d1", key, "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Build two sessions:
+	// 1) sTop (updatedAt=90000): 10 messages at t=90000 (completes in 1 chunk).
+	// 2) sMid (updatedAt=60000): 10050 messages spanning t=1000..60000 so walking
+	//    it exhausts SearchCandidates (10000) before completing its newest chunk
+	//    in grouped mode and mid-chunk in flat mode.
+	topMsgs := make([]Message, 10)
+	for i := range topMsgs {
+		topMsgs[i] = Message{ID: int64(i + 1), Seq: int64(i + 1), Role: "user", Time: 90000, Text: "boundneedle top"}
+	}
+	midMsgs := make([]Message, SearchCandidates+50)
+	for i := range midMsgs {
+		// In grouped mode (firstID ASC), early chunks have t=1000..11000 while the
+		// final chunk has t=60000. In flat mode, put t=60000 on the first message
+		// of the chunk that hits the bound while later IDs in that chunk have t=2000.
+		ts := int64(1000 + i)
+		if i == len(midMsgs)-1 {
+			ts = 60000
+		}
+		midMsgs[i] = Message{ID: int64(i + 1), Seq: int64(i + 1), Role: "user", Time: ts, Text: "boundneedle mid"}
+	}
+	// Create a third session sMidFlat with a single chunk at effMax=60000 containing
+	// id=1 (t=60000) and id=2..32 (t=2000) to test flat-mode mid-chunk interruption,
+	// and verify grouped mode directly on sTop + sMid.
+	if err := st.ApplyRemote(ctx, "d1", "desk", "e1", []Change{
+		{Rev: 1, Session: Session{Key: "codex:stop", Agent: "codex", Title: "Top", CreatedAt: 90000, UpdatedAt: 90000, Messages: int64(len(topMsgs))}},
+		{Rev: 2, Session: Session{Key: "codex:smid", Agent: "codex", Title: "Mid", CreatedAt: 1000, UpdatedAt: 60000, Messages: int64(len(midMsgs))}},
+	}, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	writeCopy("codex:stop", 90000, topMsgs)
+	writeCopy("codex:smid", 60000, midMsgs)
+
+	// Grouped mode: sTop (effMax=90000) completes; sMid hits SearchCandidates while
+	// its remaining unexamined tail still reaches effMax=60000.
+	// Honest through must be 60001 (1970-01-01T00:01:00.001Z), NOT ~10990 from sMid's early messages.
+	wantThrough := time.UnixMilli(60001).UTC().Format(time.RFC3339Nano)
+	rg, held, err := st.SearchCopies(ctx, "d1", SearchQuery{Terms: []string{"boundneedle"}, BySession: true, Limit: 50})
+	if err != nil || !held || !rg.Partial {
+		t.Fatalf("grouped candidate-bound search = %+v held=%v err=%v", rg, held, err)
+	}
+	if !strings.Contains(rg.Note, "messages examined through "+wantThrough+"; ") {
+		t.Fatalf("grouped bound note = %q, want examined through %s", rg.Note, wantThrough)
+	}
+
+	// Grouped mode with NO completed session ahead of the bounded session:
+	// filter to Since=0, Agent="codex", and delete sTop so sMid is first and hits bound
+	// before completing its newest chunk -> through must stay 0 (no examined-through claim).
+	st2, err := OpenStore(filepath.Join(t.TempDir(), "sessions2.db"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	if err := st2.ApplyRemote(ctx, "d1", "desk", "e1", []Change{
+		{Rev: 1, Session: Session{Key: "codex:smid", Agent: "codex", Title: "Mid", CreatedAt: 1000, UpdatedAt: 60000, Messages: int64(len(midMsgs))}},
+	}, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := st2.NewCopy(ctx, "d1", "codex:smid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st2.AddToCopy(ctx, "d1", "codex:smid", gen, midMsgs); err != nil {
+		t.Fatal(err)
+	}
+	lvl := 2
+	if err := st2.useCopy(ctx, "d1", "codex:smid", "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+		t.Fatal(err)
+	}
+	rg0, held, err := st2.SearchCopies(ctx, "d1", SearchQuery{Terms: []string{"boundneedle"}, BySession: true, Limit: 50})
+	if err != nil || !held || !rg0.Partial {
+		t.Fatalf("grouped first-session bound = %+v held=%v err=%v", rg0, held, err)
+	}
+	if strings.Contains(rg0.Note, "messages examined through") {
+		t.Fatalf("grouped first-session bound must not claim examined-through when newer chunks remain: %q", rg0.Note)
+	}
+
+	// Flat mode with overlapping chunk timestamps:
+	// 312 full chunks of 32 msgs (9984 msgs) at t=50000..50311 pass chunk_fts (terms split
+	// across Text and Thinking -> 0 hits, so early-stop does not trigger), then the next
+	// chunk (effMax=40000) has id=1 at t=40000 and id=2..32 at t=2000 (walked backwards
+	// from id=32 -> hits 10000 at t=2000!).
+	// Honest through must be 40001 (above the interrupted chunk's effMax=40000), NOT 2000.
+	st3, err := OpenStore(filepath.Join(t.TempDir(), "sessions3.db"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	bulk := make([]Message, 9984) // 312 full chunks of 32
+	for i := range bulk {
+		bulk[i] = Message{ID: int64(i + 1), Seq: int64(i + 1), Role: "assistant", Kind: "text", Time: 50000 + int64(i/32), Text: "flatalpha", Thinking: "flatbeta"}
+	}
+	interrupted := make([]Message, 32)
+	interrupted[0] = Message{ID: 1, Seq: 1, Role: "assistant", Kind: "text", Time: 40000, Text: "flatalpha", Thinking: "flatbeta"}
+	for i := 1; i < len(interrupted); i++ {
+		interrupted[i] = Message{ID: int64(i + 1), Seq: int64(i + 1), Role: "assistant", Kind: "text", Time: 2000, Text: "flatalpha", Thinking: "flatbeta"}
+	}
+	if err := st3.ApplyRemote(ctx, "d1", "desk", "e1", []Change{
+		{Rev: 1, Session: Session{Key: "codex:bulk", Agent: "codex", Title: "Bulk", CreatedAt: 50000, UpdatedAt: 60000, Messages: int64(len(bulk))}},
+		{Rev: 2, Session: Session{Key: "codex:intr", Agent: "codex", Title: "Intr", CreatedAt: 2000, UpdatedAt: 40000, Messages: int64(len(interrupted))}},
+	}, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	for k, ms := range map[string][]Message{"codex:bulk": bulk, "codex:intr": interrupted} {
+		g, err := st3.NewCopy(ctx, "d1", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st3.AddToCopy(ctx, "d1", k, g, ms); err != nil {
+			t.Fatal(err)
+		}
+		if err := st3.useCopy(ctx, "d1", k, "e1", g, 1, true, 1, &lvl, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rf, held, err := st3.SearchCopies(ctx, "d1", SearchQuery{Terms: []string{"flatalpha", "flatbeta"}, Limit: 50})
+	if err != nil || !held || !rf.Partial {
+		t.Fatalf("flat candidate-bound search = %+v held=%v err=%v", rf, held, err)
+	}
+	wantFlat := time.UnixMilli(40001).UTC().Format(time.RFC3339Nano)
+	if !strings.Contains(rf.Note, "messages examined through "+wantFlat+"; ") {
+		t.Fatalf("flat bound note = %q, want examined through %s", rf.Note, wantFlat)
+	}
+}

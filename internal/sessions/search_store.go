@@ -508,8 +508,13 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		slices.SortFunc(cands, func(a, b candChunk) int {
 			return cmp.Or(cmp.Compare(b.updatedAt, a.updatedAt), cmp.Compare(a.key, b.key), cmp.Compare(a.firstID, b.firstID))
 		})
+		suffixMaxEff := make([]int64, len(cands)+1)
+		for j := len(cands) - 1; j >= 0; j-- {
+			suffixMaxEff[j] = max(cands[j].effMax, suffixMaxEff[j+1])
+		}
 		examined := 0
 		matchedGroups := 0
+		var seenMaxEff int64
 		for i := 0; i < len(cands); {
 			if matchedGroups > q.Limit {
 				out.More = true
@@ -554,11 +559,6 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 						break
 					}
 					examined++
-					t := m.Time
-					if t == 0 {
-						t = sc.sess.UpdatedAt
-					}
-					through = t
 					hits := MatchMessage(q, sc.sess, m)
 					if len(hits) > 0 {
 						g.Hits += len(hits)
@@ -572,6 +572,10 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 				}
 				if bounded {
 					break
+				}
+				seenMaxEff = max(seenMaxEff, cands[i].effMax)
+				if remMax := suffixMaxEff[i+1]; remMax > 0 && seenMaxEff > remMax {
+					through = remMax + 1
 				}
 			}
 			if g.Hits > 0 {
@@ -587,17 +591,22 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 	}
 
 	// Flat hits: visit chunks in descending effective upper-bound timestamp
-	// order and stop early once the next chunk's effMax is strictly less than
-	// the (q.Limit+1)-th best hit's effective timestamp.
+	// order and stop early once len(out.Hits) > q.Limit and the next chunk's
+	// effMax is strictly less than the q.Limit-th (oldest retained) hit.
 	slices.SortFunc(cands, func(a, b candChunk) int {
 		return cmp.Or(cmp.Compare(b.effMax, a.effMax), cmp.Compare(a.key, b.key), cmp.Compare(a.firstID, b.firstID))
 	})
+	suffixMaxEff := make([]int64, len(cands)+1)
+	for j := len(cands) - 1; j >= 0; j-- {
+		suffixMaxEff[j] = max(cands[j].effMax, suffixMaxEff[j+1])
+	}
 	examined := 0
-	for _, c := range cands {
+	var seenMaxEff int64
+	for idx, c := range cands {
 		if len(out.Hits) > q.Limit {
 			SortHits(out.Hits)
 			out.Hits = out.Hits[:q.Limit+1]
-			if c.effMax < hitEffectiveTime(out.Hits[q.Limit]) {
+			if c.effMax < hitEffectiveTime(out.Hits[q.Limit-1]) {
 				break
 			}
 		}
@@ -625,16 +634,15 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 				return out, held, nil
 			}
 			examined++
-			t := m.Time
-			if t == 0 {
-				t = sc.sess.UpdatedAt
-			}
-			through = t
 			hits := MatchMessage(q, sc.sess, m)
 			for j := range hits {
 				hits[j].Rev = sc.rev
 			}
 			out.Hits = append(out.Hits, hits...)
+		}
+		seenMaxEff = max(seenMaxEff, c.effMax)
+		if remMax := suffixMaxEff[idx+1]; remMax > 0 && seenMaxEff > remMax {
+			through = remMax + 1
 		}
 		if len(out.Hits) > (q.Limit+1)*4 {
 			SortHits(out.Hits)
