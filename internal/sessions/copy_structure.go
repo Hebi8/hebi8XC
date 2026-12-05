@@ -34,6 +34,17 @@ func structureLevel(sess Session, msgs []Message) *int {
 	return &level
 }
 
+// supportedStructureLevel is the highest message structure declaration level
+// currently supported (0: text-only, 1: calls/kinds/thinking, 2: file records).
+const supportedStructureLevel = 2
+
+// needsStructureUpgrade reports whether a cached copy with (format, level) has
+// not yet reached the highest supported structure level and may benefit from a
+// probe against a fresher origin or archive peer.
+func needsStructureUpgrade(format int, level *int) bool {
+	return format < 1 || level == nil || *level < supportedStructureLevel
+}
+
 // noStructureUpgrade reports whether a candidate copy with (newFormat, newLevel)
 // offers no richer format or structure level than an existing copy (haveFormat, haveLevel).
 func noStructureUpgrade(haveFormat int, haveLevel *int, newFormat int, newLevel *int) bool {

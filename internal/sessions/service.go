@@ -74,7 +74,7 @@ type Service struct {
 	pulling     sync.Mutex        // one feed is read at a time
 	evictMu     sync.Mutex        // serialize copy eviction passes
 	copying     map[[2]string]*copyLock
-	probed      map[[2]string]int64      // session revision last probed without newer structure
+	probed      map[probedKey]int64      // session revision last probed without newer structure, per provider
 	pushDrafts  map[[2]string]*pushDraft // in-flight multi-page archive push copies
 	pushCursors map[string]pushCursor    // per-archive continuation cursor for candidate pagination
 	pushMore    bool                     // last Round left more archive push work pending
@@ -975,11 +975,8 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 	fresh := cached && epochMatch && have.Rev >= rev
 
 	why, code := "is offline", CodeOffline
-	s.mu.Lock()
-	probedRev, probed := s.probed[[2]string{n.ID, key}]
-	s.mu.Unlock()
-	needsFormat := cached && (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != rev) && !(s.Archive && gone)
-	if !fresh || needsFormat {
+	wantUpgrade := cached && needsStructureUpgrade(have.Format, have.StructureLevel) && !(s.Archive && gone)
+	if !fresh || wantUpgrade {
 		allPeers := s.Peers()
 		originProbedNoChange := false
 		if !n.Self && !gone {
@@ -995,17 +992,16 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 					why, code = "cannot be reached from here", ""
 					break
 				}
-				if fresh && (have.Format < 1 || have.StructureLevel == nil) {
+				if fresh && wantUpgrade {
+					if s.isProbed(p.ID, n.ID, key, rev) {
+						originProbedNoChange = true
+						break
+					}
 					var probe messagesPage
 					path := "/v1/sessions/messages?key=" + url.QueryEscape(key) + "&after=0&limit=1"
 					err := s.Fetch(ctx, p, path, &probe)
 					if err == nil && noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
-						s.mu.Lock()
-						if s.probed == nil {
-							s.probed = map[[2]string]int64{}
-						}
-						s.probed[[2]string{p.ID, key}] = rev
-						s.mu.Unlock()
+						s.setProbed(p.ID, n.ID, key, rev)
 						originProbedNoChange = true
 						break
 					}
@@ -1032,6 +1028,9 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 		}
 		if !originProbedNoChange {
 			for _, ap := range s.archivePeers(allPeers, n.ID) {
+				if fresh && wantUpgrade && s.isProbed(ap.ID, n.ID, key, rev) {
+					continue
+				}
 				made, archiveStale, err := s.fetchCopyFromArchive(ctx, ap, n.ID, key, targetEpoch, have, cached)
 				if err == nil {
 					out.From = "archive"
@@ -1044,13 +1043,7 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 				}
 				if errors.Is(err, errArchiveNotNewer) {
 					if cached && epochMatch && have.Rev >= rev {
-						s.mu.Lock()
-						if s.probed == nil {
-							s.probed = map[[2]string]int64{}
-						}
-						s.probed[[2]string{n.ID, key}] = rev
-						s.mu.Unlock()
-						break
+						s.setProbed(ap.ID, n.ID, key, rev)
 					}
 					continue
 				}
@@ -1164,9 +1157,7 @@ pages:
 	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level, prefixHash, false); err != nil {
 		return Cached{}, err
 	}
-	s.mu.Lock()
-	delete(s.probed, [2]string{p.ID, key})
-	s.mu.Unlock()
+	s.clearProbed(p.ID, p.ID, key)
 	made, _, err = s.Store.Cached(ctx, p.ID, key)
 	return made, err
 }

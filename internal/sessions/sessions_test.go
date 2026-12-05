@@ -549,8 +549,12 @@ func TestUpdatedSessionReachesThePeerAndReplacesItsCopy(t *testing.T) {
 	desk.src.put("claude:a", "Fix the parser", 1000, "one", "two")
 	// These copy-lifecycle checks use current-format messages; legacy
 	// format probing is covered separately in structure_test.go.
+	sa := desk.src.sessions["claude:a"]
+	sa.Structure = 2
+	desk.src.sessions["claude:a"] = sa
 	for i := range desk.src.messages["claude:a"] {
 		desk.src.messages["claude:a"][i].Kind = "text"
+		desk.src.messages["claude:a"][i].Structure = 2
 	}
 	net.sync()
 
@@ -1082,8 +1086,12 @@ func TestConcurrentReadersShareOneCopy(t *testing.T) {
 	desk.src.put("claude:a", "A", 1000, "one", "two", "three")
 	// These copy-lifecycle checks use current-format messages; legacy
 	// format probing is covered separately in structure_test.go.
+	sa := desk.src.sessions["claude:a"]
+	sa.Structure = 2
+	desk.src.sessions["claude:a"] = sa
 	for i := range desk.src.messages["claude:a"] {
 		desk.src.messages["claude:a"][i].Kind = "text"
+		desk.src.messages["claude:a"][i].Structure = 2
 	}
 	net.sync()
 
@@ -1263,8 +1271,12 @@ func TestCopyStopsAtTheSizeLimit(t *testing.T) {
 	desk.src.put("claude:a", "A", 1000, empty...)
 	// These copy-lifecycle checks use current-format messages; legacy
 	// format probing is covered separately in structure_test.go.
+	sa := desk.src.sessions["claude:a"]
+	sa.Structure = 2
+	desk.src.sessions["claude:a"] = sa
 	for i := range desk.src.messages["claude:a"] {
 		desk.src.messages["claude:a"][i].Kind = "text"
+		desk.src.messages["claude:a"][i].Structure = 2
 	}
 	net.sync()
 	limits(t, 2000, maxCopyPages)

@@ -117,10 +117,7 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 	epochMismatch := cand.NodeEpoch != "" && have.Epoch != cand.NodeEpoch
 	fresh := cached && have.Rev >= cand.Rev && !epochMismatch
 
-	s.mu.Lock()
-	probedRev, probed := s.probed[[2]string{p.ID, cand.Key}]
-	s.mu.Unlock()
-	needsFormat := cached && (have.Format < 1 || have.StructureLevel == nil) && (!probed || probedRev != cand.Rev)
+	needsFormat := cached && needsStructureUpgrade(have.Format, have.StructureLevel) && !s.isProbed(p.ID, p.ID, cand.Key, cand.Rev)
 	if fresh && !needsFormat {
 		return
 	}
@@ -132,7 +129,7 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 			return
 		}
 		if noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
-			s.setProbed(p.ID, cand.Key, cand.Rev)
+			s.setProbed(p.ID, p.ID, cand.Key, cand.Rev)
 			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 			return
 		}
@@ -143,7 +140,7 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 		return
 	}
 	if made.Complete && made.Rev >= cand.Rev {
-		s.updatePushProbed(p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel)
+		s.updateProbed(p.ID, p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel)
 	}
 	s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 }
@@ -336,11 +333,9 @@ pages:
 		return Cached{}, false, err
 	}
 	if complete {
-		s.updatePushProbed(targetNode, key, rev, format, level)
+		s.updateProbed(archivePeer.ID, targetNode, key, rev, format, level)
 	} else {
-		s.mu.Lock()
-		delete(s.probed, [2]string{targetNode, key})
-		s.mu.Unlock()
+		s.clearProbed(archivePeer.ID, targetNode, key)
 	}
 	made, _, err = s.Store.Cached(ctx, targetNode, key)
 	return made, archiveStale, err

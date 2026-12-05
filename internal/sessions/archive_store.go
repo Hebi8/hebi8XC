@@ -1019,7 +1019,7 @@ func (s *Store) MirrorCandidates(ctx context.Context, node string) ([]mirrorCand
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
-		    OR ((c.format < 1 OR cs.level IS NULL) AND s.messages > 0)
+		    OR ((c.format < 1 OR cs.level IS NULL OR cs.level < 2) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 		  )
@@ -1563,7 +1563,7 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
-		    OR ((c.format < 1 OR cs.level IS NULL) AND s.messages > 0)
+		    OR ((c.format < 1 OR cs.level IS NULL OR cs.level < 2) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 		  )`
@@ -1608,7 +1608,7 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 			epochMismatch := r.NodeEpoch != "" && r.CopyEpoch != r.NodeEpoch
 			fresh := r.HasCopy && r.CopyRev >= r.Rev && !epochMismatch
 			probedRev, wasProbed := probed[r.Key]
-			needsFormat := r.HasCopy && r.Messages > 0 && (r.Format < 1 || r.StructureLevel == nil) && (!wasProbed || probedRev != r.Rev)
+			needsFormat := r.HasCopy && r.Messages > 0 && needsStructureUpgrade(r.Format, r.StructureLevel) && (!wasProbed || probedRev != r.Rev)
 			if fresh && !needsFormat {
 				continue
 			}

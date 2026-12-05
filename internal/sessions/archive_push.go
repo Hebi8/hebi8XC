@@ -182,25 +182,47 @@ func (s *Service) clearPushCursor(peerID string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) setProbed(node, key string, rev int64) {
+type probedKey struct {
+	provider string
+	node     string
+	key      string
+}
+
+func pushProvider(peerID string) string { return "push:" + peerID }
+
+func (s *Service) isProbed(provider, node, key string, rev int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	probedRev, ok := s.probed[probedKey{provider: provider, node: node, key: key}]
+	return ok && probedRev == rev
+}
+
+func (s *Service) setProbed(provider, node, key string, rev int64) {
 	s.mu.Lock()
 	if s.probed == nil {
-		s.probed = map[[2]string]int64{}
+		s.probed = map[probedKey]int64{}
 	}
-	s.probed[[2]string{node, key}] = rev
+	s.probed[probedKey{provider: provider, node: node, key: key}] = rev
 	s.mu.Unlock()
 }
 
-func (s *Service) updatePushProbed(node, key string, rev int64, format int, level *int) {
+func (s *Service) clearProbed(provider, node, key string) {
+	s.mu.Lock()
+	delete(s.probed, probedKey{provider: provider, node: node, key: key})
+	s.mu.Unlock()
+}
+
+func (s *Service) updateProbed(provider, node, key string, rev int64, format int, level *int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if format < 1 || level == nil {
+	pk := probedKey{provider: provider, node: node, key: key}
+	if needsStructureUpgrade(format, level) {
 		if s.probed == nil {
-			s.probed = map[[2]string]int64{}
+			s.probed = map[probedKey]int64{}
 		}
-		s.probed[[2]string{node, key}] = rev
+		s.probed[pk] = rev
 	} else {
-		delete(s.probed, [2]string{node, key})
+		delete(s.probed, pk)
 	}
 }
 
@@ -399,10 +421,11 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 	s.mu.Lock()
 	var probed map[string]int64
 	if len(s.probed) > 0 {
+		wantProvider := pushProvider(caller.ID)
 		probed = make(map[string]int64)
 		for k, rev := range s.probed {
-			if k[0] == caller.ID {
-				probed[k[1]] = rev
+			if k.provider == wantProvider && k.node == caller.ID {
+				probed[k.key] = rev
 			}
 		}
 	}
@@ -579,8 +602,8 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		}
 		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
 		if cached && have.Epoch == req.Epoch && (have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade)) {
-			if have.Format < 1 || have.StructureLevel == nil {
-				s.setProbed(caller.ID, req.Key, req.Rev)
+			if needsStructureUpgrade(have.Format, have.StructureLevel) {
+				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
 			}
 			return pushMessagesReply{OK: true, Done: true, AlreadyFresh: true}, nil
 		}
@@ -623,7 +646,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
 			}
-			s.updatePushProbed(caller.ID, req.Key, req.Rev, req.Format, req.StructureLevel)
+			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, req.Format, req.StructureLevel)
 			return pushMessagesReply{OK: true, Gen: gen, Done: true}, nil
 		}
 
@@ -716,7 +739,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		s.updatePushProbed(caller.ID, req.Key, draft.rev, format, level)
+		s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level)
 		return pushMessagesReply{OK: true, Gen: draft.gen, Done: true}, nil
 	}
 
@@ -751,8 +774,8 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 		}
 		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
 		if have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade) {
-			if have.Format < 1 || have.StructureLevel == nil {
-				s.setProbed(caller.ID, req.Key, req.Rev)
+			if needsStructureUpgrade(have.Format, have.StructureLevel) {
+				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
 			}
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
 		}
@@ -768,7 +791,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, format, level, req.AppendBaseHash); err != nil {
 				return pushMessagesReply{}, err
 			}
-			s.updatePushProbed(caller.ID, req.Key, req.Rev, format, level)
+			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -802,7 +825,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			if err := s.Store.AppendToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, req.AppendBaseHash, keep, prefixHash); err != nil {
 				return pushMessagesReply{}, err
 			}
-			s.updatePushProbed(caller.ID, req.Key, req.Rev, format, level)
+			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -909,7 +932,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		s.updatePushProbed(caller.ID, req.Key, draft.rev, format, level)
+		s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level)
 		return pushMessagesReply{OK: true, Gen: draft.appendBaseGen, Done: true}, nil
 	}
 

@@ -446,3 +446,132 @@ func TestMirrorAndArchiveFetchRecordProbedForTextOnlyCopies(t *testing.T) {
 		}
 	}
 }
+
+func TestReadUpgradesFormat1Level1ToLevel2SameRev(t *testing.T) {
+	desk, laptop, net := pair(t)
+	desk.src.put("codex:lvl12", "Level 1 to 2", 1000, "edited file")
+	m := &desk.src.messages["codex:lvl12"][0]
+	m.Role = "assistant"
+	m.Kind = "text"
+	m.Structure = 1
+	m.Calls = []Call{{Call: "c1", Tool: "edit"}}
+	s := desk.src.sessions["codex:lvl12"]
+	s.Structure = 1
+	desk.src.sessions["codex:lvl12"] = s
+
+	desk.src.put("codex:stay1", "Stays Level 1", 1000, "still level 1")
+	m2 := &desk.src.messages["codex:stay1"][0]
+	m2.Role = "assistant"
+	m2.Kind = "text"
+	m2.Structure = 1
+	s2 := desk.src.sessions["codex:stay1"]
+	s2.Structure = 1
+	desk.src.sessions["codex:stay1"] = s2
+
+	net.sync()
+	if _, r, err := laptop.readAll("desk", "codex:lvl12", 10); err != nil || r.Format != 1 || r.StructureLevel == nil || *r.StructureLevel != 1 {
+		t.Fatalf("initial read lvl12 = %+v %v, want format=1 level=1", r, err)
+	}
+	if _, r, err := laptop.readAll("desk", "codex:stay1", 10); err != nil || r.Format != 1 || r.StructureLevel == nil || *r.StructureLevel != 1 {
+		t.Fatalf("initial read stay1 = %+v %v, want format=1 level=1", r, err)
+	}
+
+	// Upgrade codex:lvl12 from StructureLevel 1 -> 2 at the same rev without changing rev.
+	m.Structure = 2
+	m.Calls = []Call{{Call: "c1", Tool: "edit", Files: []File{{Path: "/home/alice/a.go", Op: "change"}}}}
+	s.Structure = 2
+	desk.src.sessions["codex:lvl12"] = s
+	if _, err := desk.Store.db.Exec(`UPDATE sessions SET structure = 2 WHERE node = ? AND key = 'codex:lvl12'`, desk.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ordinary Read must probe and upgrade codex:lvl12 to StructureLevel=2.
+	_, r, err := laptop.readAll("desk", "codex:lvl12", 10)
+	if err != nil || r.From != "peer" || r.StructureLevel == nil || *r.StructureLevel != 2 || len(r.Messages[0].Calls[0].Files) != 1 {
+		t.Fatalf("ordinary Read level 1->2 upgrade = from=%q level=%v msgs=%+v err=%v", r.From, r.StructureLevel, r.Messages, err)
+	}
+	// Subsequent Read of upgraded level=2 copy must serve from cache with 0 network calls.
+	net.reqMu.Lock()
+	net.requests = nil
+	net.reqMu.Unlock()
+	if _, r, err := laptop.readAll("desk", "codex:lvl12", 10); err != nil || r.From != "cache" {
+		t.Fatalf("subsequent read of level=2 = from=%q err=%v", r.From, err)
+	}
+	net.reqMu.Lock()
+	reqs := append([]string(nil), net.requests...)
+	net.reqMu.Unlock()
+	if len(reqs) != 0 {
+		t.Fatalf("upgraded level=2 copy triggered extra network requests: %v", reqs)
+	}
+
+	// codex:stay1 stays at level=1: probes once, then subsequent reads send 0 requests.
+	net.reqMu.Lock()
+	net.requests = nil
+	net.reqMu.Unlock()
+	for range 3 {
+		if _, _, err := laptop.readAll("desk", "codex:stay1", 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	net.reqMu.Lock()
+	stayReqs := append([]string(nil), net.requests...)
+	net.reqMu.Unlock()
+	if len(stayReqs) != 1 {
+		t.Fatalf("level=1 non-upgrading copy sent %d requests across 3 reads (%v), want exactly 1 probe", len(stayReqs), stayReqs)
+	}
+}
+
+func TestArchiveProbedDoesNotSuppressOnlineOriginUpgrade(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive, arch.Self.Archive = true, true
+
+	// Origin initially serves text-only (Format=0, StructureLevel=0); archive mirrors it.
+	desk.src.put("codex:archplain", "Plain then rich", 1000, "hello")
+	desk.SyncLocal(ctx)
+	arch.Round(ctx)
+	laptop.Round(ctx)
+
+	// Origin goes offline; laptop reads text-only copy from archive.
+	desk.online = false
+	if _, r, err := laptop.readAll("desk", "codex:archplain", 10); err != nil || r.From != "archive" || r.Format != 0 {
+		t.Fatalf("read from archive = from=%q format=%d err=%v", r.From, r.Format, err)
+	}
+
+	// Second read while origin is still offline must NOT re-probe archive.
+	net.reqMu.Lock()
+	net.requests = nil
+	net.reqMu.Unlock()
+	if _, r, err := laptop.readAll("desk", "codex:archplain", 10); err != nil || r.From != "cache" {
+		t.Fatalf("second offline read = from=%q err=%v", r.From, err)
+	}
+	net.reqMu.Lock()
+	offReqs := append([]string(nil), net.requests...)
+	net.reqMu.Unlock()
+	if len(offReqs) != 0 {
+		t.Fatalf("second offline read hit archive again: %v", offReqs)
+	}
+
+	// Origin upgrades in-place (same rev) to Format=1, StructureLevel=2 and comes back online.
+	m := &desk.src.messages["codex:archplain"][0]
+	m.Role = "assistant"
+	m.Kind = "text"
+	m.Structure = 2
+	m.Calls = []Call{{Call: "c1", Tool: "edit", Files: []File{{Path: "/home/alice/b.go", Op: "change"}}}}
+	s := desk.src.sessions["codex:archplain"]
+	s.Structure = 2
+	desk.src.sessions["codex:archplain"] = s
+	if _, err := desk.Store.db.Exec(`UPDATE sessions SET structure = 2 WHERE node = 'd1' AND key = 'codex:archplain'`); err != nil {
+		t.Fatal(err)
+	}
+	desk.online = true
+
+	// Ordinary Read must NOT be suppressed by archive's probed entry: must upgrade from online origin!
+	_, r, err := laptop.readAll("desk", "codex:archplain", 10)
+	if err != nil || r.From != "peer" || r.Format != 1 || r.StructureLevel == nil || *r.StructureLevel != 2 {
+		t.Fatalf("online origin upgrade after archive plain read = from=%q format=%d level=%v err=%v, want peer format=1 level=2",
+			r.From, r.Format, r.StructureLevel, err)
+	}
+}
