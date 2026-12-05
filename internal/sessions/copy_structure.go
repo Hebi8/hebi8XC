@@ -1,5 +1,21 @@
 package sessions
 
+import "errors"
+
+const (
+	// copyFidelityWire indicates a copy fetched under standard Protocol 1 wire
+	// limits (4 KiB per call input/output, 512 KiB calls budget).
+	copyFidelityWire = 0
+	// copyFidelityArchive indicates an archive-grade copy (64 KiB per call
+	// input/output, 2 MiB calls budget) from outbound push, archive relay, or
+	// /v1/sessions/messages?archive=1.
+	copyFidelityArchive = 1
+)
+
+// errFidelityDowngrade is returned when a lower-fidelity copy attempts to
+// overwrite a complete higher-fidelity copy of the same (epoch, rev).
+var errFidelityDowngrade = errors.New("copy fidelity downgrade refused")
+
 // A separate table keeps the declaration additive and rollback-safe. Any old
 // writer changing content invalidates it; new writers record it after content
 // in the same transaction. Generation/revision also bind it to the actual copy.
@@ -45,6 +61,23 @@ func needsStructureUpgrade(format int, level *int) bool {
 	return format < 1 || level == nil || *level < supportedStructureLevel
 }
 
+// levelRank maps an optional structure declaration to an orderable integer
+// (-1 for unknown/absent, 0 text-only, 1 calls/thinking, 2 file records).
+func levelRank(level *int) int {
+	if level == nil {
+		return -1
+	}
+	return *level
+}
+
+// maxLevelPtr returns the higher of two optional structure declarations.
+func maxLevelPtr(a, b *int) *int {
+	if levelRank(a) >= levelRank(b) {
+		return cloneIntPtr(a)
+	}
+	return cloneIntPtr(b)
+}
+
 // noStructureUpgrade reports whether a candidate copy with (newFormat, newLevel)
 // offers no richer format or structure level than an existing copy (haveFormat, haveLevel).
 func noStructureUpgrade(haveFormat int, haveLevel *int, newFormat int, newLevel *int) bool {
@@ -58,4 +91,19 @@ func noStructureUpgrade(haveFormat int, haveLevel *int, newFormat int, newLevel 
 		return false
 	}
 	return *newLevel <= *haveLevel
+}
+
+// needsCopyUpgrade reports whether a cached copy still has room to upgrade
+// either its structure level or (on archive nodes) its call fidelity.
+func needsCopyUpgrade(format int, level *int, fidelity int, wantArchiveFidelity bool) bool {
+	return needsStructureUpgrade(format, level) || (wantArchiveFidelity && fidelity < copyFidelityArchive)
+}
+
+// noCopyUpgrade reports whether a candidate offers neither richer structure nor
+// higher fidelity than the existing copy (when archive fidelity is desired).
+func noCopyUpgrade(haveFormat int, haveLevel *int, haveFidelity int, newFormat int, newLevel *int, newFidelity int, wantArchiveFidelity bool) bool {
+	if wantArchiveFidelity && haveFidelity < copyFidelityArchive && newFidelity >= copyFidelityArchive {
+		return false
+	}
+	return noStructureUpgrade(haveFormat, haveLevel, newFormat, newLevel)
 }

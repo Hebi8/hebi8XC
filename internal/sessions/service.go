@@ -66,18 +66,19 @@ type Service struct {
 	Now               func() time.Time
 	Log               *slog.Logger
 
-	mu          sync.Mutex
-	unshared    string // why the sessions of this machine are not shared; "" if they are
-	localReady  bool   // true once SetLocal has succeeded in this process
-	refreshed   time.Time
-	said        map[string]string // last message logged per subject
-	pulling     sync.Mutex        // one feed is read at a time
-	evictMu     sync.Mutex        // serialize copy eviction passes
-	copying     map[[2]string]*copyLock
-	probed      map[probedKey]int64      // session revision last probed without newer structure, per provider
-	pushDrafts  map[[2]string]*pushDraft // in-flight multi-page archive push copies
-	pushCursors map[string]pushCursor    // per-archive continuation cursor for candidate pagination
-	pushMore    bool                     // last Round left more archive push work pending
+	mu           sync.Mutex
+	unshared     string // why the sessions of this machine are not shared; "" if they are
+	localReady   bool   // true once SetLocal has succeeded in this process
+	refreshed    time.Time
+	said         map[string]string // last message logged per subject
+	pulling      sync.Mutex        // one feed is read at a time
+	evictMu      sync.Mutex        // serialize copy eviction passes
+	copying      map[[2]string]*copyLock
+	probed       map[probedKey]int64      // session revision last probed without newer structure, per provider
+	lastPushSeen map[string]time.Time     // peerID -> last inbound /v1/archive/push/* timestamp
+	pushDrafts   map[[2]string]*pushDraft // in-flight multi-page archive push copies
+	pushCursors  map[string]pushCursor    // per-archive continuation cursor for candidate pagination
+	pushMore     bool                     // last Round left more archive push work pending
 }
 
 // copyLock coordinates readers, copy writers, and LRU evictors for one
@@ -429,14 +430,15 @@ type changesPage struct {
 // Epoch and Rev say which feed, and which revision of the session in it,
 // the messages belong to. Epoch was added later and may be missing.
 type messagesPage struct {
-	StructureLevel *int      `json:"structure_level,omitempty"`
-	Format         int       `json:"format,omitempty"`
-	Epoch          string    `json:"epoch"`
-	Rev            int64     `json:"rev"`
-	Messages       []Message `json:"messages"`
-	More           bool      `json:"more"`
-	Incomplete     bool      `json:"incomplete,omitempty"`
-	Stale          bool      `json:"stale,omitempty"`
+	StructureLevel  *int      `json:"structure_level,omitempty"`
+	Format          int       `json:"format,omitempty"`
+	Epoch           string    `json:"epoch"`
+	Rev             int64     `json:"rev"`
+	Messages        []Message `json:"messages"`
+	More            bool      `json:"more"`
+	Incomplete      bool      `json:"incomplete,omitempty"`
+	Stale           bool      `json:"stale,omitempty"`
+	ArchiveFidelity bool      `json:"archive_fidelity,omitempty"`
 }
 
 // fit returns how many of the items fit into PageBudget bytes of JSON, at
@@ -496,16 +498,16 @@ func (s *Service) LocalChanges(ctx context.Context, after int64, limit int) (cha
 // LocalMessages answers a peer that reads a session of this machine. Only
 // sessions that are in the feed can be read.
 func (s *Service) LocalMessages(ctx context.Context, key string, after int64, limit int) (messagesPage, error) {
-	return s.localMessages(ctx, key, after, limit, clampMessage)
+	return s.localMessages(ctx, key, after, limit, clampMessage, false)
 }
 
 // LocalArchiveMessages reads a local session page with ArchiveCallBytes (64 KiB)
-// call fidelity for outbound archive push.
+// call fidelity for outbound archive push and /v1/sessions/messages?archive=1.
 func (s *Service) LocalArchiveMessages(ctx context.Context, key string, after int64, limit int) (messagesPage, error) {
-	return s.localMessages(ctx, key, after, limit, clampArchiveMessage)
+	return s.localMessages(ctx, key, after, limit, clampArchiveMessage, true)
 }
 
-func (s *Service) localMessages(ctx context.Context, key string, after int64, limit int, clampFn func(Message) Message) (messagesPage, error) {
+func (s *Service) localMessages(ctx context.Context, key string, after int64, limit int, clampFn func(Message) Message, archiveFidelity bool) (messagesPage, error) {
 	if s.Source == nil {
 		return messagesPage{}, ErrNotFound
 	}
@@ -531,7 +533,15 @@ func (s *Service) localMessages(ctx context.Context, key string, after int64, li
 	for i := range msgs {
 		msgs[i] = clampFn(msgs[i])
 	}
-	return messagesPage{Epoch: epoch, Rev: rev, Messages: msgs, More: more, Format: format, StructureLevel: structureLevel(sess, msgs)}, nil
+	return messagesPage{
+		Epoch:           epoch,
+		Rev:             rev,
+		Messages:        msgs,
+		More:            more,
+		Format:          format,
+		StructureLevel:  structureLevel(sess, msgs),
+		ArchiveFidelity: archiveFidelity,
+	}, nil
 }
 
 // maxPullPages bounds one Pull. A feed longer than that is continued in
@@ -975,7 +985,7 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 	fresh := cached && epochMatch && have.Rev >= rev
 
 	why, code := "is offline", CodeOffline
-	wantUpgrade := cached && needsStructureUpgrade(have.Format, have.StructureLevel) && !(s.Archive && gone)
+	wantUpgrade := cached && needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, s.Archive) && !(s.Archive && gone)
 	if !fresh || wantUpgrade {
 		allPeers := s.Peers()
 		originProbedNoChange := false
@@ -999,8 +1009,15 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 					}
 					var probe messagesPage
 					path := "/v1/sessions/messages?key=" + url.QueryEscape(key) + "&after=0&limit=1"
+					if s.Archive {
+						path += "&archive=1"
+					}
 					err := s.Fetch(ctx, p, path, &probe)
-					if err == nil && noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
+					probeFidelity := copyFidelityWire
+					if s.Archive && probe.ArchiveFidelity {
+						probeFidelity = copyFidelityArchive
+					}
+					if err == nil && noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, probe.Format, probe.StructureLevel, probeFidelity, s.Archive) {
 						s.setProbed(p.ID, n.ID, key, rev)
 						originProbedNoChange = true
 						break
@@ -1017,6 +1034,11 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 					out.CachedAt = &at
 					out.Incomplete = !made.Complete
 					return made, nil
+				}
+				if errors.Is(err, errFidelityDowngrade) {
+					s.setProbed(p.ID, n.ID, key, rev)
+					originProbedNoChange = true
+					break
 				}
 				if errors.Is(err, ErrFeedChanged) {
 					// What is on record about this node is being replaced; an
@@ -1080,16 +1102,30 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 	if err != nil {
 		return Cached{}, err
 	}
+	have, cached, err := s.Store.Cached(ctx, p.ID, key)
+	if err != nil {
+		return Cached{}, err
+	}
 	s.deletePushDraft([2]string{p.ID, key})
 	gen, err := s.Store.NewCopy(ctx, p.ID, key)
 	if err != nil {
 		return Cached{}, err
 	}
+	dropGen := gen
 	defer func() {
 		if err != nil {
-			s.Store.DropCopy(context.WithoutCancel(ctx), p.ID, key, gen)
+			s.Store.DropCopy(context.WithoutCancel(ctx), p.ID, key, dropGen)
 		}
 	}()
+
+	clampFn := clampMessage
+	archiveSuffix := ""
+	allArchiveFidelity := false
+	if s.Archive {
+		clampFn = clampArchiveMessage
+		archiveSuffix = "&archive=1"
+		allArchiveFidelity = true
+	}
 
 	var rev, after int64
 	format := 0
@@ -1100,7 +1136,7 @@ pages:
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
 		path := "/v1/sessions/messages?key=" + url.QueryEscape(key) +
-			"&after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(MaxPage)
+			"&after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(MaxPage) + archiveSuffix
 		if err := s.Fetch(ctx, p, path, &pg); err != nil {
 			return Cached{}, err
 		}
@@ -1113,10 +1149,25 @@ pages:
 		if len(pg.Messages) > MaxPage {
 			return Cached{}, errors.New("the answer is not a page of a session")
 		}
+		if s.Archive && !pg.ArchiveFidelity {
+			allArchiveFidelity = false
+		}
 		if n == 0 {
 			rev = pg.Rev
 			format = pg.Format
 			level = pg.StructureLevel
+			pageFidelity := copyFidelityWire
+			if allArchiveFidelity {
+				pageFidelity = copyFidelityArchive
+			}
+			// Monotonic fidelity early stop: avoid fetching remaining pages if
+			// we already hold a complete higher-fidelity copy of the same
+			// (epoch, rev) with equal or richer structure.
+			if cached && have.Complete && (feed.Epoch == "" || have.Epoch == feed.Epoch) &&
+				have.Rev == rev && have.Fidelity > pageFidelity &&
+				noStructureUpgrade(have.Format, have.StructureLevel, format, level) {
+				return Cached{}, errFidelityDowngrade
+			}
 		} else {
 			// A growing session can change between pages. Keep the first
 			// revision and the lowest format so a later read can refresh it.
@@ -1135,7 +1186,7 @@ pages:
 				return Cached{}, errors.New("the session does not go forward")
 			}
 			after = m.ID
-			m = clampMessage(m)
+			m = clampFn(m)
 			ms := MessageSize(m)
 			if size += ms; size > maxCopyBytes {
 				if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
@@ -1154,10 +1205,29 @@ pages:
 			break
 		}
 	}
-	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, gen, rev, complete, format, level, prefixHash, false); err != nil {
+
+	fidelity := copyFidelityWire
+	if allArchiveFidelity {
+		fidelity = copyFidelityArchive
+	}
+	rec, err := s.maybeReconcileDegradedCopy(ctx, p.ID, key, feed.Epoch, have, cached, gen, format, level, fidelity, prefixHash)
+	if err != nil {
 		return Cached{}, err
 	}
-	s.clearProbed(p.ID, p.ID, key)
+	if rec.rejected {
+		s.Store.DropCopy(context.WithoutCancel(ctx), p.ID, key, gen)
+		s.setProbed(p.ID, p.ID, key, rev)
+		return have, nil
+	}
+	dropGen = rec.gen
+	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, rec.gen, rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+		return Cached{}, err
+	}
+	if rec.merged {
+		s.updateProbedWithFidelity(p.ID, p.ID, key, rev, rec.format, rec.level, rec.fidelity, s.Archive)
+	} else {
+		s.clearProbed(p.ID, p.ID, key)
+	}
 	made, _, err = s.Store.Cached(ctx, p.ID, key)
 	return made, err
 }

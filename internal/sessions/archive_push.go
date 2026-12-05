@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	pushDraftTTL  = 10 * time.Minute
-	maxPushResets = 8
+	pushDraftTTL    = 10 * time.Minute
+	pushYieldWindow = 2 * Interval
+	maxPushResets   = 8
 )
 
 // Variables so deterministic tests can exercise batching, draft cap, and pacing bounds.
@@ -212,11 +213,38 @@ func (s *Service) clearProbed(provider, node, key string) {
 	s.mu.Unlock()
 }
 
+func (s *Service) recordPushSeen(peerID string) {
+	if peerID == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.lastPushSeen == nil {
+		s.lastPushSeen = make(map[string]time.Time)
+	}
+	s.lastPushSeen[peerID] = s.now()
+	s.mu.Unlock()
+}
+
+func (s *Service) pushRecentlyActive(peerID string) bool {
+	s.mu.Lock()
+	t, ok := s.lastPushSeen[peerID]
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	elapsed := s.now().Sub(t)
+	return elapsed >= 0 && elapsed < pushYieldWindow
+}
+
 func (s *Service) updateProbed(provider, node, key string, rev int64, format int, level *int) {
+	s.updateProbedWithFidelity(provider, node, key, rev, format, level, copyFidelityArchive, false)
+}
+
+func (s *Service) updateProbedWithFidelity(provider, node, key string, rev int64, format int, level *int, fidelity int, wantArchiveFidelity bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pk := probedKey{provider: provider, node: node, key: key}
-	if needsStructureUpgrade(format, level) {
+	if needsCopyUpgrade(format, level, fidelity, wantArchiveFidelity) {
 		if s.probed == nil {
 			s.probed = map[probedKey]int64{}
 		}
@@ -416,6 +444,7 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushStateReply{}, pushBadRequestError{"invalid caller"}
 	}
+	s.recordPushSeen(caller.ID)
 	s.sweepExpiredPushDrafts(ctx)
 
 	s.mu.Lock()
@@ -485,6 +514,7 @@ func (s *Service) AcceptPushSessions(ctx context.Context, caller Peer, req pushS
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushSessionsReply{}, pushBadRequestError{"invalid caller"}
 	}
+	s.recordPushSeen(caller.ID)
 	if req.Epoch == "" || req.After < 0 || len(req.Changes) > MaxPage {
 		return pushSessionsReply{}, pushBadRequestError{"the request is not a valid page of a session feed"}
 	}
@@ -553,6 +583,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	if caller.ID == "" || caller.ID == s.Self.ID {
 		return pushMessagesReply{}, pushBadRequestError{"invalid caller"}
 	}
+	s.recordPushSeen(caller.ID)
 	if req.Key == "" || req.Epoch == "" || req.Rev <= 0 || req.Page < 0 || req.Page >= maxCopyPages || len(req.Messages) > MaxPage {
 		return pushMessagesReply{}, pushBadRequestError{"the request is not a valid page of a session"}
 	}
@@ -600,7 +631,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 				return pushMessagesReply{}, ErrFeedChanged
 			}
 		}
-		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
+		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel) && have.Fidelity >= copyFidelityArchive
 		if cached && have.Epoch == req.Epoch && (have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade)) {
 			if needsStructureUpgrade(have.Format, have.StructureLevel) {
 				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
@@ -642,12 +673,22 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		done := !req.More || len(req.Messages) == 0 || cutAtMax || req.Page == maxCopyPages-1
 		if done {
 			complete := !cutAtMax && (!req.More || len(req.Messages) == 0)
-			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, gen, req.Rev, complete, req.Format, req.StructureLevel, prefixHash, false); err != nil {
+			rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, req.Epoch, have, cached, gen, req.Format, req.StructureLevel, copyFidelityArchive, prefixHash)
+			if err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
 			}
-			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, req.Format, req.StructureLevel)
-			return pushMessagesReply{OK: true, Gen: gen, Done: true}, nil
+			if rec.rejected {
+				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
+				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
+				return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+			}
+			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, rec.gen, req.Rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, rec.gen)
+				return pushMessagesReply{}, err
+			}
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, rec.format, rec.level, rec.fidelity, true)
+			return pushMessagesReply{OK: true, Gen: rec.gen, Done: true}, nil
 		}
 
 		s.savePushDraft(ctx, draftKey, pushDraft{
@@ -735,12 +776,27 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	if done {
 		s.deletePushDraft(draftKey)
 		complete := !cutAtMax && !req.More
-		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, draft.gen, draft.rev, complete, format, level, prefixHash, false); err != nil {
+		have, cached, err := s.Store.Cached(ctx, caller.ID, req.Key)
+		if err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level)
-		return pushMessagesReply{OK: true, Gen: draft.gen, Done: true}, nil
+		rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, draft.epoch, have, cached, draft.gen, format, level, copyFidelityArchive, prefixHash)
+		if err != nil {
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			return pushMessagesReply{}, err
+		}
+		if rec.rejected {
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev)
+			return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+		}
+		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, rec.gen, draft.rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, rec.gen)
+			return pushMessagesReply{}, err
+		}
+		s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, rec.format, rec.level, rec.fidelity, true)
+		return pushMessagesReply{OK: true, Gen: rec.gen, Done: true}, nil
 	}
 
 	draft.page = req.Page
@@ -772,7 +828,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			have.gen != req.AppendBaseGen || have.LastID != req.AppendAfterID || have.PrefixHash != req.AppendBaseHash {
 			return pushMessagesReply{}, ErrFeedChanged
 		}
-		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
+		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel) && have.Fidelity >= copyFidelityArchive
 		if have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade) {
 			if needsStructureUpgrade(have.Format, have.StructureLevel) {
 				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
@@ -788,10 +844,12 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			if req.More {
 				return pushMessagesReply{}, pushBadRequestError{"empty append page with more=true"}
 			}
-			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, format, level, req.AppendBaseHash); err != nil {
+			bumpFormat := max(have.Format, format)
+			bumpLevel := maxLevelPtr(have.StructureLevel, level)
+			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, bumpFormat, bumpLevel, copyFidelityArchive, req.AppendBaseHash); err != nil {
 				return pushMessagesReply{}, err
 			}
-			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level)
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, bumpFormat, bumpLevel, copyFidelityArchive, true)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -822,10 +880,10 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 		done := !req.More || cutAtMax || req.Page == maxCopyPages-1
 		if done {
 			complete := !cutAtMax && !req.More
-			if err := s.Store.AppendToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, req.AppendBaseHash, keep, prefixHash); err != nil {
+			if err := s.Store.AppendToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, copyFidelityArchive, req.AppendBaseHash, keep, prefixHash); err != nil {
 				return pushMessagesReply{}, err
 			}
-			s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level)
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level, copyFidelityArchive, true)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -928,11 +986,11 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 	if done {
 		s.deletePushDraft(draftKey)
 		complete := !cutAtMax && !req.More
-		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, draft.appendBaseHash, prefixHash); err != nil {
+		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, copyFidelityArchive, draft.appendBaseHash, prefixHash); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		s.updateProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level)
+		s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level, copyFidelityArchive, true)
 		return pushMessagesReply{OK: true, Gen: draft.appendBaseGen, Done: true}, nil
 	}
 

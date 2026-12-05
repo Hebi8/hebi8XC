@@ -34,6 +34,7 @@ const (
 	flagHasCallError        int64 = 1 << 4 // some call has c.Error == true
 	flagHasZeroTS           int64 = 1 << 5 // some message has m.Time == 0 (effective time is session UpdatedAt)
 	flagHasNonUser          int64 = 1 << 6 // some message has m.Role != "user"
+	flagHasStructured       int64 = 1 << 7 // some message carries structured metadata (kind, calls, thinking, usage, model)
 )
 
 // nextPrefixHash computes the deterministic rolling prefix hash over clamped
@@ -174,6 +175,9 @@ func buildChunkMeta(msgs []Message) (minTS, maxTS, flags int64, gramCount int, g
 		}
 		if m.Kind == "" {
 			flags |= flagHasEmptyKind
+		}
+		if msgHasStructure(m) {
+			flags |= flagHasStructured
 		}
 		addGrams(grams, m.Text)
 		addGrams(grams, m.Thinking)

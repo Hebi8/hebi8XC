@@ -1150,6 +1150,7 @@ func (s *Store) Feeds(ctx context.Context) (map[string]Feed, error) {
 type Cached struct {
 	StructureLevel *int
 	Format         int
+	Fidelity       int    // 0 = 4 KiB wire copy, 1 = 64 KiB archive-grade copy
 	Rev            int64  // revision of the session the copy was made from
 	Epoch          string // origin feed epoch the copy was made from, if recorded
 	Complete       bool   // false if the copy stops before the end of the session
@@ -1164,12 +1165,12 @@ type Cached struct {
 func (s *Store) Cached(ctx context.Context, node, key string) (c Cached, ok bool, err error) {
 	var fetched int64
 	err = s.db.QueryRowContext(ctx, `
-		SELECT c.gen, c.rev, c.complete, c.fetched_at, c.format, c.last_id, c.msg_count, c.prefix_hash, cs.level, COALESCE(ss.copy_epoch, '')
+		SELECT c.gen, c.rev, c.complete, c.fetched_at, c.format, c.fidelity, c.last_id, c.msg_count, c.prefix_hash, cs.level, COALESCE(ss.copy_epoch, '')
 		FROM content c
 		LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev
 		LEFT JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
 		WHERE c.node=? AND c.key=?`,
-		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.LastID, &c.MsgCount, &c.PrefixHash, &c.StructureLevel, &c.Epoch)
+		node, key).Scan(&c.gen, &c.Rev, &c.Complete, &fetched, &c.Format, &c.Fidelity, &c.LastID, &c.MsgCount, &c.PrefixHash, &c.StructureLevel, &c.Epoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Cached{}, false, nil
 	}
@@ -1223,10 +1224,10 @@ var ErrFeedChanged = errors.New("the node's session feed changed meanwhile")
 // another one by now, or the session is gone from it, the copy describes
 // something that no longer exists and ErrFeedChanged is returned instead.
 func (s *Store) UseCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int) error {
-	return s.useCopy(ctx, node, key, epoch, gen, rev, complete, format, level, "", false)
+	return s.useCopy(ctx, node, key, epoch, gen, rev, complete, format, level, copyFidelityWire, "", false)
 }
 
-func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int, prefixHash string, allowArchive bool) error {
+func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev int64, complete bool, format int, level *int, fidelity int, prefixHash string, allowArchive bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1263,6 +1264,29 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 	if listed == 0 {
 		return ErrFeedChanged
 	}
+	// Monotonic fidelity guard: never overwrite a complete higher-fidelity copy
+	// of the same (epoch, rev) with a lower-fidelity copy unless structure
+	// genuinely improves (e.g. a light node upgrading a text-only archive copy
+	// from an online origin that just gained structure).
+	var exRev int64
+	var exComplete bool
+	var exFormat, exFidelity int
+	var exLevel *int
+	var exEpoch string
+	exErr := tx.QueryRowContext(ctx, `
+		SELECT c.rev, c.complete, c.format, c.fidelity, cs.level, COALESCE(ss.copy_epoch, '')
+		FROM content c
+		LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
+		LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
+		WHERE c.node = ? AND c.key = ?`, node, key).Scan(&exRev, &exComplete, &exFormat, &exFidelity, &exLevel, &exEpoch)
+	if exErr == nil {
+		if exComplete && exRev == rev && (epoch == "" || exEpoch == "" || exEpoch == epoch) &&
+			exFidelity > fidelity && noStructureUpgrade(exFormat, exLevel, format, level) {
+			return errFidelityDowngrade
+		}
+	} else if !errors.Is(exErr, sql.ErrNoRows) {
+		return exErr
+	}
 	now := s.now().UnixMilli()
 	lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, node, key, gen, prefixHash)
 	if err != nil {
@@ -1273,12 +1297,13 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash, fidelity)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node, key) DO UPDATE SET gen = excluded.gen, rev = excluded.rev,
 		  complete = excluded.complete, fetched_at = excluded.fetched_at, format = excluded.format,
-		  last_id = excluded.last_id, msg_count = excluded.msg_count, prefix_hash = excluded.prefix_hash`,
-		node, key, gen, rev, complete, now, format, lastID, msgCount, prefixHash); err != nil {
+		  last_id = excluded.last_id, msg_count = excluded.msg_count, prefix_hash = excluded.prefix_hash,
+		  fidelity = excluded.fidelity`,
+		node, key, gen, rev, complete, now, format, lastID, msgCount, prefixHash, fidelity); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, gen, rev, level); err != nil {

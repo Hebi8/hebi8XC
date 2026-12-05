@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS content (
   last_id     INTEGER NOT NULL DEFAULT 0,
   msg_count   INTEGER NOT NULL DEFAULT 0,
   prefix_hash TEXT NOT NULL DEFAULT '',
+  fidelity    INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (node, key)
 ) WITHOUT ROWID;
 

@@ -36,7 +36,7 @@ h8c search "retry limit" --project parser --since 2026-10-01 --until 2026-10-15 
 | `--limit N` | hits, or sessions with `--by-session`: 50 by default, at most 500 |
 | `--by-session` | one entry per session instead of one per hit |
 
-Search covers `calls[].output` alongside message body, thinking and `calls[].input`, bounded at 16 KiB per call locally (Wake and Antigravity ACP) and 4 KiB on cached copies and archive nodes. All terms must match in the same field (terms split between input and output do not match). For longer command outputs cut past those bounds, find a message near the call and read it with `h8c show` (section 3). When several terms find nothing, try the most distinctive one alone; the session may word the rest differently. A short number also matches inside longer numbers, such as ids in call inputs or outputs.
+Search covers `calls[].output` alongside message body, thinking and `calls[].input`, bounded at 16 KiB per call locally (Wake and Antigravity ACP), 4 KiB on direct peer copies, and up to 64 KiB on archive nodes and copies fetched from them. All terms must match in the same field (terms split between input and output do not match). For longer command outputs cut past those bounds, find a message near the call and read it with `h8c show` (section 3). When several terms find nothing, try the most distinctive one alone; the session may word the rest differently. A short number also matches inside longer numbers, such as ids in call inputs or outputs.
 
 With `--by-session` the answer has `sessions[]`, each with `ref`, `title`, `project`, `rev`, `hits` (matches in that session), `first` and `last` (lowest and highest matching message id) and `updated_at` (Unix milliseconds). Without it, each of `hits[]` has `ref`, `id`, `rev`, `time` (Unix milliseconds), `agent`, `project_path`, `snippet` (at most 300 characters) and, for a call, `call` (its index in the message), `tool` and `files`. A hit omits the message's role; the window has it, though a relayed text can carry the role `user` (section 6).
 
@@ -118,7 +118,7 @@ Then compare the memory's premise (`成立前提`) with the window and with the 
 
 - Terms: at most 32, 4096 bytes together, none empty. Beyond that the search is refused.
 - Time: each local source gets 8 seconds, each other machine 5, the whole search 10; the command waits 12 for the answer.
-- Work: Wake scans thinking, call inputs/outputs (16 KiB cap) and short terms over the newest 20,000 messages in scope; copies and archive nodes index up to 4 KiB per field; indexed terms, groups, copies and Antigravity sessions (16 KiB call cap) stop after 10,000 candidate messages.
+- Work: Wake scans thinking, call inputs/outputs (16 KiB cap) and short terms over the newest 20,000 messages in scope; direct peer copies index up to 4 KiB per call input/output and archive nodes (plus copies fetched from them) up to 64 KiB; indexed terms, groups, copies and Antigravity sessions (16 KiB call cap) stop after 10,000 candidate messages.
 - Running into a limit returns what was found so far, with `partial` or `scanned_since` and a note, not an error.
 - Answers stay under about 1 MiB, so a window can come back shorter than asked; the anchor is always in it.
 - Errors are one English sentence on stderr with exit status 1, for example `no such session "…" on study`, `no node "…"`, `several nodes are called "…"; use the node id`, `--around requires a positive message id` or `--rev requires --around`.

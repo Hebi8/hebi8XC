@@ -1280,7 +1280,7 @@ func TestSearchCopiesMonotonicThroughOnCandidateLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 		lvl := 2
-		if err := st.useCopy(ctx, "d1", key, "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+		if err := st.useCopy(ctx, "d1", key, "e1", gen, 1, true, 1, &lvl, copyFidelityWire, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1350,7 +1350,7 @@ func TestSearchCopiesMonotonicThroughOnCandidateLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	lvl := 2
-	if err := st2.useCopy(ctx, "d1", "codex:smid", "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+	if err := st2.useCopy(ctx, "d1", "codex:smid", "e1", gen, 1, true, 1, &lvl, copyFidelityWire, "", false); err != nil {
 		t.Fatal(err)
 	}
 	rg0, held, err := st2.SearchCopies(ctx, "d1", SearchQuery{Terms: []string{"boundneedle"}, BySession: true, Limit: 50})
@@ -1395,7 +1395,7 @@ func TestSearchCopiesMonotonicThroughOnCandidateLimit(t *testing.T) {
 		if err := st3.AddToCopy(ctx, "d1", k, g, ms); err != nil {
 			t.Fatal(err)
 		}
-		if err := st3.useCopy(ctx, "d1", k, "e1", g, 1, true, 1, &lvl, "", false); err != nil {
+		if err := st3.useCopy(ctx, "d1", k, "e1", g, 1, true, 1, &lvl, copyFidelityWire, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1495,7 +1495,7 @@ func TestSQLiteReadPathOptimizations(t *testing.T) {
 		if err := st.AddToCopy(ctx, "d1", k, gen, msgs); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.useCopy(ctx, "d1", k, "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+		if err := st.useCopy(ctx, "d1", k, "e1", gen, 1, true, 1, &lvl, copyFidelityWire, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}

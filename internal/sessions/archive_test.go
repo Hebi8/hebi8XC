@@ -733,7 +733,7 @@ func TestCopyFreshnessVerifiesEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := laptop.Store.useCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil, "", true); !errors.Is(err, ErrFeedChanged) {
+	if err := laptop.Store.useCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil, copyFidelityArchive, "", true); !errors.Is(err, ErrFeedChanged) {
 		t.Fatalf("useCopy(allowArchive) with wrong epoch = %v, want ErrFeedChanged", err)
 	}
 	if err := laptop.Store.UseCopy(ctx, "d1", "claude:k1", e1, gen, 99, true, 1, nil); !errors.Is(err, ErrFeedChanged) {
@@ -788,7 +788,7 @@ func TestArchiveMessagesPreservesIncompleteFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	lvl := 2
-	if err := arch.Store.useCopy(ctx, "d1", "claude:big", e1, gen, 1, false, 1, &lvl, "", false); err != nil {
+	if err := arch.Store.useCopy(ctx, "d1", "claude:big", e1, gen, 1, false, 1, &lvl, copyFidelityArchive, "", false); err != nil {
 		t.Fatal(err)
 	}
 

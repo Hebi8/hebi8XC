@@ -244,6 +244,15 @@ func (s *Store) migrateArchive() error {
 			return err
 		}
 	}
+	hasContentFidelity, err := tableHasColumn(tx, "content", "fidelity")
+	if err != nil {
+		return err
+	}
+	if !hasContentFidelity {
+		if _, err := tx.Exec(`ALTER TABLE content ADD COLUMN fidelity INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS session_state_pending_forget ON session_state(node, key) WHERE pending_forget = 1`); err != nil {
 		return err
 	}
@@ -1019,6 +1028,7 @@ func (s *Store) MirrorCandidates(ctx context.Context, node string) ([]mirrorCand
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
+		    OR c.fidelity < 1
 		    OR ((c.format < 1 OR cs.level IS NULL OR cs.level < 2) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
@@ -1234,15 +1244,15 @@ func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after
 
 	var gen, cpRev int64
 	var complete bool
-	var format int
+	var format, fidelity int
 	var level *int
 	var copyEpoch string
 	err = tx.QueryRowContext(ctx, `
-		SELECT c.gen, c.rev, c.complete, c.format, cs.level, COALESCE(ss.copy_epoch, '')
+		SELECT c.gen, c.rev, c.complete, c.format, c.fidelity, cs.level, COALESCE(ss.copy_epoch, '')
 		FROM content c
 		LEFT JOIN copy_structure cs ON cs.node=c.node AND cs.key=c.key AND cs.gen=c.gen AND cs.rev=c.rev
 		LEFT JOIN session_state ss ON ss.node=c.node AND ss.key=c.key
-		WHERE c.node=? AND c.key=?`, node, key).Scan(&gen, &cpRev, &complete, &format, &level, &copyEpoch)
+		WHERE c.node=? AND c.key=?`, node, key).Scan(&gen, &cpRev, &complete, &format, &fidelity, &level, &copyEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return messagesPage{}, ErrNotFound
 	}
@@ -1264,14 +1274,15 @@ func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after
 	epochMismatch := sessionEpoch != "" && copyEpoch != "" && copyEpoch != sessionEpoch
 	stale := epochMismatch || (liveRev > 0 && cpRev < liveRev)
 	return messagesPage{
-		Epoch:          pageEpoch,
-		Rev:            cpRev,
-		Format:         format,
-		StructureLevel: level,
-		Messages:       msgs,
-		More:           more,
-		Incomplete:     !complete,
-		Stale:          stale,
+		Epoch:           pageEpoch,
+		Rev:             cpRev,
+		Format:          format,
+		StructureLevel:  level,
+		Messages:        msgs,
+		More:            more,
+		Incomplete:      !complete,
+		Stale:           stale,
+		ArchiveFidelity: fidelity >= copyFidelityArchive,
 	}, nil
 }
 
@@ -1513,6 +1524,7 @@ type pushCandidateRow struct {
 	PrefixHash     string
 	CopyRev        int64
 	Format         int
+	Fidelity       int
 	StructureLevel *int
 }
 
@@ -1552,6 +1564,7 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 		       COALESCE(c.prefix_hash, ''),
 		       COALESCE(c.rev, 0),
 		       COALESCE(c.format, 0),
+		       COALESCE(c.fidelity, 0),
 		       cs.level
 		FROM sessions s
 		LEFT JOIN content c ON c.node = s.node AND c.key = s.key
@@ -1563,6 +1576,7 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
+		    OR c.fidelity < 1
 		    OR ((c.format < 1 OR cs.level IS NULL OR cs.level < 2) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
@@ -1598,7 +1612,7 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 		for qrows.Next() {
 			var r pushCandidateRow
 			if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.Messages, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy,
-				&r.Gen, &r.Complete, &r.LastID, &r.PrefixHash, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+				&r.Gen, &r.Complete, &r.LastID, &r.PrefixHash, &r.CopyRev, &r.Format, &r.Fidelity, &r.StructureLevel); err != nil {
 				qrows.Close()
 				return Feed{}, nil, err
 			}
@@ -1606,10 +1620,14 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, p
 			lastCur = pushCursor{UpdatedAt: r.UpdatedAt, Key: r.Key}
 
 			epochMismatch := r.NodeEpoch != "" && r.CopyEpoch != r.NodeEpoch
-			fresh := r.HasCopy && r.CopyRev >= r.Rev && !epochMismatch
 			probedRev, wasProbed := probed[r.Key]
-			needsFormat := r.HasCopy && r.Messages > 0 && needsStructureUpgrade(r.Format, r.StructureLevel) && (!wasProbed || probedRev != r.Rev)
-			if fresh && !needsFormat {
+			if r.HasCopy && !epochMismatch && wasProbed && probedRev == r.Rev {
+				continue
+			}
+			fresh := r.HasCopy && r.CopyRev >= r.Rev && !epochMismatch
+			needsFormat := r.HasCopy && r.Messages > 0 && needsStructureUpgrade(r.Format, r.StructureLevel)
+			needsFidelity := r.HasCopy && r.Fidelity < copyFidelityArchive
+			if fresh && !needsFormat && !needsFidelity {
 				continue
 			}
 			rows = append(rows, r)
@@ -1675,6 +1693,14 @@ func (s *Store) hasCopyMessages(ctx context.Context, node, key string, gen int64
 	err := s.db.QueryRowContext(ctx, `
 		SELECT EXISTS(SELECT 1 FROM message_chunks WHERE node = ? AND key = ? AND gen = ?)`,
 		node, key, gen).Scan(&exists)
+	return exists, err
+}
+
+func (s *Store) copyHasFlag(ctx context.Context, node, key string, gen, flag int64) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS(SELECT 1 FROM chunk_index WHERE node = ? AND key = ? AND gen = ? AND (flags & ?) <> 0)`,
+		node, key, gen, flag).Scan(&exists)
 	return exists, err
 }
 
@@ -1760,7 +1786,7 @@ func (s *Store) stagedAppendValid(ctx context.Context, node, key string, baseGen
 
 // BumpCopyRev updates a copy's revision after a metadata-only revision bump
 // with zero chunk writes, verifying baseGen and baseHash atomically.
-func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGen, rev int64, format int, level *int, baseHash string) error {
+func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGen, rev int64, format int, level *int, fidelity int, baseHash string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1796,9 +1822,9 @@ func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGe
 		oldReadAt = now
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE content SET rev = ?, fetched_at = ?, format = ?
+		UPDATE content SET rev = ?, fetched_at = ?, format = ?, fidelity = MAX(fidelity, ?)
 		WHERE node = ? AND key = ? AND gen = ? AND prefix_hash = ?`,
-		rev, now, format, node, key, baseGen, baseHash); err != nil {
+		rev, now, format, fidelity, node, key, baseGen, baseHash); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {
@@ -1822,7 +1848,7 @@ func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGe
 
 // AppendToCopy atomically appends a single-page delta to baseGen (coalescing a
 // small tail chunk when eligible) without rewriting earlier immutable chunks.
-func (s *Store) AppendToCopy(ctx context.Context, node, key, epoch string, baseGen, rev int64, complete bool, format int, level *int, baseHash string, msgs []Message, newPrefixHash string) error {
+func (s *Store) AppendToCopy(ctx context.Context, node, key, epoch string, baseGen, rev int64, complete bool, format int, level *int, fidelity int, baseHash string, msgs []Message, newPrefixHash string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1857,9 +1883,9 @@ func (s *Store) AppendToCopy(ctx context.Context, node, key, epoch string, baseG
 	}
 	now := s.now().UnixMilli()
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?
+		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?, fidelity = MAX(fidelity, ?)
 		WHERE node = ? AND key = ? AND gen = ?`,
-		rev, complete, now, format, lastID, msgCount, prefixHash, node, key, baseGen); err != nil {
+		rev, complete, now, format, lastID, msgCount, prefixHash, fidelity, node, key, baseGen); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {
@@ -1887,7 +1913,7 @@ func (s *Store) AppendToCopy(ctx context.Context, node, key, epoch string, baseG
 // CommitAppendCopy atomically moves chunks staged under negative stagedGen into
 // active baseGen (coalescing the boundary chunk if the tail of baseGen is small)
 // and updates content/copy_structure/copy_meta in one transaction.
-func (s *Store) CommitAppendCopy(ctx context.Context, node, key, epoch string, baseGen, stagedGen, rev int64, complete bool, format int, level *int, baseHash, newPrefixHash string) error {
+func (s *Store) CommitAppendCopy(ctx context.Context, node, key, epoch string, baseGen, stagedGen, rev int64, complete bool, format int, level *int, fidelity int, baseHash, newPrefixHash string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1977,9 +2003,9 @@ func (s *Store) CommitAppendCopy(ctx context.Context, node, key, epoch string, b
 	}
 	now := s.now().UnixMilli()
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?
+		UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?, fidelity = MAX(fidelity, ?)
 		WHERE node = ? AND key = ? AND gen = ?`,
-		rev, complete, now, format, lastID, msgCount, prefixHash, node, key, baseGen); err != nil {
+		rev, complete, now, format, lastID, msgCount, prefixHash, fidelity, node, key, baseGen); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, baseGen, rev, level); err != nil {

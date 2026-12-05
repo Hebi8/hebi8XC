@@ -26,7 +26,15 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-		pg, err := s.LocalMessages(r.Context(), q.Get("key"), after, limitParam(q.Get("limit"), MaxPage))
+		limit := limitParam(q.Get("limit"), MaxPage)
+		archive, _ := strconv.ParseBool(q.Get("archive"))
+		var pg messagesPage
+		var err error
+		if archive {
+			pg, err = s.LocalArchiveMessages(r.Context(), q.Get("key"), after, limit)
+		} else {
+			pg, err = s.LocalMessages(r.Context(), q.Get("key"), after, limit)
+		}
 		answer(w, pg, err)
 	})
 	mux.HandleFunc("GET /v1/archive/sessions", func(w http.ResponseWriter, r *http.Request) {

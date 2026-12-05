@@ -223,7 +223,11 @@ func (n *network) fetchAs(callerID string, ctx context.Context, p Peer, path str
 	case "/v1/sessions":
 		answer, err = m.LocalChanges(ctx, after, limit)
 	case "/v1/sessions/messages":
-		answer, err = m.LocalMessages(ctx, q.Get("key"), after, limit)
+		if archFlag, _ := strconv.ParseBool(q.Get("archive")); archFlag {
+			answer, err = m.LocalArchiveMessages(ctx, q.Get("key"), after, limit)
+		} else {
+			answer, err = m.LocalMessages(ctx, q.Get("key"), after, limit)
+		}
 	case "/v1/sessions/search":
 		var sq SearchQuery
 		if sq, err = ParseSearch(q); err == nil {

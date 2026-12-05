@@ -89,6 +89,9 @@ func (s *Service) mirror(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		if s.pushRecentlyActive(p.ID) {
+			continue
+		}
 		cands, err := s.Store.MirrorCandidates(ctx, p.ID)
 		if err != nil {
 			s.say(slog.LevelWarn, "mirror "+p.ID, fmt.Sprintf("listing sessions to mirror from %s: %v", p.Name, err))
@@ -105,6 +108,9 @@ func (s *Service) mirror(ctx context.Context) {
 }
 
 func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
+	if s.pushRecentlyActive(p.ID) {
+		return
+	}
 	defer s.lockCopy(p.ID, cand.Key)()
 	if s.hasActivePushDraft(ctx, p.ID, cand.Key) {
 		return
@@ -115,20 +121,31 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 		return
 	}
 	epochMismatch := cand.NodeEpoch != "" && have.Epoch != cand.NodeEpoch
-	fresh := cached && have.Rev >= cand.Rev && !epochMismatch
-
-	needsFormat := cached && needsStructureUpgrade(have.Format, have.StructureLevel) && !s.isProbed(p.ID, p.ID, cand.Key, cand.Rev)
-	if fresh && !needsFormat {
+	if cached && !epochMismatch && s.isProbed(p.ID, p.ID, cand.Key, cand.Rev) {
 		return
 	}
-	if fresh && needsFormat {
+	fresh := cached && have.Rev >= cand.Rev && !epochMismatch
+
+	needsUpgrade := cached && needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, s.Archive)
+	if fresh && !needsUpgrade {
+		return
+	}
+	if fresh && needsUpgrade {
 		var probe messagesPage
 		path := "/v1/sessions/messages?key=" + url.QueryEscape(cand.Key) + "&after=0&limit=1"
+		if s.Archive {
+			path += "&archive=1"
+		}
 		if err := s.Fetch(ctx, p, path, &probe); err != nil {
 			s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 			return
 		}
-		if noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
+		probeFidelity := copyFidelityWire
+		if s.Archive && probe.ArchiveFidelity {
+			probeFidelity = copyFidelityArchive
+		}
+		if noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, probe.Format, probe.StructureLevel, probeFidelity, s.Archive) ||
+			(have.Complete && have.Rev == cand.Rev && probeFidelity < have.Fidelity && noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel)) {
 			s.setProbed(p.ID, p.ID, cand.Key, cand.Rev)
 			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 			return
@@ -136,11 +153,16 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 	}
 	made, err := s.fetchCopy(ctx, p, cand.Key)
 	if err != nil {
+		if errors.Is(err, errFidelityDowngrade) {
+			s.setProbed(p.ID, p.ID, cand.Key, cand.Rev)
+			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
+			return
+		}
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 		return
 	}
 	if made.Complete && made.Rev >= cand.Rev {
-		s.updateProbed(p.ID, p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel)
+		s.updateProbedWithFidelity(p.ID, p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel, made.Fidelity, s.Archive)
 	}
 	s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 }
@@ -249,9 +271,10 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 	if err != nil {
 		return Cached{}, false, err
 	}
+	dropGen := gen
 	defer func() {
 		if err != nil {
-			s.Store.DropCopy(context.WithoutCancel(ctx), targetNode, key, gen)
+			s.Store.DropCopy(context.WithoutCancel(ctx), targetNode, key, dropGen)
 		}
 	}()
 
@@ -287,8 +310,13 @@ pages:
 			if targetEpoch != "" && copyEpoch != "" && copyEpoch != targetEpoch {
 				return Cached{}, false, ErrFeedChanged
 			}
+			pageFidelity := copyFidelityWire
+			if pg.ArchiveFidelity {
+				pageFidelity = copyFidelityArchive
+			}
 			if cached && (copyEpoch == "" || have.Epoch == copyEpoch) &&
-				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) && noStructureUpgrade(have.Format, have.StructureLevel, format, level))) {
+				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) &&
+					noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, format, level, pageFidelity, s.Archive))) {
 				return Cached{}, false, errArchiveNotNewer
 			}
 		} else {
@@ -329,11 +357,20 @@ pages:
 			break
 		}
 	}
-	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, gen, rev, complete, format, level, prefixHash, true); err != nil {
+	rec, err := s.maybeReconcileDegradedCopy(ctx, targetNode, key, copyEpoch, have, cached, gen, format, level, copyFidelityArchive, prefixHash)
+	if err != nil {
+		return Cached{}, false, err
+	}
+	if rec.rejected {
+		s.setProbed(archivePeer.ID, targetNode, key, rev)
+		return Cached{}, false, errArchiveNotNewer
+	}
+	dropGen = rec.gen
+	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, rec.gen, rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, true); err != nil {
 		return Cached{}, false, err
 	}
 	if complete {
-		s.updateProbed(archivePeer.ID, targetNode, key, rev, format, level)
+		s.updateProbedWithFidelity(archivePeer.ID, targetNode, key, rev, rec.format, rec.level, rec.fidelity, s.Archive)
 	} else {
 		s.clearProbed(archivePeer.ID, targetNode, key)
 	}
