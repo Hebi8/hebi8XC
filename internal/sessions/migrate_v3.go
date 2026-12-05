@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS sessions_rev ON sessions(node, rev);
 CREATE INDEX IF NOT EXISTS sessions_updated ON sessions(updated_at DESC);
+CREATE INDEX IF NOT EXISTS sessions_node_updated ON sessions(node, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS nodes (
   node      TEXT PRIMARY KEY,

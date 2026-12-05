@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -1405,5 +1406,249 @@ func TestSearchCopiesMonotonicThroughOnCandidateLimit(t *testing.T) {
 	wantFlat := time.UnixMilli(40001).UTC().Format(time.RFC3339Nano)
 	if !strings.Contains(rf.Note, "messages examined through "+wantFlat+"; ") {
 		t.Fatalf("flat bound note = %q, want examined through %s", rf.Note, wantFlat)
+	}
+}
+
+func TestSQLiteReadPathOptimizations(t *testing.T) {
+	// 1. sessions_node_updated index is created on new stores, idempotently
+	// recreated on reopen, and used by SQLite query plans alongside chunk_index_key.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "sessions.db")
+	nowVal := time.UnixMilli(1700010000000)
+	now := func() time.Time { return nowVal }
+
+	st, err := OpenStore(dbPath, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasIdx := func(db *sql.DB, name string) bool {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?`, name).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+	if !hasIdx(st.db, "sessions_node_updated") {
+		t.Fatal("missing sessions_node_updated index on new Schema 3 store")
+	}
+	if _, err := st.db.Exec(`DROP INDEX sessions_node_updated`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = OpenStore(dbPath, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasIdx(st.db, "sessions_node_updated") {
+		t.Fatal("OpenStore did not idempotently recreate sessions_node_updated on Schema 3 reopen")
+	}
+
+	// Verify EXPLAIN QUERY PLAN uses sessions_node_updated for single-node List
+	// and chunk_index_key for Pass 1 key-scoped chunk_index queries.
+	explainPlan := func(query string, args ...any) string {
+		rows, err := st.db.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var parts []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			parts = append(parts, detail)
+		}
+		return strings.Join(parts, " | ")
+	}
+	listPlan := explainPlan(`SELECT key FROM sessions WHERE node = ? AND deleted = 0 ORDER BY updated_at DESC LIMIT 50`, "d1")
+	if !strings.Contains(listPlan, "sessions_node_updated") {
+		t.Fatalf("single-node list plan did not use sessions_node_updated: %s", listPlan)
+	}
+	chunkPlan := explainPlan(`SELECT chunk_id, key, gen, min_ts, max_ts, flags FROM chunk_index WHERE node = ? AND key IN (?, ?)`, "d1", "codex:a", "codex:b")
+	if !strings.Contains(chunkPlan, "chunk_index_key") {
+		t.Fatalf("Pass 1 small sessMap plan did not use chunk_index_key: %s", chunkPlan)
+	}
+
+	// 2. Persistent read-only pool is reused across concurrent ArchiveMessagesPage
+	// and SearchCopies calls, and closed by Store.Close().
+	if err := st.ApplyRemote(ctx, "d1", "desk", "e1", []Change{
+		{Rev: 1, Session: Session{Key: "codex:a", Agent: "codex", Title: "Alpha", CreatedAt: 1000, UpdatedAt: 2000, Messages: 2, Structure: 2}},
+		{Rev: 2, Session: Session{Key: "claude:b", Agent: "claude", Title: "Beta", CreatedAt: 1000, UpdatedAt: 3000, Messages: 2, Structure: 2}},
+	}, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	lvl := 2
+	for _, k := range []string{"codex:a", "claude:b"} {
+		gen, err := st.NewCopy(ctx, "d1", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs := []Message{
+			{ID: 1, Seq: 1, Role: "user", Kind: "text", Time: 1000, Text: "prompt " + k, Structure: 2},
+			{ID: 2, Seq: 2, Role: "assistant", Kind: "text", Time: 2000, Text: "answer " + k, Structure: 2,
+				Calls: []Call{{Call: "c1", Tool: "Bash", Input: "go test", Files: []File{{Path: "main.go", Op: "change"}}}}},
+		}
+		if err := st.AddToCopy(ctx, "d1", k, gen, msgs); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.useCopy(ctx, "d1", k, "e1", gen, 1, true, 1, &lvl, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ro1, err := st.readDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for range 4 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			pg, err := st.ArchiveMessagesPage(ctx, "d1", "codex:a", 0, 50, PageBudget)
+			if err != nil || len(pg.Messages) != 2 {
+				errCh <- fmt.Errorf("ArchiveMessagesPage: len=%d err=%v", len(pg.Messages), err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			q := SearchQuery{Agent: "codex", File: "main.go", Limit: 10}
+			_ = q.Validate()
+			res, held, err := st.SearchCopies(ctx, "d1", q)
+			if err != nil || !held || res.Partial || len(res.Hits) != 1 || res.Hits[0].Key != "codex:a" {
+				errCh <- fmt.Errorf("SearchCopies: %+v held=%v err=%v", res, held, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	ro2, err := st.readDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ro1 != ro2 {
+		t.Fatal("expected readDB to reuse the same persistent *sql.DB instance")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.readDB(); err == nil {
+		t.Fatal("expected readDB to fail after Store.Close()")
+	}
+	if err := ro1.Ping(); err == nil {
+		t.Fatal("expected underlying roDB to be closed after Store.Close()")
+	}
+
+	// 3. touchCopyMeta skipped on archive nodes and CopyCacheBytes == 0, active on CopyCacheBytes > 0.
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+	lightOff := net.machine("l0", "light-off")
+	lightOff.CopyCacheBytes = 0
+	lightOn := net.machine("l1", "light-on")
+	lightOn.CopyCacheBytes = 1 << 20
+
+	desk.src.put("codex:s1", "Session 1", 10000, "msg1", "msg2", "msg3")
+	net.sync()
+
+	for _, m := range []*machine{arch, lightOff, lightOn} {
+		if _, err := m.Read(ctx, "desk", "codex:s1", 0, 50); err != nil {
+			t.Fatalf("%s initial Read: %v", m.Self.Name, err)
+		}
+	}
+	readAt := func(m *machine) int64 {
+		var ts int64
+		if err := m.Store.db.QueryRow(`SELECT last_read_at FROM copy_meta WHERE node='d1' AND key='codex:s1'`).Scan(&ts); err != nil {
+			t.Fatalf("%s query last_read_at: %v", m.Self.Name, err)
+		}
+		return ts
+	}
+	archBefore := readAt(arch)
+	lightOffBefore := readAt(lightOff)
+	lightOnBefore := readAt(lightOn)
+
+	// Advance deterministic network clock and read via both Read and Around.
+	net.now = net.now.Add(10 * time.Minute)
+	wantNew := net.now.UnixMilli()
+
+	for _, m := range []*machine{arch, lightOff, lightOn} {
+		if _, err := m.Read(ctx, "desk", "codex:s1", 0, 50); err != nil {
+			t.Fatalf("%s second Read: %v", m.Self.Name, err)
+		}
+		if _, err := m.Around(ctx, "desk", "codex:s1", 2, 1, 1, nil); err != nil {
+			t.Fatalf("%s Around: %v", m.Self.Name, err)
+		}
+	}
+	if got := readAt(arch); got != archBefore {
+		t.Fatalf("archive node updated last_read_at (%d -> %d); expected skip", archBefore, got)
+	}
+	if got := readAt(lightOff); got != lightOffBefore {
+		t.Fatalf("CopyCacheBytes=0 node updated last_read_at (%d -> %d); expected skip", lightOffBefore, got)
+	}
+	if got := readAt(lightOn); got != wantNew || got == lightOnBefore {
+		t.Fatalf("CopyCacheBytes>0 node last_read_at = %d (before %d), want %d", got, lightOnBefore, wantNew)
+	}
+
+	// 4. nodes(ctx, false) skips Counts while List still populates Counts;
+	// multi-page local Around reads directly from Source with correct metadata.
+	noCounts, err := desk.nodes(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noCounts[desk.Self.ID].Sessions != 0 {
+		t.Fatalf("nodes(ctx, false) populated Sessions=%d, want 0", noCounts[desk.Self.ID].Sessions)
+	}
+	listed, err := desk.List(ctx, Query{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deskListedSessions int
+	for _, n := range listed.Nodes {
+		if n.ID == desk.Self.ID {
+			deskListedSessions = n.Sessions
+		}
+	}
+	if deskListedSessions != 1 {
+		t.Fatalf("List desk node Sessions=%d, want 1", deskListedSessions)
+	}
+
+	many := make([]string, 450)
+	for i := range many {
+		many[i] = fmt.Sprintf("local-msg-%03d", i+1)
+	}
+	desk.src.put("codex:multi", "Multi Page Local", 20000, many...)
+	sm := desk.src.sessions["codex:multi"]
+	sm.Structure = 2
+	desk.src.sessions["codex:multi"] = sm
+	for i := range desk.src.messages["codex:multi"] {
+		m := &desk.src.messages["codex:multi"][i]
+		m.Role = "assistant"
+		m.Kind = "text"
+		m.Structure = 2
+	}
+	desk.SyncLocal(ctx)
+
+	ar, err := desk.Around(ctx, "desk", "codex:multi", 350, 2, 2, nil)
+	if err != nil {
+		t.Fatalf("local multi-page Around: %v", err)
+	}
+	if ar.From != "local" || !ar.HasBefore || ar.Next != 352 || ar.Moved || ar.Partial {
+		t.Fatalf("unexpected local Around meta: %+v", ar)
+	}
+	if ar.Format != 1 || ar.StructureLevel == nil || *ar.StructureLevel != 2 {
+		t.Fatalf("local Around format=%d level=%v, want format=1 level=2", ar.Format, ar.StructureLevel)
+	}
+	if len(ar.Messages) != 5 || ar.Messages[0].ID != 348 || ar.Messages[2].ID != 350 || ar.Messages[4].ID != 352 {
+		t.Fatalf("local Around window IDs mismatch: len=%d first=%d last=%d", len(ar.Messages), ar.Messages[0].ID, ar.Messages[len(ar.Messages)-1].ID)
 	}
 }

@@ -5,8 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -1192,17 +1190,10 @@ func (s *Store) LookupAny(ctx context.Context, node, key string) (sess Session, 
 // on a dedicated read-only connection so concurrent mirrorOne replacements
 // cannot tear generation reads.
 func (s *Store) ArchiveMessagesPage(ctx context.Context, node, key string, after int64, limit, budget int) (messagesPage, error) {
-	dsn := (&url.URL{
-		Scheme:   "file",
-		OmitHost: true,
-		Path:     filepath.ToSlash(s.path),
-		RawQuery: "mode=ro&_pragma=busy_timeout(" + strconv.FormatInt(s.searchBusyTimeout.Milliseconds(), 10) + ")",
-	}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := s.readDB()
 	if err != nil {
 		return messagesPage{}, err
 	}
-	defer db.Close()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return messagesPage{}, err

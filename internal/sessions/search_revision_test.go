@@ -294,3 +294,53 @@ func TestSearchMetadataCancellationIsPartial(t *testing.T) {
 }
 
 func ptrLevel(n int) *int { return &n }
+
+type hookMessagesSource struct {
+	Source
+	onPage func(after int64)
+}
+
+func (h *hookMessagesSource) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]Message, bool, error) {
+	msgs, more, err := h.Source.Messages(ctx, key, after, limit, budget)
+	if err == nil && h.onPage != nil {
+		h.onPage(after)
+	}
+	return msgs, more, err
+}
+
+func TestLocalAroundDetectsCrossPageRevAndTitleChange(t *testing.T) {
+	desk, _, _ := pair(t)
+	texts := make([]string, 505)
+	for i := range texts {
+		texts[i] = "msg"
+	}
+	desk.src.put("codex:long", "Initial Title", 1000, texts...)
+	desk.SyncLocal(ctx)
+
+	bumped := false
+	desk.Source = &hookMessagesSource{
+		Source: desk.src,
+		onPage: func(after int64) {
+			if after == 0 && !bumped {
+				bumped = true
+				s := desk.src.sessions["codex:long"]
+				s.Title = "Updated Title"
+				s.UpdatedAt = 2000
+				desk.src.sessions["codex:long"] = s
+				desk.SyncLocal(ctx)
+			}
+		},
+	}
+
+	r, err := desk.Around(ctx, "desk", "codex:long", 502, 2, 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bumped {
+		t.Fatal("hook did not fire on page 1")
+	}
+	if r.Rev != 2 || !r.Moved || r.Session.Title != "Updated Title" {
+		t.Fatalf("local Around cross-page update = rev=%d moved=%v title=%q, want rev=2 moved=true title=%q",
+			r.Rev, r.Moved, r.Session.Title, "Updated Title")
+	}
+}

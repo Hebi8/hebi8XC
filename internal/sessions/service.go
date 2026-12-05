@@ -646,11 +646,15 @@ type Listing struct {
 }
 
 // nodes returns this node and every node whose sessions are known or that
-// is a peer, by id.
-func (s *Service) nodes(ctx context.Context) (map[string]*Node, error) {
-	counts, err := s.Store.Counts(ctx)
-	if err != nil {
-		return nil, err
+// is a peer, by id. Counts are only queried when withCounts is true (List).
+func (s *Service) nodes(ctx context.Context, withCounts bool) (map[string]*Node, error) {
+	var counts map[string]int
+	if withCounts {
+		var err error
+		counts, err = s.Store.Counts(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	feeds, err := s.Store.Feeds(ctx)
 	if err != nil {
@@ -680,8 +684,10 @@ func (s *Service) nodes(ctx context.Context) (map[string]*Node, error) {
 		n.Name, n.Online, n.Archive = p.Name, p.Online, p.Archive
 		n.Protocol, n.Version, n.Incompatible = p.Protocol, p.Version, p.Protocol != s.Protocol
 	}
-	for id, n := range nodes {
-		n.Sessions = counts[id]
+	if withCounts {
+		for id, n := range nodes {
+			n.Sessions = counts[id]
+		}
 	}
 	return nodes, nil
 }
@@ -725,7 +731,7 @@ func resolve(nodes map[string]*Node, name string) (*Node, error) {
 // List returns the sessions of all nodes that match q. q.Node may be a
 // node's id or name.
 func (s *Service) List(ctx context.Context, q Query) (Listing, error) {
-	nodes, err := s.nodes(ctx)
+	nodes, err := s.nodes(ctx, true)
 	if err != nil {
 		return Listing{}, err
 	}
@@ -870,7 +876,7 @@ func (s *Service) Read(ctx context.Context, node, key string, after int64, limit
 }
 
 func (s *Service) read(ctx context.Context, node, key string, after int64, limit int, wantRev int64) (Reading, error) {
-	nodes, err := s.nodes(ctx)
+	nodes, err := s.nodes(ctx, false)
 	if err != nil {
 		return Reading{}, err
 	}
@@ -933,7 +939,7 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 		out.StructureLevel = cp.StructureLevel
 		out.CopyRev = cp.Rev
 		out.Rev = cp.Rev
-		msgs, more, err = s.Store.CachedMessages(ctx, n.ID, key, cp, after, limit, PageBudget)
+		msgs, more, err = s.Store.cachedMessages(ctx, n.ID, key, cp, after, limit, PageBudget, s.copyEvictionEnabled())
 		unlock()
 		if err != nil {
 			return Reading{}, err

@@ -5,10 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -64,19 +61,12 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		out = FinishSearch(out, q)
 	}()
 
-	// A dedicated read connection avoids monopolizing the store's write/feed
+	// A dedicated read connection pool avoids monopolizing the store's write/feed
 	// connection. One read snapshot covers both coverage checks and results.
-	dsn := (&url.URL{
-		Scheme:   "file",
-		OmitHost: true,
-		Path:     filepath.ToSlash(s.path),
-		RawQuery: "mode=ro&_pragma=busy_timeout(" + strconv.FormatInt(s.searchBusyTimeout.Milliseconds(), 10) + ")",
-	}).String()
-	db, err := sql.Open("sqlite", dsn)
+	db, err := s.readDB()
 	if err != nil {
 		return out, false, err
 	}
-	defer db.Close()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return out, false, err
@@ -237,9 +227,23 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		}
 		var boundaries []boundaryCheck
 
-		crows, err := tx.QueryContext(ctx, `
-			SELECT chunk_id, key, gen, min_ts, max_ts, flags
-			FROM chunk_index WHERE node = ?`, node)
+		var crows *sql.Rows
+		if len(sessMap) <= 500 {
+			cargs := make([]any, 0, 1+len(sessMap))
+			cargs = append(cargs, node)
+			for key := range sessMap {
+				cargs = append(cargs, key)
+			}
+			placeholders := strings.Repeat("?,", len(sessMap))
+			placeholders = placeholders[:len(placeholders)-1]
+			crows, err = tx.QueryContext(ctx, `
+				SELECT chunk_id, key, gen, min_ts, max_ts, flags
+				FROM chunk_index WHERE node = ? AND key IN (`+placeholders+`)`, cargs...)
+		} else {
+			crows, err = tx.QueryContext(ctx, `
+				SELECT chunk_id, key, gen, min_ts, max_ts, flags
+				FROM chunk_index WHERE node = ?`, node)
+		}
 		if err != nil {
 			return out, held, err
 		}

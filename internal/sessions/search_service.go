@@ -100,7 +100,7 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	nodes, err := s.nodes(ctx)
+	nodes, err := s.nodes(ctx, false)
 	if err != nil {
 		if SearchInterrupted(ctx, err) {
 			r := LocalSearchResult{}
@@ -388,7 +388,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 // Around walks bounded pages, retaining only the requested preceding window.
 // ID is a cursor, not an array index: Wake IDs may contain large gaps.
 func (s *Service) Around(ctx context.Context, node, key string, id int64, before, after int, rev *int64) (Reading, error) {
-	nodes, err := s.nodes(ctx)
+	nodes, err := s.nodes(ctx, false)
 	if err != nil {
 		return Reading{}, err
 	}
@@ -435,9 +435,9 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 	}
 	found, moved := false, false
 	remaining := after
-	var firstRev int64
 	var firstFrom string
 	expectedRev := meta.expectedRev()
+	firstRev := expectedRev
 	out := Reading{Session: entry(meta.Session, n, nodes, meta.Gone), Rev: expectedRev, Messages: []Message{}}
 
 	var useCached bool
@@ -468,6 +468,11 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		} else if e != nil {
 			return Reading{}, e
 		}
+	} else {
+		if s.Source == nil {
+			return Reading{}, ErrNoIndex
+		}
+		out.From = "local"
 	}
 
 	finish := func(partial bool) (Reading, error) {
@@ -488,40 +493,80 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		if partial {
 			out.Note = JoinNote(out.Note, "anchor scan stopped at its budget; the returned window is partial; choose a nearer message id or read ordinary pages without --around")
 		}
-		return fitAround(out, id), nil
+		out = fitAround(out, id)
+		if !useCached {
+			out.Format = messageFormat(out.Messages)
+			out.StructureLevel = structureLevel(meta.Session, out.Messages)
+		}
+		return out, nil
 	}
+	touched := false
 	for scanned := 0; scanned < SearchCandidates; {
 		var pageMsgs []Message
 		var pageNext int64
 		if useCached {
-			msgs, more, e := s.Store.CachedMessages(ctx, n.ID, key, cp, cursor, MaxPage, PageBudget)
+			touch := s.copyEvictionEnabled() && !touched
+			msgs, more, e := s.Store.cachedMessages(ctx, n.ID, key, cp, cursor, MaxPage, PageBudget, touch)
 			if e != nil {
 				if ctx.Err() != nil {
 					return finish(true)
 				}
 				return out, e
+			}
+			if touch {
+				touched = true
 			}
 			pageMsgs = msgs
 			if more && len(msgs) > 0 {
 				pageNext = msgs[len(msgs)-1].ID
 			}
 		} else {
-			pg, e := s.read(ctx, n.ID, key, cursor, MaxPage, wantRev)
-			if e != nil {
-				if ctx.Err() != nil {
-					return finish(true)
+			if cursor > 0 {
+				curMeta, ok, e := s.Store.lookupMeta(ctx, n.ID, key)
+				if e != nil {
+					if ctx.Err() != nil {
+						return finish(true)
+					}
+					return out, e
 				}
-				return out, e
+				if !ok {
+					return out, fmt.Errorf("%w %q on %s", ErrNotFound, key, n.Name)
+				}
+				meta = curMeta
+				curRev := meta.expectedRev()
+				out.Session = entry(meta.Session, n, nodes, meta.Gone)
+				out.Rev = curRev
+				if firstRev != curRev {
+					moved = true
+				}
 			}
-			out = pg
-			if cursor == 0 {
-				firstRev = pg.Rev
-				firstFrom = pg.From
-			} else if firstRev != pg.Rev {
-				moved = true
+			if meta.Gone {
+				pg, e := s.read(ctx, n.ID, key, cursor, MaxPage, wantRev)
+				if e != nil {
+					if ctx.Err() != nil {
+						return finish(true)
+					}
+					return out, e
+				}
+				out = pg
+				if firstRev != pg.Rev {
+					moved = true
+				}
+				pageMsgs = pg.Messages
+				pageNext = pg.Next
+			} else {
+				msgs, more, e := s.Source.Messages(ctx, key, cursor, MaxPage, PageBudget)
+				if e != nil {
+					if ctx.Err() != nil {
+						return finish(true)
+					}
+					return out, e
+				}
+				pageMsgs = msgs
+				if more && len(msgs) > 0 {
+					pageNext = msgs[len(msgs)-1].ID
+				}
 			}
-			pageMsgs = pg.Messages
-			pageNext = pg.Next
 		}
 		for _, m := range pageMsgs {
 			if scanned >= SearchCandidates {

@@ -26,11 +26,15 @@ type ForgetResult struct {
 	Errors  []string `json:"errors,omitempty"`
 }
 
+func (s *Service) copyEvictionEnabled() bool {
+	return !s.Archive && s.CopyCacheBytes > 0
+}
+
 // evictCopies trims cached remote message copies on light nodes to CopyCacheBytes.
 // Each candidate is exclusively try-locked around its SQLite DELETE so concurrent
 // readers and copy writers can never have their active generation deleted mid-flight.
 func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
-	if s.Archive || s.CopyCacheBytes <= 0 {
+	if !s.copyEvictionEnabled() {
 		return
 	}
 	s.evictMu.Lock()
@@ -406,7 +410,7 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 	if key == "" {
 		return ForgetResult{}, errors.New("missing session key")
 	}
-	nodes, err := s.nodes(ctx)
+	nodes, err := s.nodes(ctx, false)
 	if err != nil {
 		return ForgetResult{}, err
 	}

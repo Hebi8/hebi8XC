@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,9 +35,53 @@ type Store struct {
 	path              string
 	searchBusyTimeout time.Duration
 	db                *sql.DB
+	roMu              sync.Mutex
+	roDB              *sql.DB
+	roBusyTimeout     time.Duration
+	roClosed          bool
 	now               func() time.Time
 	// Serialize local refreshes with export initialization and acknowledgement.
 	exportMu sync.Mutex
+}
+
+func openReadOnlySQLite(path string, busyTimeout time.Duration) (*sql.DB, error) {
+	dsn := (&url.URL{
+		Scheme:   "file",
+		OmitHost: true,
+		Path:     filepath.ToSlash(path),
+		RawQuery: "mode=ro&_pragma=busy_timeout(" + strconv.FormatInt(busyTimeout.Milliseconds(), 10) + ")",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+	return db, nil
+}
+
+// readDB returns the store's persistent read-only SQLite pool, reopening it
+// only if searchBusyTimeout was changed after OpenStore (e.g. in tests).
+func (s *Store) readDB() (*sql.DB, error) {
+	s.roMu.Lock()
+	defer s.roMu.Unlock()
+	if s.roClosed {
+		return nil, errors.New("sessions store is closed")
+	}
+	timeout := s.searchBusyTimeout
+	if s.roDB != nil && s.roBusyTimeout == timeout {
+		return s.roDB, nil
+	}
+	db, err := openReadOnlySQLite(s.path, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if s.roDB != nil {
+		_ = s.roDB.Close()
+	}
+	s.roDB = db
+	s.roBusyTimeout = timeout
+	return db, nil
 }
 
 // OpenStore opens the database at path, creating it for this user only.
@@ -62,6 +107,9 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 	s := &Store{db: db, now: now, path: path, searchBusyTimeout: 5 * time.Second}
 
 	closeOnErr := func(e error) (*Store, error) {
+		if s.roDB != nil {
+			s.roDB.Close()
+		}
 		if s.db != nil {
 			s.db.Close()
 		}
@@ -136,10 +184,27 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 	if _, err := s.Epoch(); err != nil {
 		return closeOnErr(fmt.Errorf("%s: %w", path, err))
 	}
+	roDB, err := openReadOnlySQLite(path, s.searchBusyTimeout)
+	if err != nil {
+		return closeOnErr(fmt.Errorf("%s: %w", path, err))
+	}
+	s.roDB = roDB
+	s.roBusyTimeout = s.searchBusyTimeout
 	return s, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error {
+	s.roMu.Lock()
+	s.roClosed = true
+	ro := s.roDB
+	s.roDB = nil
+	s.roMu.Unlock()
+	var roErr error
+	if ro != nil {
+		roErr = ro.Close()
+	}
+	return errors.Join(roErr, s.db.Close())
+}
 
 // Epoch names this store's identity for local export and archive feeds.
 func (s *Store) Epoch() (string, error) {
@@ -1255,11 +1320,17 @@ func (s *Store) DropCopy(ctx context.Context, node, key string, gen int64) error
 // after, in order: at most limit, and no more than fit into budget bytes,
 // but always one. more says whether the copy goes on.
 func (s *Store) CachedMessages(ctx context.Context, node, key string, c Cached, after int64, limit, budget int) ([]Message, bool, error) {
+	return s.cachedMessages(ctx, node, key, c, after, limit, budget, true)
+}
+
+func (s *Store) cachedMessages(ctx context.Context, node, key string, c Cached, after int64, limit, budget int, touch bool) ([]Message, bool, error) {
 	out, more, err := readChunkMessages(ctx, s.db, node, key, c.gen, after, limit, budget)
 	if err != nil {
 		return nil, false, err
 	}
-	s.touchCopyMeta(ctx, node, key)
+	if touch {
+		s.touchCopyMeta(ctx, node, key)
+	}
 	return out, more, nil
 }
 
