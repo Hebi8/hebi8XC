@@ -45,21 +45,136 @@ type transcriptMessage struct {
 	tokens *sessions.Tokens
 }
 
-func transcript(path string) (map[int64]transcriptMessage, bool) {
-	f, err := os.Open(transcriptPath(path))
+const transcriptCacheCap = 4
+
+type transcriptCacheKey struct {
+	path          string
+	size          int64
+	mtimeNano     int64
+	workspaceRoot string
+}
+
+type transcriptCacheEntry struct {
+	key  transcriptCacheKey
+	msgs map[int64]transcriptMessage
+}
+
+func cloneMessage(m sessions.Message) sessions.Message {
+	if m.Usage != nil {
+		u := *m.Usage
+		m.Usage = &u
+	}
+	if len(m.Calls) > 0 {
+		calls := make([]sessions.Call, len(m.Calls))
+		copy(calls, m.Calls)
+		for i := range calls {
+			if len(calls[i].Files) > 0 {
+				files := make([]sessions.File, len(calls[i].Files))
+				copy(files, calls[i].Files)
+				calls[i].Files = files
+			}
+		}
+		m.Calls = calls
+	}
+	return m
+}
+
+func (x *Index) transcript(path string) (map[int64]transcriptMessage, bool) {
+	tPath := transcriptPath(path)
+	stBefore, err := os.Stat(tPath)
 	if err != nil {
+		x.evictTranscriptPath(tPath)
 		return nil, false
 	}
-	defer f.Close()
-	out := map[int64]transcriptMessage{}
 	cwd := projectPath(path)
+	key := transcriptCacheKey{
+		path:          tPath,
+		size:          stBefore.Size(),
+		mtimeNano:     stBefore.ModTime().UnixNano(),
+		workspaceRoot: cwd,
+	}
+
+	x.tMu.Lock()
+	for i, e := range x.tCache {
+		if e.key == key {
+			if i > 0 {
+				copy(x.tCache[1:i+1], x.tCache[:i])
+				x.tCache[0] = e
+			}
+			x.tMu.Unlock()
+			return e.msgs, true
+		}
+	}
+	x.tMu.Unlock()
+
+	out, ok, stOpened := parseTranscript(tPath, cwd)
+	if !ok {
+		return nil, false
+	}
+	x.transcriptParses.Add(1)
+
+	stAfter, err := os.Stat(tPath)
+	if err == nil &&
+		stOpened.Size() == stAfter.Size() &&
+		stOpened.ModTime().UnixNano() == stAfter.ModTime().UnixNano() {
+		cacheKey := transcriptCacheKey{
+			path:          tPath,
+			size:          stOpened.Size(),
+			mtimeNano:     stOpened.ModTime().UnixNano(),
+			workspaceRoot: cwd,
+		}
+		x.putTranscriptCache(transcriptCacheEntry{key: cacheKey, msgs: out})
+	}
+	return out, true
+}
+
+func (x *Index) evictTranscriptPath(tPath string) {
+	x.tMu.Lock()
+	defer x.tMu.Unlock()
+	kept := x.tCache[:0]
+	for _, e := range x.tCache {
+		if e.key.path != tPath {
+			kept = append(kept, e)
+		}
+	}
+	x.tCache = kept
+}
+
+func (x *Index) putTranscriptCache(entry transcriptCacheEntry) {
+	x.tMu.Lock()
+	defer x.tMu.Unlock()
+	next := make([]transcriptCacheEntry, 0, min(len(x.tCache)+1, transcriptCacheCap))
+	next = append(next, entry)
+	for _, e := range x.tCache {
+		if e.key.path == entry.key.path {
+			continue
+		}
+		if len(next) >= transcriptCacheCap {
+			break
+		}
+		next = append(next, e)
+	}
+	x.tCache = next
+}
+
+func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, bool, os.FileInfo) {
+	f, err := os.Open(tPath)
+	if err != nil {
+		return nil, false, nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, nil
+	}
+	out := map[int64]transcriptMessage{}
 	reader := bufio.NewReader(f)
 	var host int64
 	next := 0
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil && err != io.EOF {
-			return nil, false
+			return nil, false, nil
 		}
 		if len(line) > 0 {
 			var step transcriptStep
@@ -133,7 +248,7 @@ func transcript(path string) (map[int64]transcriptMessage, bool) {
 			break
 		}
 	}
-	return out, true
+	return out, true, st
 }
 
 // Only explicit file tools observed in ACP transcripts are mapped. Shell

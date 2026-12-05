@@ -121,23 +121,6 @@ func sessionFiles(ctx context.Context, tx *sql.Tx, s *sessions.Session) error {
 	return rows.Err()
 }
 
-func callFiles(ctx context.Context, tx *sql.Tx, key string, seq, idx int64) ([]sessions.File, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT path,op FROM tool_files WHERE session_key=? AND seq=? AND idx=? ORDER BY path,op`, key, seq, idx)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var files []sessions.File
-	for rows.Next() {
-		var f sessions.File
-		if err := rows.Scan(&f.Path, &f.Op); err != nil {
-			return nil, err
-		}
-		files = append(files, f)
-	}
-	return files, rows.Err()
-}
-
 func tokens(input, output, cacheRead, cacheWrite sql.NullInt64) *sessions.Tokens {
 	if !input.Valid && !output.Valid && !cacheRead.Valid && !cacheWrite.Valid {
 		return nil

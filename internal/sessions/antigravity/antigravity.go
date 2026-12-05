@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/Hebi8/hebi8XC/internal/sessions"
@@ -28,6 +29,10 @@ type Index struct {
 	dir   string
 	mu    sync.Mutex
 	cache map[string]sessions.Session
+
+	tMu              sync.Mutex
+	tCache           []transcriptCacheEntry
+	transcriptParses atomic.Int64 // count of full transcript parses, for tests
 }
 
 func Open(dir string) *Index { return &Index{dir: dir} }
@@ -207,7 +212,7 @@ func (x *Index) session(ctx context.Context, name string) (sessions.Session, err
 	}
 	defer db.Close()
 	defer tx.Rollback()
-	structure, hasTranscript := transcript(path)
+	structure, hasTranscript := x.transcript(path)
 	var size int64
 	err = tx.QueryRowContext(ctx, "SELECT length(data) FROM trajectory_metadata_blob WHERE id = 'main'").Scan(&size)
 	if err == nil {
@@ -332,7 +337,7 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 	}
 	defer db.Close()
 	defer tx.Rollback()
-	structure, hasTranscript := transcript(path)
+	structure, hasTranscript := x.transcript(path)
 	limit = max(1, min(limit, sessions.MaxPage))
 	budget = min(budget, sessions.PageBudget)
 	rows, err := tx.QueryContext(ctx, `SELECT idx,step_type,coalesce(length(metadata),0),coalesce(length(step_payload),0)
@@ -359,7 +364,7 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 		if len(out) == limit {
 			return out, true, nil
 		}
-		m := structure[idx].Message
+		m := cloneMessage(structure[idx].Message)
 		m.ID, m.Seq, m.Role = idx+1, idx, role
 		if hasTranscript {
 			m.Structure = 2

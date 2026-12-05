@@ -634,61 +634,132 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-	var out []sessions.Message
-	size := 0
+	var rawMsgs []sessions.Message
+	hasMoreRows := false
+	baseSize := 0
 	for rows.Next() {
 		var m sessions.Message
 		var input, output, cacheRead, cacheWrite sql.NullInt64
 		if err := rows.Scan(&m.ID, &m.Seq, &m.Sidechain, &m.Role, &m.Time, &m.Text, &m.Truncated, &m.Kind, &m.Thinking, &m.Model, &input, &output, &cacheRead, &cacheWrite); err != nil {
+			rows.Close()
 			return nil, false, err
 		}
 		m.Usage = usage(input, output, cacheRead, cacheWrite)
-		if len(out) == limit {
-			return out, true, nil
+		if len(rawMsgs) == limit {
+			hasMoreRows = true
+			break
 		}
 		if valid {
 			m.Structure = 1
 			if structured == "2" {
 				m.Structure = 2
 			}
-			calls, err := tx.QueryContext(ctx, `SELECT idx,call_id,name,coalesce(input,''),coalesce(output,''),is_error,coalesce(child_id,'') FROM tool_calls WHERE session_key=? AND seq=? ORDER BY idx`, key, m.Seq)
-			if err != nil {
-				return nil, false, err
+		}
+		// Base message fields alone are a lower bound on the final size with calls:
+		// once they already exceed budget after at least one message, no later row can fit.
+		baseSize += sessions.MessageSize(m)
+		if baseSize > budget && len(rawMsgs) > 0 {
+			hasMoreRows = true
+			break
+		}
+		rawMsgs = append(rawMsgs, m)
+	}
+	re := rows.Err()
+	rows.Close()
+	if re != nil {
+		return nil, false, re
+	}
+	if len(rawMsgs) == 0 {
+		return nil, false, nil
+	}
+
+	if valid {
+		seqPos := make(map[int64][]int, len(rawMsgs))
+		minSeq, maxSeq := rawMsgs[0].Seq, rawMsgs[0].Seq
+		for i, m := range rawMsgs {
+			seqPos[m.Seq] = append(seqPos[m.Seq], i)
+			if m.Seq < minSeq {
+				minSeq = m.Seq
 			}
-			for calls.Next() {
-				var c sessions.Call
-				var idx int64
-				if err := calls.Scan(&idx, &c.Call, &c.Tool, &c.Input, &c.Output, &c.Error, &c.Agent); err != nil {
-					calls.Close()
-					return nil, false, err
-				}
-				if structured == "2" {
-					c.Files, err = callFiles(ctx, tx, key, m.Seq, idx)
-					if err != nil {
-						calls.Close()
-						return nil, false, err
-					}
-				}
-				if c.Agent != "" {
-					agent, _, _ := strings.Cut(key, ":")
-					c.Agent = agent + ":" + c.Agent
-				}
-				m.Calls = append(m.Calls, c)
-			}
-			err = calls.Err()
-			calls.Close()
-			if err != nil {
-				return nil, false, err
+			if m.Seq > maxSeq {
+				maxSeq = m.Seq
 			}
 		}
+		agent, _, _ := strings.Cut(key, ":")
+		type callRef struct {
+			msgIdx  int
+			callIdx int
+		}
+		var callRefs map[[2]int64][]callRef
+		if structured == "2" {
+			callRefs = make(map[[2]int64][]callRef)
+		}
+		calls, err := tx.QueryContext(ctx, `SELECT seq,idx,call_id,name,coalesce(input,''),coalesce(output,''),is_error,coalesce(child_id,'') FROM tool_calls WHERE session_key=? AND seq>=? AND seq<=? ORDER BY seq,idx`, key, minSeq, maxSeq)
+		if err != nil {
+			return nil, false, err
+		}
+		for calls.Next() {
+			var seq, idx int64
+			var c sessions.Call
+			if err := calls.Scan(&seq, &idx, &c.Call, &c.Tool, &c.Input, &c.Output, &c.Error, &c.Agent); err != nil {
+				calls.Close()
+				return nil, false, err
+			}
+			positions, ok := seqPos[seq]
+			if !ok {
+				continue
+			}
+			if c.Agent != "" {
+				c.Agent = agent + ":" + c.Agent
+			}
+			for _, msgIdx := range positions {
+				callIdx := len(rawMsgs[msgIdx].Calls)
+				rawMsgs[msgIdx].Calls = append(rawMsgs[msgIdx].Calls, c)
+				if callRefs != nil {
+					k := [2]int64{seq, idx}
+					callRefs[k] = append(callRefs[k], callRef{msgIdx: msgIdx, callIdx: callIdx})
+				}
+			}
+		}
+		ce := calls.Err()
+		calls.Close()
+		if ce != nil {
+			return nil, false, ce
+		}
+		if len(callRefs) > 0 {
+			frows, err := tx.QueryContext(ctx, `SELECT seq,idx,path,op FROM tool_files WHERE session_key=? AND seq>=? AND seq<=? ORDER BY seq,idx,path,op`, key, minSeq, maxSeq)
+			if err != nil {
+				return nil, false, err
+			}
+			for frows.Next() {
+				var seq, idx int64
+				var f sessions.File
+				if err := frows.Scan(&seq, &idx, &f.Path, &f.Op); err != nil {
+					frows.Close()
+					return nil, false, err
+				}
+				for _, ref := range callRefs[[2]int64{seq, idx}] {
+					rawMsgs[ref.msgIdx].Calls[ref.callIdx].Files = append(rawMsgs[ref.msgIdx].Calls[ref.callIdx].Files, f)
+				}
+			}
+			fe := frows.Err()
+			frows.Close()
+			if fe != nil {
+				return nil, false, fe
+			}
+		}
+	}
+
+	out := rawMsgs[:0]
+	size := 0
+	for _, m := range rawMsgs {
 		size += sessions.MessageSize(m)
 		if size > budget && len(out) > 0 {
 			return out, true, nil
 		}
 		out = append(out, m)
 	}
-	return out, false, rows.Err()
+	return out, hasMoreRows, nil
 }
 
 // CLI runs wake-cli to keep the index current while Wake itself is closed.

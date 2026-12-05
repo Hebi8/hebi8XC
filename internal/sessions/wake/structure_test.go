@@ -273,3 +273,52 @@ func TestToolFilesAndSessionLimit(t *testing.T) {
 		t.Fatalf("full call files: %v", err)
 	}
 }
+
+func TestMessagesBatchLoadsToolCallsAndFiles(t *testing.T) {
+	d := waketest.New(t, t.TempDir())
+	const key = "claude:batch"
+	d.Put(waketest.Session{Key: key, Agent: "claude"},
+		waketest.Message{Role: "user", Text: "start"},
+		waketest.Message{Role: "assistant", Text: "step 1"},
+		waketest.Message{Role: "assistant", Text: "step 2"},
+		waketest.Message{Role: "assistant", Text: "step 3"},
+	)
+	d.Structure(key, 2, sessions.Message{
+		Calls: []sessions.Call{
+			{Call: "c1", Tool: "edit", Input: "a", Output: "ok", Agent: "child-1", Files: []sessions.File{{Path: "/p/b.go", Op: "change"}, {Path: "/p/a.go", Op: "read"}}},
+			{Call: "c2", Tool: "bash", Input: "ls", Output: "err", Error: true},
+		},
+	})
+	d.Structure(key, 4, sessions.Message{
+		Calls: []sessions.Call{
+			{Call: "c3", Tool: "write", Input: "x", Output: "ok", Files: []sessions.File{{Path: "/p/c.go", Op: "change"}}},
+		},
+	})
+
+	x := wake.Open(d.Path)
+	defer x.Close()
+
+	// Paginate across messages and verify every call, file ordering, and child prefix matches.
+	msgs, more, err := x.Messages(ctx, key, 0, 2, sessions.PageBudget)
+	if err != nil || !more || len(msgs) != 2 {
+		t.Fatalf("page 1: len=%d more=%v err=%v", len(msgs), more, err)
+	}
+	if len(msgs[0].Calls) != 0 || len(msgs[1].Calls) != 2 {
+		t.Fatalf("page 1 calls: %+v", msgs)
+	}
+	if msgs[1].Calls[0].Agent != "claude:child-1" ||
+		!reflect.DeepEqual(msgs[1].Calls[0].Files, []sessions.File{{Path: "/p/a.go", Op: "read"}, {Path: "/p/b.go", Op: "change"}}) {
+		t.Fatalf("page 1 call 0: %+v", msgs[1].Calls[0])
+	}
+	if !msgs[1].Calls[1].Error || len(msgs[1].Calls[1].Files) != 0 {
+		t.Fatalf("page 1 call 1: %+v", msgs[1].Calls[1])
+	}
+
+	msgs2, more2, err := x.Messages(ctx, key, msgs[1].ID, 10, sessions.PageBudget)
+	if err != nil || more2 || len(msgs2) != 2 {
+		t.Fatalf("page 2: len=%d more=%v err=%v", len(msgs2), more2, err)
+	}
+	if len(msgs2[0].Calls) != 0 || len(msgs2[1].Calls) != 1 || !reflect.DeepEqual(msgs2[1].Calls[0].Files, []sessions.File{{Path: "/p/c.go", Op: "change"}}) {
+		t.Fatalf("page 2 calls: %+v", msgs2)
+	}
+}

@@ -392,3 +392,105 @@ func TestTranscriptDoubleEncodedFileArguments(t *testing.T) {
 		t.Fatal("quoted call path", err)
 	}
 }
+
+func TestTranscriptCacheReusesAcrossPagesAndInvalidates(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cwd1 := filepath.Join(t.TempDir(), "ws1")
+	cwd2 := filepath.Join(t.TempDir(), "ws2")
+
+	d := acptest.New(t, dir, "s0")
+	d.CWD(cwd1)
+	for step := int64(0); step < 6; step++ {
+		d.Put(step, "assistant", fmt.Sprintf("msg %d", step), "", "model-x", 1000+step)
+	}
+	d.Transcript(
+		map[string]any{"step_index": 0, "type": "PLANNER_RESPONSE", "tool_calls": []any{map[string]any{"name": "client_edit_file", "args": map[string]any{"target_file": "rel.go"}}}},
+		map[string]any{"step_index": 3, "type": "PLANNER_RESPONSE", "thinking": "cached thought"},
+	)
+
+	x := Open(dir)
+	// Multi-page read of s0 must parse transcript.jsonl only ONCE across all pages.
+	var after int64
+	pages := 0
+	for {
+		msgs, more, err := x.Messages(ctx, "antigravity-acp:s0", after, 2, sessions.PageBudget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		if pages == 1 {
+			if len(msgs) != 2 || len(msgs[0].Calls) != 1 || msgs[0].Calls[0].Files[0].Path != filepath.Join(cwd1, "rel.go") {
+				t.Fatalf("page 1 files = %+v", msgs)
+			}
+			// Mutating returned slice must NOT corrupt the cached entry.
+			msgs[0].Calls[0].Files[0].Path = "/mutated"
+		}
+		if !more || len(msgs) == 0 {
+			break
+		}
+		after = msgs[len(msgs)-1].ID
+	}
+	if pages != 3 {
+		t.Fatalf("pages = %d, want 3", pages)
+	}
+	if got := x.transcriptParses.Load(); got != 1 {
+		t.Fatalf("transcript parses across 3 pages = %d, want 1", got)
+	}
+	// Re-reading page 1 still returns original unmutated path from cache.
+	msgsAgain, _, err := x.Messages(ctx, "antigravity-acp:s0", 0, 2, sessions.PageBudget)
+	if err != nil || msgsAgain[0].Calls[0].Files[0].Path != filepath.Join(cwd1, "rel.go") {
+		t.Fatalf("cache mutated: %+v %v", msgsAgain, err)
+	}
+	if got := x.transcriptParses.Load(); got != 1 {
+		t.Fatalf("transcript parses after re-read = %d, want 1", got)
+	}
+
+	// Changing .meta workspaceRoot must invalidate the cache and re-resolve relative paths.
+	d.CWD(cwd2)
+	msgsWS2, _, err := x.Messages(ctx, "antigravity-acp:s0", 0, 2, sessions.PageBudget)
+	if err != nil || msgsWS2[0].Calls[0].Files[0].Path != filepath.Join(cwd2, "rel.go") {
+		t.Fatalf("workspaceRoot change did not invalidate cache: %+v %v", msgsWS2, err)
+	}
+	if got := x.transcriptParses.Load(); got != 2 {
+		t.Fatalf("transcript parses after workspaceRoot change = %d, want 2", got)
+	}
+
+	// Changing transcript file content/size must invalidate the cache.
+	d.Transcript(
+		map[string]any{"step_index": 0, "type": "PLANNER_RESPONSE", "thinking": "updated thought", "tool_calls": []any{map[string]any{"name": "client_edit_file", "args": map[string]any{"target_file": "rel2.go"}}}},
+	)
+	msgsUpdated, _, err := x.Messages(ctx, "antigravity-acp:s0", 0, 2, sessions.PageBudget)
+	if err != nil || msgsUpdated[0].Thinking != "updated thought" || msgsUpdated[0].Calls[0].Files[0].Path != filepath.Join(cwd2, "rel2.go") {
+		t.Fatalf("transcript edit did not invalidate cache: %+v %v", msgsUpdated, err)
+	}
+	if got := x.transcriptParses.Load(); got != 3 {
+		t.Fatalf("transcript parses after transcript edit = %d, want 3", got)
+	}
+
+	// Opening 5 more sessions must bound cache size at transcriptCacheCap (4) and evict s0.
+	for i := 1; i <= transcriptCacheCap+1; i++ {
+		id := fmt.Sprintf("s%d", i)
+		di := acptest.New(t, dir, id)
+		di.Put(0, "assistant", "hi", "", "", 1000)
+		di.Transcript(map[string]any{"step_index": 0, "type": "PLANNER_RESPONSE", "thinking": id})
+		if _, _, err := x.Messages(ctx, "antigravity-acp:"+id, 0, 10, sessions.PageBudget); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x.tMu.Lock()
+	cacheLen := len(x.tCache)
+	x.tMu.Unlock()
+	if cacheLen != transcriptCacheCap {
+		t.Fatalf("tCache len = %d, want %d", cacheLen, transcriptCacheCap)
+	}
+	beforeEvictedRead := x.transcriptParses.Load()
+	if _, _, err := x.Messages(ctx, "antigravity-acp:s0", 0, 2, sessions.PageBudget); err != nil {
+		t.Fatal(err)
+	}
+	if got := x.transcriptParses.Load(); got != beforeEvictedRead+1 {
+		t.Fatalf("evicted session s0 was not reparsed: got %d want %d", got, beforeEvictedRead+1)
+	}
+}
