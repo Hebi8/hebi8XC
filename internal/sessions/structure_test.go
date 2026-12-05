@@ -329,3 +329,120 @@ func TestDeletedSessionClearsStructureMetadata(t *testing.T) {
 		t.Fatalf("tombstone: %+v", c)
 	}
 }
+
+func TestStructureLevelSameRevUpgradeInCopyAndArchive(t *testing.T) {
+	// 1. copyOfLocked origin probe must upgrade when StructureLevel increases at the same rev and format.
+	desk, laptop, net := pair(t)
+	desk.src.put("agent:uonly", "User only", 1000, "hello")
+	net.sync()
+	if _, r, err := laptop.readAll("desk", "agent:uonly", 10); err != nil || r.StructureLevel == nil || *r.StructureLevel != 0 {
+		t.Fatalf("initial copy = %+v %v, want structure_level=0", r, err)
+	}
+	// Upgrade session structure declaration to 2 without bumping rev (Format stays 0).
+	s := desk.src.sessions["agent:uonly"]
+	s.Structure = 2
+	desk.src.sessions["agent:uonly"] = s
+	if _, err := desk.Store.db.Exec(`UPDATE sessions SET structure = 2 WHERE node = ? AND key = 'agent:uonly'`, desk.Self.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, r, err := laptop.readAll("desk", "agent:uonly", 10)
+	if err != nil || r.From != "peer" || r.StructureLevel == nil || *r.StructureLevel != 2 {
+		t.Fatalf("copyOfLocked same-rev StructureLevel upgrade = from=%q level=%v err=%v, want from=peer level=2", r.From, r.StructureLevel, err)
+	}
+
+	// 2. fetchCopyFromArchive must upgrade StructureLevel 1 -> 2 at the same rev and format.
+	net2 := newNetwork(t)
+	desk2 := net2.machine("d1", "desk")
+	laptop2 := net2.machine("l1", "laptop")
+	arch2 := net2.machine("a1", "archive")
+	arch2.Archive = true
+	arch2.Self.Archive = true
+
+	desk2.src.put("codex:lvl", "Level test", 1000, "hi")
+	desk2.src.messages["codex:lvl"][0].Role = "assistant"
+	desk2.src.messages["codex:lvl"][0].Kind = "text"
+	desk2.src.messages["codex:lvl"][0].Structure = 1
+	s2 := desk2.src.sessions["codex:lvl"]
+	s2.Structure = 1
+	desk2.src.sessions["codex:lvl"] = s2
+	desk2.SyncLocal(ctx)
+	laptop2.Round(ctx)
+	if _, r, err := laptop2.readAll("desk", "codex:lvl", 10); err != nil || r.StructureLevel == nil || *r.StructureLevel != 1 {
+		t.Fatalf("laptop initial level 1 copy = %+v %v", r, err)
+	}
+
+	// Archive holds the same rev=1 with StructureLevel=2.
+	desk2.src.messages["codex:lvl"][0].Structure = 2
+	s2.Structure = 2
+	desk2.src.sessions["codex:lvl"] = s2
+	if _, err := desk2.Store.db.Exec(`UPDATE sessions SET structure = 2 WHERE node = 'd1' AND key = 'codex:lvl'`); err != nil {
+		t.Fatal(err)
+	}
+	arch2.Round(ctx)
+
+	have, cached, err := laptop2.Store.Cached(ctx, "d1", "codex:lvl")
+	if err != nil || !cached || have.StructureLevel == nil || *have.StructureLevel != 1 {
+		t.Fatalf("have = %+v cached=%v err=%v", have, cached, err)
+	}
+	unlock := laptop2.lockCopy("d1", "codex:lvl")
+	made, _, err := laptop2.fetchCopyFromArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}, "d1", "codex:lvl", have.Epoch, have, cached)
+	unlock()
+	if err != nil || made.StructureLevel == nil || *made.StructureLevel != 2 {
+		t.Fatalf("fetchCopyFromArchive 1->2 upgrade = %+v err=%v, want level=2", made, err)
+	}
+}
+
+func TestMirrorAndArchiveFetchRecordProbedForTextOnlyCopies(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	// Text-only session (Kind == "" -> Format == 0, StructureLevel == &0).
+	desk.src.put("codex:plain", "Plain", 1000, "plain text")
+	desk.SyncLocal(ctx)
+
+	// Round 1: archive mirrors codex:plain.
+	arch.Round(ctx)
+	if _, cached, err := arch.Store.Cached(ctx, "d1", "codex:plain"); err != nil || !cached {
+		t.Fatalf("archive did not mirror codex:plain: cached=%v err=%v", cached, err)
+	}
+
+	// Round 2 (no rev change): archive must NOT probe /v1/sessions/messages again.
+	net.reqMu.Lock()
+	net.requests = nil
+	net.reqMu.Unlock()
+	arch.Round(ctx)
+	net.reqMu.Lock()
+	reqs := append([]string(nil), net.requests...)
+	net.reqMu.Unlock()
+	for _, req := range reqs {
+		if strings.HasPrefix(req, "/v1/sessions/messages") {
+			t.Fatalf("mirrorOne re-probed text-only copy on next round: %v", reqs)
+		}
+	}
+
+	// Laptop pulls feed while desk is offline, reads codex:plain once from archive,
+	// then reads again: second read must use cache with 0 /v1/archive/messages calls.
+	laptop.Round(ctx)
+	desk.online = false
+	if _, r, err := laptop.readAll("desk", "codex:plain", 10); err != nil || r.From != "archive" {
+		t.Fatalf("first read from archive: from=%q err=%v", r.From, err)
+	}
+	net.reqMu.Lock()
+	net.requests = nil
+	net.reqMu.Unlock()
+	if _, r, err := laptop.readAll("desk", "codex:plain", 10); err != nil || r.From != "cache" {
+		t.Fatalf("second read after fetchCopyFromArchive: from=%q err=%v", r.From, err)
+	}
+	net.reqMu.Lock()
+	reqs2 := append([]string(nil), net.requests...)
+	net.reqMu.Unlock()
+	for _, req := range reqs2 {
+		if strings.HasPrefix(req, "/v1/archive/messages") {
+			t.Fatalf("second read re-probed archive after fetchCopyFromArchive: %v", reqs2)
+		}
+	}
+}

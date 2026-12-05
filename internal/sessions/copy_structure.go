@@ -33,3 +33,18 @@ func structureLevel(sess Session, msgs []Message) *int {
 	}
 	return &level
 }
+
+// noStructureUpgrade reports whether a candidate copy with (newFormat, newLevel)
+// offers no richer format or structure level than an existing copy (haveFormat, haveLevel).
+func noStructureUpgrade(haveFormat int, haveLevel *int, newFormat int, newLevel *int) bool {
+	if newFormat > haveFormat {
+		return false
+	}
+	if newLevel == nil {
+		return true
+	}
+	if haveLevel == nil {
+		return false
+	}
+	return *newLevel <= *haveLevel
+}

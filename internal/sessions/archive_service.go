@@ -127,23 +127,19 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 			s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 			return
 		}
-		noUpgrade := probe.Format <= have.Format &&
-			(have.StructureLevel != nil || probe.StructureLevel == nil) &&
-			(have.StructureLevel == nil || probe.StructureLevel == nil || *probe.StructureLevel <= *have.StructureLevel)
-		if noUpgrade {
-			s.mu.Lock()
-			if s.probed == nil {
-				s.probed = map[[2]string]int64{}
-			}
-			s.probed[[2]string{p.ID, cand.Key}] = cand.Rev
-			s.mu.Unlock()
+		if noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
+			s.setProbed(p.ID, cand.Key, cand.Rev)
 			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 			return
 		}
 	}
-	if _, err := s.fetchCopy(ctx, p, cand.Key); err != nil {
+	made, err := s.fetchCopy(ctx, p, cand.Key)
+	if err != nil {
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
 		return
+	}
+	if made.Complete && made.Rev >= cand.Rev {
+		s.updatePushProbed(p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel)
 	}
 	s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
 }
@@ -291,7 +287,7 @@ pages:
 				return Cached{}, false, ErrFeedChanged
 			}
 			if cached && (copyEpoch == "" || have.Epoch == copyEpoch) &&
-				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) && format <= have.Format && (have.StructureLevel != nil || level == nil))) {
+				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) && noStructureUpgrade(have.Format, have.StructureLevel, format, level))) {
 				return Cached{}, false, errArchiveNotNewer
 			}
 		} else {
@@ -335,9 +331,13 @@ pages:
 	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, gen, rev, complete, format, level, prefixHash, true); err != nil {
 		return Cached{}, false, err
 	}
-	s.mu.Lock()
-	delete(s.probed, [2]string{targetNode, key})
-	s.mu.Unlock()
+	if complete {
+		s.updatePushProbed(targetNode, key, rev, format, level)
+	} else {
+		s.mu.Lock()
+		delete(s.probed, [2]string{targetNode, key})
+		s.mu.Unlock()
+	}
 	made, _, err = s.Store.Cached(ctx, targetNode, key)
 	return made, archiveStale, err
 }

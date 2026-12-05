@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,6 +120,7 @@ type network struct {
 	t        *testing.T
 	now      time.Time
 	machines map[string]*machine
+	reqMu    sync.Mutex
 	requests []string          // every path asked of a peer
 	before   func(path string) // called before a request is answered
 }
@@ -195,9 +197,12 @@ func (n *network) fetch(ctx context.Context, p Peer, path string, out any) error
 }
 
 func (n *network) fetchAs(callerID string, ctx context.Context, p Peer, path string, out any) error {
+	n.reqMu.Lock()
 	n.requests = append(n.requests, path)
-	if n.before != nil {
-		n.before(path)
+	before := n.before
+	n.reqMu.Unlock()
+	if before != nil {
+		before(path)
 	}
 	m := n.machines[p.ID]
 	if !m.online {
@@ -255,9 +260,12 @@ func (n *network) post(ctx context.Context, p Peer, path string, in, out any) er
 }
 
 func (n *network) postAs(callerID string, ctx context.Context, p Peer, path string, in, out any) error {
+	n.reqMu.Lock()
 	n.requests = append(n.requests, "POST "+path)
-	if n.before != nil {
-		n.before("POST " + path)
+	before := n.before
+	n.reqMu.Unlock()
+	if before != nil {
+		before("POST " + path)
 	}
 	m := n.machines[p.ID]
 	if !m.online {

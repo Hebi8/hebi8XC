@@ -993,7 +993,7 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 					var probe messagesPage
 					path := "/v1/sessions/messages?key=" + url.QueryEscape(key) + "&after=0&limit=1"
 					err := s.Fetch(ctx, p, path, &probe)
-					if err == nil && probe.Format <= have.Format && (have.StructureLevel != nil || probe.StructureLevel == nil) {
+					if err == nil && noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel) {
 						s.mu.Lock()
 						if s.probed == nil {
 							s.probed = map[[2]string]int64{}

@@ -577,9 +577,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 				return pushMessagesReply{}, ErrFeedChanged
 			}
 		}
-		noUpgrade := req.Format <= have.Format &&
-			(have.StructureLevel != nil || req.StructureLevel == nil) &&
-			(have.StructureLevel == nil || req.StructureLevel == nil || *req.StructureLevel <= *have.StructureLevel)
+		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
 		if cached && have.Epoch == req.Epoch && (have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade)) {
 			if have.Format < 1 || have.StructureLevel == nil {
 				s.setProbed(caller.ID, req.Key, req.Rev)
@@ -751,9 +749,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			have.gen != req.AppendBaseGen || have.LastID != req.AppendAfterID || have.PrefixHash != req.AppendBaseHash {
 			return pushMessagesReply{}, ErrFeedChanged
 		}
-		noUpgrade := req.Format <= have.Format &&
-			(have.StructureLevel != nil || req.StructureLevel == nil) &&
-			(have.StructureLevel == nil || req.StructureLevel == nil || *req.StructureLevel <= *have.StructureLevel)
+		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel)
 		if have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade) {
 			if have.Format < 1 || have.StructureLevel == nil {
 				s.setProbed(caller.ID, req.Key, req.Rev)
