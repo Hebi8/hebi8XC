@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1325,5 +1326,190 @@ func TestNodeWithoutWebInterface(t *testing.T) {
 	a := sessionNode(t, newClock(), "desk")
 	if st := a.status(); st.Web != "" {
 		t.Errorf("status says the web interface is at %q", st.Web)
+	}
+}
+
+type blockingSessionsSource struct {
+	syncStarted    chan struct{}
+	releaseSync    chan struct{}
+	syncDone       atomic.Bool
+	msgStarted     chan struct{}
+	msgCtxCanceled chan struct{}
+	releaseMsg     chan struct{}
+	msgDone        atomic.Bool
+	syncOnce       sync.Once
+}
+
+func (b *blockingSessionsSource) Sessions(ctx context.Context) ([]sessions.Session, error) {
+	b.syncOnce.Do(func() {
+		close(b.syncStarted)
+		<-b.releaseSync
+		b.syncDone.Store(true)
+	})
+	return []sessions.Session{{Key: "codex:s1", Agent: "codex", Title: "T", UpdatedAt: 1000, CreatedAt: 1000, Messages: 1}}, nil
+}
+
+func (b *blockingSessionsSource) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]sessions.Message, bool, error) {
+	close(b.msgStarted)
+	<-ctx.Done()
+	close(b.msgCtxCanceled)
+	<-b.releaseMsg
+	b.msgDone.Store(true)
+	return nil, false, ctx.Err()
+}
+
+type blockingRemoteRoster struct {
+	started chan struct{}
+	release chan struct{}
+	done    atomic.Bool
+	once    sync.Once
+}
+
+func (r *blockingRemoteRoster) Keys(string) ([]ed25519.PublicKey, error) { return nil, nil }
+func (r *blockingRemoteRoster) Refresh(ctx context.Context, _ string) error {
+	r.once.Do(func() {
+		close(r.started)
+		<-r.release
+		r.done.Store(true)
+	})
+	return nil
+}
+
+func TestNodeRunWaitsForBackgroundLoopsAndInFlightHTTP(t *testing.T) {
+	c := newClock()
+	dir := t.TempDir()
+	id, err := identity.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := sessions.OpenStore(filepath.Join(dir, SessionsFile), c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.SetLocal(context.Background(), id.ID, []sessions.Session{
+		{Key: "codex:s1", Agent: "codex", Title: "T", UpdatedAt: 1000, CreatedAt: 1000, Messages: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &blockingSessionsSource{
+		syncStarted:    make(chan struct{}),
+		releaseSync:    make(chan struct{}),
+		msgStarted:     make(chan struct{}),
+		msgCtxCanceled: make(chan struct{}),
+		releaseMsg:     make(chan struct{}),
+	}
+	rem := &blockingRemoteRoster{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	localRoster, err := roster.OpenFile(filepath.Join(dir, RosterFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := peers.Load(filepath.Join(dir, PeersFile), c.now, OfflineAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl, err := control.Listen(filepath.Join(dir, ControlSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &sessions.Service{
+		Self:   sessions.Peer{ID: id.ID, Name: id.Name},
+		Store:  store,
+		Source: src,
+		Now:    c.now,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	nd, err := New(Config{
+		Identity: id,
+		User:     "alice",
+		Local:    localRoster,
+		Remote:   rem,
+		Table:    table,
+		Sessions: svc,
+		Listener: ln,
+		Control:  ctl,
+		Now:      c.now,
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Do not block awaitFirstRoster waiting on rem.
+	nd.after = func(time.Duration) <-chan time.Time {
+		ch := make(chan time.Time, 1)
+		ch <- time.Time{}
+		return ch
+	}
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		nd.Run(runCtx)
+		close(runDone)
+	}()
+
+	// Wait for both background goroutines to enter their in-flight work.
+	<-src.syncStarted
+	<-rem.started
+
+	// Launch an in-flight control HTTP request reading from the source.
+	httpDone := make(chan struct{})
+	go func() {
+		var out json.RawMessage
+		_ = control.Dial(filepath.Join(dir, ControlSocket)).Get(context.Background(), "/v1/sessions/messages?key=codex:s1", &out)
+		close(httpDone)
+	}()
+	<-src.msgStarted
+
+	// Cancel Run(ctx): in-flight HTTP request's context must be canceled by BaseContext,
+	// and Run must NOT return until keepRemoteFresh, sessionsLoop, and the HTTP handler exit.
+	cancel()
+
+	select {
+	case <-src.msgCtxCanceled:
+	case <-time.After(2 * time.Second):
+		close(src.releaseSync)
+		close(rem.release)
+		close(src.releaseMsg)
+		t.Fatal("in-flight HTTP request context was not canceled on shutdown")
+	}
+
+	checkNotDone := func(stage string) {
+		t.Helper()
+		for range 50 {
+			runtime.Gosched()
+		}
+		select {
+		case <-runDone:
+			t.Fatalf("Node.Run returned early at %s (syncDone=%v remoteDone=%v msgDone=%v)",
+				stage, src.syncDone.Load(), rem.done.Load(), src.msgDone.Load())
+		default:
+		}
+	}
+
+	checkNotDone("before releasing any in-flight work")
+	close(src.releaseSync)
+	checkNotDone("while keepRemoteFresh and HTTP handler still in flight")
+	close(rem.release)
+	checkNotDone("while HTTP handler still in flight")
+	close(src.releaseMsg)
+
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Node.Run did not exit after in-flight work completed")
+	}
+	<-httpDone
+	if !src.syncDone.Load() || !rem.done.Load() || !src.msgDone.Load() {
+		t.Fatalf("work incomplete on Run return: syncDone=%v remoteDone=%v msgDone=%v",
+			src.syncDone.Load(), rem.done.Load(), src.msgDone.Load())
 	}
 }

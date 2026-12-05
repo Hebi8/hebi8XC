@@ -62,6 +62,10 @@ const (
 	// router share that allowance.
 	RemoteInterval = 15 * time.Minute
 
+	// shutdownTimeout bounds how long Close waits for in-flight HTTP requests
+	// to drain before forcing listeners and connections closed.
+	shutdownTimeout = 2 * time.Second
+
 	// Files in the data directory, next to the identity.
 	RosterFile       = "trusted_keys"
 	AccountFile      = "account.json"
@@ -127,15 +131,19 @@ type Config struct {
 }
 
 type Node struct {
-	cfg     Config
-	log     *slog.Logger
-	client  *link.Client
-	peerSrv *http.Server
-	ctlSrv  *http.Server
-	webSrv  *http.Server // nil if the web interface is off
-	srvWG   sync.WaitGroup
-	kick    chan struct{}
-	after   func(time.Duration) <-chan time.Time // time.After, except in tests
+	cfg             Config
+	log             *slog.Logger
+	client          *link.Client
+	peerSrv         *http.Server
+	ctlSrv          *http.Server
+	webSrv          *http.Server // nil if the web interface is off
+	baseCtx         context.Context
+	baseCancel      context.CancelFunc
+	shutdownTimeout time.Duration
+	srvWG           sync.WaitGroup
+	bgWG            sync.WaitGroup
+	kick            chan struct{}
+	after           func(time.Duration) <-chan time.Time // time.After, except in tests
 
 	sessionsKick chan struct{}   // a peer can be read: read its feed soon
 	readable     map[string]bool // peers that were online with an address after the last round
@@ -157,11 +165,15 @@ type retry struct {
 }
 
 func New(cfg Config) (*Node, error) {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	n := &Node{
-		cfg:   cfg,
-		log:   cfg.Log,
-		kick:  make(chan struct{}, 1),
-		after: time.After,
+		cfg:             cfg,
+		log:             cfg.Log,
+		baseCtx:         baseCtx,
+		baseCancel:      baseCancel,
+		shutdownTimeout: shutdownTimeout,
+		kick:            make(chan struct{}, 1),
+		after:           time.After,
 
 		sessionsKick: make(chan struct{}, 1),
 		readable:     make(map[string]bool),
@@ -219,7 +231,9 @@ func New(cfg Config) (*Node, error) {
 		svc.PeerRoutes(peerMux)
 		svc.ControlRoutes(ctlMux)
 	}
-	n.ctlSrv = &http.Server{Handler: ctlMux}
+	baseFn := func(net.Listener) context.Context { return n.baseCtx }
+	n.peerSrv.BaseContext = baseFn
+	n.ctlSrv = &http.Server{Handler: ctlMux, BaseContext: baseFn}
 
 	if svc := cfg.Sessions; svc != nil && cfg.Web != nil {
 		// The page asks what "h8c sessions" and "h8c show" ask, and gets
@@ -229,6 +243,7 @@ func New(cfg Config) (*Node, error) {
 		svc.ReadRoutes(webMux)
 		n.webSrv = &http.Server{
 			Handler:           web.New(webMux, cfg.WebToken, cfg.Web.Addr().(*net.TCPAddr).Port),
+			BaseContext:       baseFn,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 	}
@@ -397,13 +412,36 @@ func (n *Node) Start() {
 	}
 }
 
-// Close stops both servers and saves the peer table.
+// Close stops all servers, drains in-flight requests within a short timeout,
+// waits for any background loops, and saves the peer table.
 func (n *Node) Close() {
-	n.peerSrv.Close()
-	n.ctlSrv.Close()
-	if n.webSrv != nil {
-		n.webSrv.Close()
+	if n.baseCancel != nil {
+		n.baseCancel()
 	}
+	timeout := n.shutdownTimeout
+	if timeout <= 0 {
+		timeout = shutdownTimeout
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	servers := []*http.Server{n.peerSrv, n.ctlSrv}
+	if n.webSrv != nil {
+		servers = append(servers, n.webSrv)
+	}
+	var swg sync.WaitGroup
+	for _, srv := range servers {
+		if srv == nil {
+			continue
+		}
+		swg.Add(1)
+		go func(s *http.Server) {
+			defer swg.Done()
+			if err := s.Shutdown(shutCtx); err != nil {
+				s.Close()
+			}
+		}(srv)
+	}
+	swg.Wait()
 	if n.cfg.Listener != nil {
 		n.cfg.Listener.Close()
 	}
@@ -414,6 +452,7 @@ func (n *Node) Close() {
 		n.cfg.Web.Close()
 	}
 	n.srvWG.Wait()
+	n.bgWG.Wait()
 	if err := n.cfg.Table.Save(true); err != nil {
 		n.log.Error("saving peers", "err", err)
 	}
@@ -428,17 +467,31 @@ func (n *Node) Run(ctx context.Context) {
 }
 
 func (n *Node) run(ctx context.Context) {
+	stopBase := context.AfterFunc(ctx, n.baseCancel)
+	defer stopBase()
+	defer n.bgWG.Wait()
 	if n.cfg.Remote != nil {
 		attempted := make(chan struct{})
-		go n.keepRemoteFresh(ctx, attempted)
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			n.keepRemoteFresh(ctx, attempted)
+		}()
 		n.awaitFirstRoster(ctx, attempted)
 	}
 	if n.cfg.Sessions != nil {
-		go n.sessionsLoop(ctx)
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			n.sessionsLoop(ctx)
+		}()
 	}
 	ticker := time.NewTicker(Interval)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		n.Round(ctx)
 		select {
 		case <-ctx.Done():
