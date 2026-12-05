@@ -132,7 +132,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 	for _, p := range peerList {
 		peers[p.ID] = p
 	}
-	archivePeersList := s.archivePeers(peerList, "")
+	archivePeersList := s.archivePeers(peerList, s.Self.ID)
 	queryArchive := func(targetID string, goneOnly bool) (LocalSearchResult, bool) {
 		timeout := s.PeerSearchContext
 		if timeout == nil {
@@ -254,8 +254,17 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 						a.node.Searched = "live"
 						if hasGone, _ := s.Store.HasGone(ctx, n.ID); hasGone {
 							if s.Archive {
-								if ar, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, true); e == nil && held {
+								ar, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, true)
+								if e == nil && held {
+									if ar.Partial {
+										if sib, ok := queryArchive(n.ID, true); ok {
+											completeKeys, _ := s.Store.CompleteCopyKeys(copyCtx, n.ID, true)
+											mergeSiblingArchiveResult(n.ID, &ar, sib, completeKeys, q)
+										}
+									}
 									mergeGone(n, &a.r, ar)
+								} else if sib, ok := queryArchive(n.ID, true); ok {
+									mergeGone(n, &a.r, sib)
 								} else {
 									a.node.Partial = true
 									a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
@@ -275,13 +284,36 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					if s.Archive {
 						copied := <-copies
 						r, held, e := copied.r, copied.held, copied.err
-						a.r = r
-						if held {
+						if e == nil && held {
+							a.r = r
 							a.node.Searched = "archive"
-						} else if peerFailed {
-							a.node.Note = JoinNote(a.node.Note, "peer search unavailable")
-						}
-						if e != nil {
+							if r.Partial {
+								if sib, ok := queryArchive(n.ID, false); ok {
+									completeKeys, _ := s.Store.CompleteCopyKeys(copyCtx, n.ID, false)
+									mergeSiblingArchiveResult(n.ID, &a.r, sib, completeKeys, q)
+								}
+							}
+						} else if !held {
+							if sib, ok := queryArchive(n.ID, false); ok {
+								a.r = sib
+								a.node.Searched = "archive"
+							} else {
+								a.r = r
+								if peerFailed {
+									a.node.Note = JoinNote(a.node.Note, "peer search unavailable")
+								}
+								if e != nil {
+									a.node.Partial = true
+									slog.WarnContext(ctx, "search source failed", "err", e)
+									a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
+									if SearchInterrupted(ctx, e) {
+										a.r.Bound(0, true)
+									}
+								}
+							}
+						} else {
+							a.r = r
+							a.node.Searched = "archive"
 							a.node.Partial = true
 							slog.WarnContext(ctx, "search source failed", "err", e)
 							a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
@@ -724,4 +756,24 @@ func mergeArchiveAndLocalCopies(nodeID string, dst *LocalSearchResult, local Loc
 		dst.More = dst.More || local.More
 		*dst = FinishSearch(*dst, q)
 	}
+}
+
+// mergeSiblingArchiveResult supplements a partial local archive search result
+// with hits and grouped session entries from a sibling archive, keeping only
+// keys for which this archive does not already hold a complete up-to-date copy.
+func mergeSiblingArchiveResult(nodeID string, dst *LocalSearchResult, sib LocalSearchResult, completeKeys map[string]bool, q SearchQuery) {
+	filtered := LocalSearchResult{More: sib.More}
+	for _, h := range sib.Hits {
+		if completeKeys[h.Key] {
+			continue
+		}
+		filtered.Hits = append(filtered.Hits, h)
+	}
+	for _, g := range sib.Sessions {
+		if completeKeys[g.Key] {
+			continue
+		}
+		filtered.Sessions = append(filtered.Sessions, g)
+	}
+	mergeArchiveAndLocalCopies(nodeID, dst, filtered, q)
 }

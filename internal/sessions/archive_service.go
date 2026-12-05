@@ -10,6 +10,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	siblingMissBaseCooldown = 15 * Interval
+	siblingMissMaxCooldown  = 6 * time.Hour
 )
 
 // errArchiveNotNewer indicates an archive peer holds a copy no newer or richer
@@ -68,8 +74,10 @@ func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
 }
 
 // mirror eagerly mirrors all online compatible peers' non-gone sessions on an
-// archive node, sequentially with lockCopy. One failing session logs a warning
-// via say and never blocks mirroring the rest.
+// archive node, sequentially with lockCopy, and then backfills any still-missing
+// or stale copies (including gone sessions and offline origins) from online
+// sibling archive peers. One failing session logs a warning via say and never
+// blocks mirroring the rest.
 func (s *Service) mirror(ctx context.Context) {
 	s.sweepExpiredPushDrafts(ctx)
 	if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
@@ -77,10 +85,13 @@ func (s *Service) mirror(ctx context.Context) {
 	} else {
 		s.say(slog.LevelInfo, "archive-revs", "")
 	}
+	peers := s.Peers()
 	var online []Peer
-	for _, p := range s.Peers() {
+	onlineByID := make(map[string]bool, len(peers))
+	for _, p := range peers {
 		if p.Online && p.Addr != "" && p.Protocol == s.Protocol {
 			online = append(online, p)
+			onlineByID[p.ID] = true
 		}
 	}
 	slices.SortFunc(online, func(a, b Peer) int { return cmp.Compare(a.ID, b.ID) })
@@ -104,6 +115,150 @@ func (s *Service) mirror(ctx context.Context) {
 			}
 			s.mirrorOne(ctx, p, cand)
 		}
+	}
+
+	s.backfillFromSiblings(ctx, s.archivePeers(peers, s.Self.ID), onlineByID)
+}
+
+func (s *Service) isSiblingMissing(siblingID, node, key, epoch string, rev int64) bool {
+	s.mu.Lock()
+	st, ok := s.siblingMissing[probedKey{provider: siblingID, node: node, key: key}]
+	s.mu.Unlock()
+	if !ok || st.epoch != epoch || st.rev != rev {
+		return false
+	}
+	return s.now().Before(st.retryAt)
+}
+
+func (s *Service) setSiblingMissing(siblingID, node, key, epoch string, rev int64) {
+	now := s.now()
+	k := probedKey{provider: siblingID, node: node, key: key}
+	s.mu.Lock()
+	if s.siblingMissing == nil {
+		s.siblingMissing = make(map[probedKey]siblingMissState)
+	}
+	misses := 1
+	if prev, ok := s.siblingMissing[k]; ok && prev.epoch == epoch && prev.rev == rev {
+		misses = prev.misses + 1
+	}
+	cooldown := siblingMissBaseCooldown
+	for i := 1; i < misses && cooldown < siblingMissMaxCooldown; i++ {
+		cooldown = min(cooldown*2, siblingMissMaxCooldown)
+	}
+	s.siblingMissing[k] = siblingMissState{
+		epoch:   epoch,
+		rev:     rev,
+		retryAt: now.Add(cooldown),
+		misses:  misses,
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) clearSiblingMissing(siblingID, node, key string) {
+	s.mu.Lock()
+	delete(s.siblingMissing, probedKey{provider: siblingID, node: node, key: key})
+	s.mu.Unlock()
+}
+
+func (s *Service) clearSiblingMissingForPeer(siblingID string) {
+	s.mu.Lock()
+	for k := range s.siblingMissing {
+		if k.provider == siblingID {
+			delete(s.siblingMissing, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) backfillFromSiblings(ctx context.Context, siblings []Peer, onlineByID map[string]bool) {
+	if len(siblings) == 0 {
+		return
+	}
+	cands, err := s.Store.ArchiveBackfillCandidates(ctx, s.Self.ID)
+	if err != nil {
+		s.say(slog.LevelWarn, "archive-backfill", "listing backfill candidates failed: "+err.Error())
+		return
+	}
+	s.say(slog.LevelInfo, "archive-backfill", "")
+	for _, cand := range cands {
+		if ctx.Err() != nil {
+			return
+		}
+		if !cand.Gone && onlineByID[cand.Node] && s.pushRecentlyActive(cand.Node) {
+			continue
+		}
+		s.backfillOne(ctx, siblings, cand)
+	}
+}
+
+func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfillCandidate) {
+	anyEligible := false
+	for _, ap := range siblings {
+		if ap.ID == cand.Node {
+			continue
+		}
+		if !s.isSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev) {
+			anyEligible = true
+			break
+		}
+	}
+	if !anyEligible {
+		return
+	}
+
+	defer s.lockCopy(cand.Node, cand.Key)()
+	if s.hasActivePushDraft(ctx, cand.Node, cand.Key) {
+		return
+	}
+	have, cached, err := s.Store.Cached(ctx, cand.Node, cand.Key)
+	if err != nil {
+		return
+	}
+	satisfied := func(cp Cached, ok bool) bool {
+		if !ok || !cp.Complete {
+			return false
+		}
+		if cand.NodeEpoch != "" && cp.Epoch != cand.NodeEpoch {
+			return false
+		}
+		if cand.ExpectedRev > 0 && cp.Rev < cand.ExpectedRev {
+			return false
+		}
+		if cand.Messages == 0 {
+			return cp.Fidelity >= copyFidelityArchive
+		}
+		return !needsCopyUpgrade(cp.Format, cp.StructureLevel, cp.Fidelity, true)
+	}
+	if satisfied(have, cached) {
+		return
+	}
+
+	for _, ap := range siblings {
+		if ctx.Err() != nil {
+			return
+		}
+		if ap.ID == cand.Node {
+			continue
+		}
+		if s.isSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev) {
+			continue
+		}
+		made, _, err := s.fetchCopyFromArchive(ctx, ap, cand.Node, cand.Key, cand.NodeEpoch, have, cached)
+		if err != nil {
+			if isPushUnsupported(err) || errors.Is(err, errArchiveNotNewer) || errors.Is(err, ErrFeedChanged) {
+				s.setSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev)
+			} else {
+				s.say(slog.LevelWarn, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key,
+					fmt.Sprintf("backfill %s/%s from %s failed: %v", cand.Node, cand.Key, ap.Name, err))
+			}
+			continue
+		}
+		s.say(slog.LevelInfo, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key, "")
+		have, cached = made, true
+		if satisfied(have, cached) {
+			return
+		}
+		s.setSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev)
 	}
 }
 
@@ -215,7 +370,7 @@ func (s *Service) ArchiveSearch(ctx context.Context, node string, q SearchQuery,
 	return r, nil
 }
 
-// PullArchive reads new archive feed entries from an archive peer into a light
+// PullArchive reads new archive feed entries from an archive peer into this
 // node's store, tracking progress per archive peer in archive_cursors.
 func (s *Service) PullArchive(ctx context.Context, p Peer) error {
 	s.pulling.Lock()
@@ -235,9 +390,10 @@ func (s *Service) PullArchive(ctx context.Context, p Peer) error {
 			return errors.New("the answer is not a page of an archive feed")
 		}
 		if pg.Epoch != epoch {
+			s.clearSiblingMissingForPeer(p.ID)
 			if cursor != 0 {
 				cursor, epoch = 0, pg.Epoch
-				if err := s.Store.ApplyArchive(ctx, s.Self.ID, p.ID, epoch, nil, 0, false); err != nil {
+				if err := s.Store.applyArchive(ctx, s.Self.ID, p.ID, epoch, nil, 0, false, s.Archive); err != nil {
 					return err
 				}
 				continue
@@ -252,8 +408,11 @@ func (s *Service) PullArchive(ctx context.Context, p Peer) error {
 			next = c.ArchiveRev
 		}
 		done := !pg.More || len(pg.Changes) == 0
-		if err := s.Store.ApplyArchive(ctx, s.Self.ID, p.ID, epoch, pg.Changes, next, done); err != nil {
+		if err := s.Store.applyArchive(ctx, s.Self.ID, p.ID, epoch, pg.Changes, next, done, s.Archive); err != nil {
 			return err
+		}
+		for _, c := range pg.Changes {
+			s.clearSiblingMissing(p.ID, c.Node, c.Key)
 		}
 		cursor = next
 		if done {
@@ -378,12 +537,12 @@ pages:
 	return made, archiveStale, err
 }
 
-// archivePeers returns online compatible archive peers (excluding excludeID),
-// sorted deterministically by peer ID.
+// archivePeers returns online compatible archive peers (excluding self and
+// excludeID), sorted deterministically by peer ID.
 func (s *Service) archivePeers(peers []Peer, excludeID string) []Peer {
 	var out []Peer
 	for _, p := range peers {
-		if p.Archive && p.Online && p.Addr != "" && p.Protocol == s.Protocol && p.ID != excludeID {
+		if p.Archive && p.Online && p.Addr != "" && p.Protocol == s.Protocol && p.ID != excludeID && p.ID != s.Self.ID {
 			out = append(out, p)
 		}
 	}

@@ -66,19 +66,27 @@ type Service struct {
 	Now               func() time.Time
 	Log               *slog.Logger
 
-	mu           sync.Mutex
-	unshared     string // why the sessions of this machine are not shared; "" if they are
-	localReady   bool   // true once SetLocal has succeeded in this process
-	refreshed    time.Time
-	said         map[string]string // last message logged per subject
-	pulling      sync.Mutex        // one feed is read at a time
-	evictMu      sync.Mutex        // serialize copy eviction passes
-	copying      map[[2]string]*copyLock
-	probed       map[probedKey]int64      // session revision last probed without newer structure, per provider
-	lastPushSeen map[string]time.Time     // peerID -> last inbound /v1/archive/push/* timestamp
-	pushDrafts   map[[2]string]*pushDraft // in-flight multi-page archive push copies
-	pushCursors  map[string]pushCursor    // per-archive continuation cursor for candidate pagination
-	pushMore     bool                     // last Round left more archive push work pending
+	mu             sync.Mutex
+	unshared       string // why the sessions of this machine are not shared; "" if they are
+	localReady     bool   // true once SetLocal has succeeded in this process
+	refreshed      time.Time
+	said           map[string]string // last message logged per subject
+	pulling        sync.Mutex        // one feed is read at a time
+	evictMu        sync.Mutex        // serialize copy eviction passes
+	copying        map[[2]string]*copyLock
+	probed         map[probedKey]int64            // session revision last probed without newer structure, per provider
+	siblingMissing map[probedKey]siblingMissState // sibling archive negative cache for copy backfill
+	lastPushSeen   map[string]time.Time           // peerID -> last inbound /v1/archive/push/* timestamp
+	pushDrafts     map[[2]string]*pushDraft       // in-flight multi-page archive push copies
+	pushCursors    map[string]pushCursor          // per-archive continuation cursor for candidate pagination
+	pushMore       bool                           // last Round left more archive push work pending
+}
+
+type siblingMissState struct {
+	epoch   string
+	rev     int64
+	retryAt time.Time
+	misses  int
 }
 
 // copyLock coordinates readers, copy writers, and LRU evictors for one
@@ -248,10 +256,6 @@ func (s *Service) Round(ctx context.Context) {
 		}
 	}
 	s.setPushMore(pushMore)
-	if s.Archive {
-		s.mirror(ctx)
-		return
-	}
 	for _, p := range s.archivePeers(peers, s.Self.ID) {
 		if ctx.Err() != nil {
 			break
@@ -261,6 +265,10 @@ func (s *Service) Round(ctx context.Context) {
 		} else {
 			s.say(slog.LevelInfo, "archive "+p.ID, "")
 		}
+	}
+	if s.Archive {
+		s.mirror(ctx)
+		return
 	}
 	s.evictCopies(ctx, "", "")
 }
@@ -985,7 +993,7 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 	fresh := cached && epochMatch && have.Rev >= rev
 
 	why, code := "is offline", CodeOffline
-	wantUpgrade := cached && needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, s.Archive) && !(s.Archive && gone)
+	wantUpgrade := cached && needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, s.Archive)
 	if !fresh || wantUpgrade {
 		allPeers := s.Peers()
 		originProbedNoChange := false
