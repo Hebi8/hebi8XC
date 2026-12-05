@@ -275,7 +275,10 @@ func TestSince(t *testing.T) {
 	if got, err := since("2026-10-01T08:00:00Z", now); err != nil || !got.Equal(time.Date(2026, 10, 1, 8, 0, 0, 0, time.UTC)) {
 		t.Errorf("RFC 3339: %v, %v", got, err)
 	}
-	for _, text := range []string{"soon", "d", "", "7 days"} {
+	if got, err := since("1700000000123", now); err != nil || got.UnixMilli() != 1700000000123 {
+		t.Errorf("Unix ms: %v, %v", got, err)
+	}
+	for _, text := range []string{"soon", "d", "", "7 days", "-7d", "-1h", "-1000"} {
 		if _, err := since(text, now); err == nil {
 			t.Errorf("since(%q) succeeded", text)
 		}

@@ -98,24 +98,14 @@ func parseAnywhere(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-// since turns "36h", "7d", "2026-10-01" or an RFC 3339 time into the moment
-// it means.
+// since turns "36h", "7d", "2026-10-01", an RFC 3339 time, or positive Unix
+// milliseconds into the moment it means.
 func since(text string, now time.Time) (time.Time, error) {
-	if days, ok := strings.CutSuffix(text, "d"); ok {
-		if n, err := strconv.Atoi(days); err == nil {
-			return now.AddDate(0, 0, -n), nil
-		}
+	ms, err := sessions.ParseWhen("--since", text, now, false)
+	if err != nil {
+		return time.Time{}, err
 	}
-	if d, err := time.ParseDuration(text); err == nil {
-		return now.Add(-d), nil
-	}
-	if t, err := time.ParseInLocation(time.DateOnly, text, time.Local); err == nil {
-		return t, nil
-	}
-	if t, err := time.Parse(time.RFC3339, text); err == nil {
-		return t, nil
-	}
-	return time.Time{}, fmt.Errorf("--since %q: want a duration such as 36h or 7d, or a date such as 2026-10-01", text)
+	return time.UnixMilli(ms), nil
 }
 
 func listSessions(dir string, args []string, out io.Writer) error {

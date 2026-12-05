@@ -636,6 +636,14 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 			if err := deleteCopyAllGensInTx(ctx, tx, node, c.Key); err != nil {
 				return err
 			}
+			stillPending, err := ackPendingForgetPeersInTx(ctx, tx, node, c.Key, node)
+			if err != nil {
+				return err
+			}
+			pendingInt := 0
+			if stillPending {
+				pendingInt = 1
+			}
 			if archive {
 				ar, err := nextSeq()
 				if err != nil {
@@ -658,11 +666,11 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					}
 				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
-					VALUES (?, ?, 0, 1, ?, ?, '', 0)
+					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, pending_forget, live_rev)
+					VALUES (?, ?, 0, 1, ?, ?, '', ?, 0)
 					ON CONFLICT(node, key) DO UPDATE SET
-					  gone = 0, purged = 1, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
-					node, c.Key, ar, epoch); err != nil {
+					  gone = 0, purged = 1, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', pending_forget = excluded.pending_forget, live_rev = 0`,
+					node, c.Key, ar, epoch, pendingInt); err != nil {
 					return err
 				}
 			} else {
@@ -670,10 +678,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `
-					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
-					VALUES (?, ?, 0, 1, 0, ?, '', 0)
-					ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
-					node, c.Key, epoch); err != nil {
+					INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, pending_forget, live_rev)
+					VALUES (?, ?, 0, 1, 0, ?, '', ?, 0)
+					ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', pending_forget = excluded.pending_forget, live_rev = 0`,
+					node, c.Key, epoch, pendingInt); err != nil {
 					return err
 				}
 			}

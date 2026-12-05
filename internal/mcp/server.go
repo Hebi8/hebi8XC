@@ -802,7 +802,7 @@ func (s *Server) callSessions(ctx context.Context, argsRaw []byte) (CallToolResu
 		}
 	}
 	if args.Since != "" {
-		ms, err := parseWhen("since", args.Since, s.now(), false)
+		ms, err := sessions.ParseWhen("since", args.Since, s.now(), false)
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -949,14 +949,14 @@ func (s *Server) callSearch(ctx context.Context, argsRaw []byte) (CallToolResult
 	}
 	now := s.now()
 	if args.Since != "" {
-		ms, err := parseWhen("since", args.Since, now, false)
+		ms, err := sessions.ParseWhen("since", args.Since, now, false)
 		if err != nil {
 			return toolError(err), nil
 		}
 		q.Since = ms
 	}
 	if args.Until != "" {
-		ms, err := parseWhen("until", args.Until, now, true)
+		ms, err := sessions.ParseWhen("until", args.Until, now, true)
 		if err != nil {
 			return toolError(err), nil
 		}
@@ -1158,54 +1158,6 @@ func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, 
 		r.Messages = []sessions.Message{}
 	}
 	return toolJSON(r)
-}
-
-// parseWhen parses a relative duration ("7d", "36h", "0"), local date
-// ("2026-10-01"), RFC3339 timestamp, or positive integer Unix milliseconds
-// string into Unix ms. Checking relative durations before unitless integers
-// keeps "0", "0s", and "0d" identical to CLI since() (meaning now).
-// When endOfDay is true, a date-only input resolves to 23:59:59.999 of that local day.
-func parseWhen(label, text string, now time.Time, endOfDay bool) (int64, error) {
-	if days, ok := strings.CutSuffix(text, "d"); ok {
-		if n, err := strconv.Atoi(days); err == nil && n >= 0 {
-			ms := now.AddDate(0, 0, -n).UnixMilli()
-			if ms < 0 {
-				return 0, fmt.Errorf("%s %q: resulting timestamp is before Unix epoch", label, text)
-			}
-			return ms, nil
-		}
-	}
-	if d, err := time.ParseDuration(text); err == nil && d >= 0 {
-		ms := now.Add(-d).UnixMilli()
-		if ms < 0 {
-			return 0, fmt.Errorf("%s %q: resulting timestamp is before Unix epoch", label, text)
-		}
-		return ms, nil
-	}
-	if t, err := time.ParseInLocation(time.DateOnly, text, now.Location()); err == nil {
-		if endOfDay {
-			t = t.AddDate(0, 0, 1).Add(-time.Millisecond)
-		}
-		ms := t.UnixMilli()
-		if ms < 0 {
-			return 0, fmt.Errorf("%s %q: resulting timestamp is before Unix epoch", label, text)
-		}
-		return ms, nil
-	}
-	if t, err := time.Parse(time.RFC3339Nano, text); err == nil {
-		ms := t.UnixMilli()
-		if ms < 0 {
-			return 0, fmt.Errorf("%s %q: resulting timestamp is before Unix epoch", label, text)
-		}
-		return ms, nil
-	}
-	if n, err := strconv.ParseInt(text, 10, 64); err == nil {
-		if n <= 0 {
-			return 0, fmt.Errorf("%s %q: Unix milliseconds must be positive", label, text)
-		}
-		return n, nil
-	}
-	return 0, fmt.Errorf("%s %q: want a duration (36h, 7d), local date (2026-10-01), RFC3339 timestamp, or Unix milliseconds", label, text)
 }
 
 var readOnlyAnnotations = ToolAnnotations{

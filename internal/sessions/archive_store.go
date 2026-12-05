@@ -492,7 +492,7 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 		c.Session = clamp(c.Session)
 
 		if c.Node == self {
-			if err := s.applyArchiveSelf(ctx, tx, self, c); err != nil {
+			if err := s.applyArchiveSelf(ctx, tx, self, archiveNode, c); err != nil {
 				return err
 			}
 			continue
@@ -527,11 +527,19 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 			if err := deleteCopyAllGensInTx(ctx, tx, c.Node, c.Key); err != nil {
 				return err
 			}
+			stillPending, err := ackPendingForgetPeersInTx(ctx, tx, c.Node, c.Key, archiveNode)
+			if err != nil {
+				return err
+			}
+			pendingInt := 0
+			if stillPending {
+				pendingInt = 1
+			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
-				VALUES (?, ?, 0, 1, 0, ?, '', 0)
-				ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
-				c.Node, c.Key, c.NodeEpoch); err != nil {
+				INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, pending_forget, live_rev)
+				VALUES (?, ?, 0, 1, 0, ?, '', ?, 0)
+				ON CONFLICT(node, key) DO UPDATE SET gone = 0, purged = 1, node_epoch = excluded.node_epoch, copy_epoch = '', pending_forget = excluded.pending_forget, live_rev = 0`,
+				c.Node, c.Key, c.NodeEpoch, pendingInt); err != nil {
 				return err
 			}
 			continue
@@ -718,7 +726,38 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 	return tx.Commit()
 }
 
-func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self string, c archiveChange) error {
+func ackPendingForgetPeersInTx(ctx context.Context, tx *sql.Tx, node, key string, peers ...string) (bool, error) {
+	var existingPending bool
+	err := tx.QueryRowContext(ctx, `SELECT pending_forget FROM session_state WHERE node = ? AND key = ?`, node, key).Scan(&existingPending)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if !existingPending {
+		return false, nil
+	}
+	var before int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_forget_peers WHERE node = ? AND key = ?`, node, key).Scan(&before); err != nil {
+		return false, err
+	}
+	if before == 0 {
+		return true, nil
+	}
+	for _, peer := range peers {
+		if peer == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pending_forget_peers WHERE node = ? AND key = ? AND peer = ?`, node, key, peer); err != nil {
+			return false, err
+		}
+	}
+	var remaining int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_forget_peers WHERE node = ? AND key = ?`, node, key).Scan(&remaining); err != nil {
+		return false, err
+	}
+	return remaining > 0, nil
+}
+
+func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self, archiveNode string, c archiveChange) error {
 	var isPurged bool
 	err := tx.QueryRowContext(ctx, `SELECT purged FROM session_state WHERE node = ? AND key = ?`, self, c.Key).Scan(&isPurged)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -726,7 +765,19 @@ func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self string, c
 	}
 
 	if c.Deleted && c.Purged {
-		return purgeLocalInTx(ctx, tx, self, c.Key)
+		if err := purgeLocalInTx(ctx, tx, self, c.Key); err != nil {
+			return err
+		}
+		stillPending, err := ackPendingForgetPeersInTx(ctx, tx, self, c.Key, archiveNode)
+		if err != nil {
+			return err
+		}
+		if !stillPending {
+			if _, err := tx.ExecContext(ctx, `UPDATE session_state SET pending_forget = 0 WHERE node = ? AND key = ?`, self, c.Key); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if isPurged || !c.Gone || c.Deleted {
 		return nil

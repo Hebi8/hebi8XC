@@ -1951,3 +1951,81 @@ func TestDualArchiveSameEpochLaggingLiveDoesNotReviveGone(t *testing.T) {
 		t.Fatalf("recreated at higher rev: meta=%+v ok=%v err=%v", m, ok, err)
 	}
 }
+
+func TestPendingForgetClearedOnPurgedSync(t *testing.T) {
+	// 1. Archive peer offline during Forget; when archive is independently purged
+	//    and laptop pulls its archive feed, ApplyArchive acks ONLY archiveNode.
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	laptop := net.machine("l1", "laptop")
+	arch := net.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	desk.src.put("claude:s1", "Archive purged", 1000, "secret")
+	desk.src.put("claude:s2", "Direct purge", 2000, "secret 2")
+	desk.src.put("claude:s3", "Origin offline forget", 3000, "secret 3")
+	net.sync()
+	arch.Round(ctx)
+	laptop.Round(ctx)
+
+	arch.online = false
+	if _, err := laptop.Forget(ctx, "desk", "claude:s1"); err != nil {
+		t.Fatal(err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 1 || pfs[0].Peer != "a1" {
+		t.Fatalf("PendingForgets after forget with offline arch = %+v (%v), want [a1]", pfs, err)
+	}
+	arch.online = true
+	if err := arch.ForgetLocal(ctx, "d1", "claude:s1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := laptop.PullArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 0 {
+		t.Fatalf("PendingForgets after ApplyArchive Deleted&&Purged for a1 = %+v (%v), want empty", pfs, err)
+	}
+
+	// 2. Direct Pull (applyRemote) observing Deleted && Purged clears origin pending_forget.
+	desk.online = false
+	if _, err := laptop.Forget(ctx, "desk", "claude:s2"); err != nil {
+		t.Fatal(err)
+	}
+	desk.online = true
+	if err := desk.ForgetLocal(ctx, "d1", "claude:s2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := laptop.Pull(ctx, Peer{ID: "d1", Name: "desk", Online: true, Addr: "d1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 0 {
+		t.Fatalf("PendingForgets after applyRemote Deleted&&Purged = %+v (%v), want empty", pfs, err)
+	}
+
+	// 3. Origin offline during Forget -> archive immediately emits Deleted&&Purged ->
+	//    laptop pulls archive -> archive goes offline -> origin reconnects directly.
+	//    ApplyArchive must NOT ack origin (d1); Round must still deliver forget to d1.
+	desk.online = false
+	if _, err := laptop.Forget(ctx, "desk", "claude:s3"); err != nil {
+		t.Fatal(err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 1 || pfs[0].Peer != "d1" {
+		t.Fatalf("PendingForgets after forget with offline desk = %+v (%v), want [d1]", pfs, err)
+	}
+	if err := laptop.PullArchive(ctx, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 1 || pfs[0].Peer != "d1" {
+		t.Fatalf("ApplyArchive prematurely acked origin d1: PendingForgets = %+v (%v), want [d1]", pfs, err)
+	}
+	arch.online = false
+	desk.online = true
+	laptop.Round(ctx)
+	if purged, err := desk.Store.IsPurged(ctx, "d1", "claude:s3"); err != nil || !purged {
+		t.Fatalf("origin desk was not purged after reconnect: purged=%v err=%v", purged, err)
+	}
+	if pfs, err := laptop.Store.PendingForgets(ctx); err != nil || len(pfs) != 0 {
+		t.Fatalf("PendingForgets after origin reconnect delivery = %+v (%v), want empty", pfs, err)
+	}
+}

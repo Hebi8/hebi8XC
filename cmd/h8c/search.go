@@ -36,22 +36,19 @@ func searchSessions(dir string, args []string, out io.Writer) error {
 		return err
 	}
 	now := time.Now()
-	for label, v := range map[string]struct {
-		text string
-		dst  *int64
-	}{"since": {*from, &q.Since}, "until": {*until, &q.Until}} {
-		if v.text != "" {
-			t, e := since(v.text, now)
-			if e != nil {
-				return fmt.Errorf("--%s: invalid date or duration", label)
-			}
-			if label == "until" {
-				if date, e := time.ParseInLocation(time.DateOnly, v.text, time.Local); e == nil {
-					t = date.AddDate(0, 0, 1).Add(-time.Millisecond)
-				}
-			}
-			*v.dst = t.UnixMilli()
+	if *from != "" {
+		ms, e := sessions.ParseWhen("--since", *from, now, false)
+		if e != nil {
+			return e
 		}
+		q.Since = ms
+	}
+	if *until != "" {
+		ms, e := sessions.ParseWhen("--until", *until, now, true)
+		if e != nil {
+			return e
+		}
+		q.Until = ms
 	}
 	if err := q.Validate(); err != nil {
 		return err
