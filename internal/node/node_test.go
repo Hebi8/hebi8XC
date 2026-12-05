@@ -1513,3 +1513,84 @@ func TestNodeRunWaitsForBackgroundLoopsAndInFlightHTTP(t *testing.T) {
 			src.syncDone.Load(), rem.done.Load(), src.msgDone.Load())
 	}
 }
+
+func TestSteadyStateInboundHelloPreservesProbeBackoff(t *testing.T) {
+	arch, nat, c := pair(t)
+
+	// Start two dummy TCP listeners that immediately close accepted connections
+	// so every callback probe from arch fails fast and is deterministically counted.
+	newProbeCounter := func() (int, *atomic.Int32) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var count atomic.Int32
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				count.Add(1)
+				conn.Close()
+			}
+		}()
+		t.Cleanup(func() { ln.Close() })
+		return ln.Addr().(*net.TCPAddr).Port, &count
+	}
+
+	deadPort1, probes1 := newProbeCounter()
+	deadPort2, probes2 := newProbeCounter()
+
+	sendHello := func(port int) {
+		t.Helper()
+		var reply Info
+		info := Info{ID: nat.id.ID, Name: nat.id.Name, Port: port, Protocol: Protocol}
+		if _, err := nat.client.Call(context.Background(), arch.addr, http.MethodPost, "/v1/hello", info, &reply); err != nil {
+			t.Fatalf("hello to arch failed: %v", err)
+		}
+	}
+
+	// First hello: nat comes online (cameOnline=true); arch probes deadPort1 once and enters 20s backoff.
+	sendHello(deadPort1)
+	arch.round()
+	if got := probes1.Load(); got != 1 {
+		t.Fatalf("initial probe count = %d, want 1", got)
+	}
+
+	// Steady-state 10s heartbeat with same callback must NOT clear backoff!
+	c.advance(Interval)
+	sendHello(deadPort1)
+	arch.round()
+	if got := probes1.Load(); got != 1 {
+		t.Fatalf("at 10s after steady-state hello: probe count = %d, want 1 (still in 20s backoff)", got)
+	}
+
+	// At 20s backoff expires -> 2nd probe fails -> 40s backoff (next at 55s).
+	c.advance(Interval)
+	sendHello(deadPort1)
+	arch.round()
+	if got := probes1.Load(); got != 2 {
+		t.Fatalf("at 20s: probe count = %d, want 2", got)
+	}
+
+	// At 30s, 40s, 50s: steady-state hellos keep nat online while backoff prevents probing.
+	for step := 30; step <= 50; step += 10 {
+		c.advance(Interval)
+		sendHello(deadPort1)
+		arch.round()
+		if !arch.peer(nat).Online {
+			t.Fatalf("at %ds: nat should remain online via inbound heartbeats", step)
+		}
+		if got := probes1.Load(); got != 2 {
+			t.Fatalf("at %ds: probe count = %d, want 2 (40s backoff)", step, got)
+		}
+	}
+
+	// Changing callback port clears backoff for the new callback and probes it immediately.
+	sendHello(deadPort2)
+	arch.round()
+	if got := probes2.Load(); got != 1 {
+		t.Fatalf("after callback port change: probes2 = %d, want 1", got)
+	}
+}

@@ -726,18 +726,22 @@ func (n *Node) handleHello(w http.ResponseWriter, r *http.Request) {
 	if peer.ID != n.cfg.Identity.ID {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		callback := net.JoinHostPort(host, strconv.Itoa(peer.Port))
+		cameOnline := n.observe(peer, link.PeerKey(r), "", []string{discovery.Inbound}, host)
 		n.mu.Lock()
+		prevCallback := n.inbound[peer.ID]
 		n.inbound[peer.ID] = callback
-		delete(n.retries, callback) // it is up: try it in the next round
+		if cameOnline || prevCallback != callback {
+			delete(n.retries, callback) // newly online or callback changed: try it in the next round
+		}
 		n.mu.Unlock()
-		n.observe(peer, link.PeerKey(r), "", []string{discovery.Inbound}, host)
 	}
 	json.NewEncoder(w).Encode(n.info())
 }
 
-// observe records an authenticated contact. addr is the address we reached
+// observe records an authenticated contact and reports whether the peer
+// transitioned from offline/unknown to online. addr is the address we reached
 // the peer on, empty if the peer reached us; remote is only for the log.
-func (n *Node) observe(peer Info, key ed25519.PublicKey, addr string, sources []string, remote string) {
+func (n *Node) observe(peer Info, key ed25519.PublicKey, addr string, sources []string, remote string) bool {
 	version := peer.Version
 	if len(version) > 64 {
 		version = version[:64]
@@ -756,6 +760,7 @@ func (n *Node) observe(peer Info, key ed25519.PublicKey, addr string, sources []
 	if cameOnline {
 		n.log.Info("peer online", "name", peer.Name, "id", peer.ID, "remote", remote, "via", sources)
 	}
+	return cameOnline
 }
 
 // noteProtocol says, once per peer and protocol, that a peer speaks another
