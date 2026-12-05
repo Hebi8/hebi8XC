@@ -1594,3 +1594,117 @@ func TestSteadyStateInboundHelloPreservesProbeBackoff(t *testing.T) {
 		t.Fatalf("after callback port change: probes2 = %d, want 1", got)
 	}
 }
+
+func TestNodeCloseWaitsForHandlerPastShutdownTimeout(t *testing.T) {
+	c := newClock()
+	dir := t.TempDir()
+	id, err := identity.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := sessions.OpenStore(filepath.Join(dir, SessionsFile), c.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.SetLocal(context.Background(), id.ID, []sessions.Session{
+		{Key: "codex:s1", Agent: "codex", Title: "T", UpdatedAt: 1000, CreatedAt: 1000, Messages: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &blockingSessionsSource{
+		syncStarted:    make(chan struct{}),
+		releaseSync:    make(chan struct{}),
+		msgStarted:     make(chan struct{}),
+		msgCtxCanceled: make(chan struct{}),
+		releaseMsg:     make(chan struct{}),
+	}
+	close(src.releaseSync)
+	localRoster, err := roster.OpenFile(filepath.Join(dir, RosterFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := peers.Load(filepath.Join(dir, PeersFile), c.now, OfflineAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl, err := control.Listen(filepath.Join(dir, ControlSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &sessions.Service{
+		Self:   sessions.Peer{ID: id.ID, Name: id.Name},
+		Store:  store,
+		Source: src,
+		Now:    c.now,
+		Log:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	nd, err := New(Config{
+		Identity: id,
+		User:     "alice",
+		Local:    localRoster,
+		Table:    table,
+		Sessions: svc,
+		Listener: ln,
+		Control:  ctl,
+		Now:      c.now,
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Short shutdown timeout so Shutdown times out and falls back to Close while handler is still finishing.
+	nd.shutdownTimeout = 20 * time.Millisecond
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		nd.Run(runCtx)
+		close(runDone)
+	}()
+
+	<-src.syncStarted
+	httpDone := make(chan struct{})
+	go func() {
+		var out json.RawMessage
+		_ = control.Dial(filepath.Join(dir, ControlSocket)).Get(context.Background(), "/v1/sessions/messages?key=codex:s1", &out)
+		close(httpDone)
+	}()
+	<-src.msgStarted
+
+	cancel()
+	<-src.msgCtxCanceled
+	// Waiting on httpDone deterministically proves Shutdown timed out and s.Close() severed the socket
+	// while the handler goroutine is still blocked waiting on src.releaseMsg.
+	select {
+	case <-httpDone:
+	case <-time.After(2 * time.Second):
+		close(src.releaseMsg)
+		t.Fatal("control HTTP client connection was not closed after shutdownTimeout")
+	}
+
+	for range 50 {
+		runtime.Gosched()
+	}
+	select {
+	case <-runDone:
+		close(src.releaseMsg)
+		t.Fatalf("Node.Run returned before in-flight HTTP handler finished after shutdownTimeout (msgDone=%v)", src.msgDone.Load())
+	default:
+	}
+
+	close(src.releaseMsg)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Node.Run did not return after in-flight handler finished")
+	}
+	if !src.msgDone.Load() {
+		t.Fatal("in-flight HTTP handler had not exited when Node.Run returned")
+	}
+}

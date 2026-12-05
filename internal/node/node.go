@@ -142,6 +142,9 @@ type Node struct {
 	shutdownTimeout time.Duration
 	srvWG           sync.WaitGroup
 	bgWG            sync.WaitGroup
+	reqMu           sync.Mutex
+	reqClosed       bool
+	reqWG           sync.WaitGroup
 	kick            chan struct{}
 	after           func(time.Duration) <-chan time.Time // time.After, except in tests
 
@@ -195,7 +198,7 @@ func New(cfg Config) (*Node, error) {
 	// Services offered to other nodes are routes on this mux.
 	peerMux := http.NewServeMux()
 	peerMux.HandleFunc("POST /v1/hello", n.handleHello)
-	if n.peerSrv, err = link.NewServer(auth, peerMux); err != nil {
+	if n.peerSrv, err = link.NewServer(auth, n.trackRequests(peerMux)); err != nil {
 		return nil, err
 	}
 
@@ -233,7 +236,7 @@ func New(cfg Config) (*Node, error) {
 	}
 	baseFn := func(net.Listener) context.Context { return n.baseCtx }
 	n.peerSrv.BaseContext = baseFn
-	n.ctlSrv = &http.Server{Handler: ctlMux, BaseContext: baseFn}
+	n.ctlSrv = &http.Server{Handler: n.trackRequests(ctlMux), BaseContext: baseFn}
 
 	if svc := cfg.Sessions; svc != nil && cfg.Web != nil {
 		// The page asks what "h8c sessions" and "h8c show" ask, and gets
@@ -242,12 +245,30 @@ func New(cfg Config) (*Node, error) {
 		webMux := http.NewServeMux()
 		svc.ReadRoutes(webMux)
 		n.webSrv = &http.Server{
-			Handler:           web.New(webMux, cfg.WebToken, cfg.Web.Addr().(*net.TCPAddr).Port),
+			Handler:           n.trackRequests(web.New(webMux, cfg.WebToken, cfg.Web.Addr().(*net.TCPAddr).Port)),
 			BaseContext:       baseFn,
 			ReadHeaderTimeout: 5 * time.Second,
 		}
 	}
 	return n, nil
+}
+
+// trackRequests counts in-flight HTTP handler invocations across all servers
+// so Close never returns while a handler is still accessing the store or data
+// directory, even when Server.Shutdown times out and falls back to Server.Close.
+func (n *Node) trackRequests(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.reqMu.Lock()
+		if n.reqClosed {
+			n.reqMu.Unlock()
+			http.Error(w, "node shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		n.reqWG.Add(1)
+		n.reqMu.Unlock()
+		defer n.reqWG.Done()
+		h.ServeHTTP(w, r)
+	})
 }
 
 // Sessions returns the session module, nil if the node has none.
@@ -452,6 +473,10 @@ func (n *Node) Close() {
 		n.cfg.Web.Close()
 	}
 	n.srvWG.Wait()
+	n.reqMu.Lock()
+	n.reqClosed = true
+	n.reqMu.Unlock()
+	n.reqWG.Wait()
 	n.bgWG.Wait()
 	if err := n.cfg.Table.Save(true); err != nil {
 		n.log.Error("saving peers", "err", err)
