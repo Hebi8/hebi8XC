@@ -607,10 +607,16 @@ func TestMigrateContentFidelityColumnIdempotent(t *testing.T) {
 	}
 	epochBefore, _ := st.Epoch()
 	feedBefore, _ := st.FeedEpoch()
-	if err := st.applyRemote(ctx, "o1", "origin", "ep1", []Change{{
-		Rev:     5,
-		Session: Session{Key: "codex:mig", Agent: "codex", Title: "Migrated", CreatedAt: 1000, UpdatedAt: 1000, Messages: 1, Structure: 2},
-	}}, 5, true, true); err != nil {
+	if err := st.applyRemote(ctx, "o1", "origin", "ep1", []Change{
+		{
+			Rev:     5,
+			Session: Session{Key: "codex:mig", Agent: "codex", Title: "Migrated No Calls", CreatedAt: 1000, UpdatedAt: 1000, Messages: 1, Structure: 2},
+		},
+		{
+			Rev:     6,
+			Session: Session{Key: "codex:migcall", Agent: "codex", Title: "Migrated With Call", CreatedAt: 2000, UpdatedAt: 2000, Messages: 1, Structure: 2},
+		},
+	}, 6, true, true); err != nil {
 		t.Fatal(err)
 	}
 	gen, err := st.NewCopy(ctx, "o1", "codex:mig")
@@ -624,6 +630,18 @@ func TestMigrateContentFidelityColumnIdempotent(t *testing.T) {
 	lvl := 2
 	h := nextPrefixHash("", msg)
 	if err := st.useCopy(ctx, "o1", "codex:mig", "ep1", gen, 5, true, 1, &lvl, copyFidelityArchive, h, true); err != nil {
+		t.Fatal(err)
+	}
+	gen2, err := st.NewCopy(ctx, "o1", "codex:migcall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgCall := Message{ID: 1, Seq: 1, Role: "assistant", Kind: "call", Text: "ran", Structure: 2, Calls: []Call{{Call: "c1", Tool: "bash", Output: "ok"}}}
+	if err := st.AddToCopy(ctx, "o1", "codex:migcall", gen2, []Message{msgCall}); err != nil {
+		t.Fatal(err)
+	}
+	hCall := nextPrefixHash("", msgCall)
+	if err := st.useCopy(ctx, "o1", "codex:migcall", "ep1", gen2, 6, true, 1, &lvl, copyFidelityArchive, hCall, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Close(); err != nil {
@@ -643,7 +661,8 @@ func TestMigrateContentFidelityColumnIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Re-open twice to confirm idempotency and preservation of metadata/hash/structure.
+	// Re-open twice to confirm idempotency and preservation of metadata/hash/structure:
+	// zero-call complete copy promotes to fidelity=1 automatically while tool-call copy stays 0.
 	for i := range 2 {
 		st, err = OpenStore(path, fixedNow)
 		if err != nil {
@@ -656,10 +675,16 @@ func TestMigrateContentFidelityColumnIdempotent(t *testing.T) {
 			t.Fatalf("reopen #%d altered meta epochs: got (%q,%q) want (%q,%q)", i+1, ep, fe, epochBefore, feedBefore)
 		}
 		cp, ok, err := st.Cached(ctx, "o1", "codex:mig")
-		if err != nil || !ok || cp.Fidelity != copyFidelityWire || cp.PrefixHash != h ||
+		if err != nil || !ok || cp.Fidelity != copyFidelityArchive || cp.PrefixHash != h ||
 			cp.Format != 1 || cp.StructureLevel == nil || *cp.StructureLevel != 2 || cp.Epoch != "ep1" {
 			st.Close()
-			t.Fatalf("reopen #%d Cached = %+v ok=%v err=%v", i+1, cp, ok, err)
+			t.Fatalf("reopen #%d no-call Cached = %+v ok=%v err=%v", i+1, cp, ok, err)
+		}
+		cpCall, ok, err := st.Cached(ctx, "o1", "codex:migcall")
+		if err != nil || !ok || cpCall.Fidelity != copyFidelityWire || cpCall.PrefixHash != hCall ||
+			cpCall.Format != 1 || cpCall.StructureLevel == nil || *cpCall.StructureLevel != 2 || cpCall.Epoch != "ep1" {
+			st.Close()
+			t.Fatalf("reopen #%d with-call Cached = %+v ok=%v err=%v", i+1, cpCall, ok, err)
 		}
 		if err := st.Close(); err != nil {
 			t.Fatal(err)

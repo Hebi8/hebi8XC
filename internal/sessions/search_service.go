@@ -153,6 +153,9 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 			e := s.Fetch(pc, ap, path, &ar)
 			stop()
 			if e == nil && len(ar.Hits) <= MaxPage && len(ar.Sessions) <= MaxPage {
+				if purged, pe := s.Store.PurgedKeys(ctx, targetID); pe == nil && len(purged) > 0 {
+					filterPurgedSearchResult(&ar, purged)
+				}
 				return ar, true
 			}
 		}
@@ -208,8 +211,27 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 				if e == nil {
 					a.node.Searched = "live"
 					if hasGone, _ := s.Store.HasGone(ctx, n.ID); hasGone {
-						if ar, ok := queryArchive(n.ID, true); ok {
+						if s.Archive {
+							ar, covered, held, se := s.Store.SearchArchivedSelf(ctx, n.ID, q, true)
+							if se == nil && held {
+								if ar.Partial {
+									if sib, ok := queryArchive(n.ID, true); ok {
+										mergeSiblingArchiveResult(n.ID, &ar, sib, covered, q)
+									}
+								}
+								mergeGone(n, &a.r, ar)
+							} else if sib, ok := queryArchive(n.ID, true); ok {
+								mergeGone(n, &a.r, sib)
+							} else {
+								a.node.Partial = true
+								a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
+							}
+						} else if ar, ok := queryArchive(n.ID, true); ok {
 							mergeGone(n, &a.r, ar)
+						} else if ar, _, held, se := s.Store.SearchArchivedSelf(ctx, n.ID, q, false); se == nil && held {
+							mergeGone(n, &a.r, ar)
+							a.node.Partial = true
+							a.node.Note = JoinNote(a.node.Note, "searched held copies; archived sessions unavailable")
 						} else {
 							a.node.Partial = true
 							a.node.Note = JoinNote(a.node.Note, "archived sessions unavailable")
@@ -228,15 +250,22 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 				copyCtx, stopCopy := context.WithTimeout(ctx, 8*time.Second)
 				defer stopCopy()
 				type copyAnswer struct {
-					r    LocalSearchResult
-					held bool
-					err  error
+					r       LocalSearchResult
+					covered map[string]bool
+					held    bool
+					err     error
 				}
 				copies := make(chan copyAnswer, 1)
 				if s.Archive {
-					go func() { r, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, false); copies <- copyAnswer{r, held, e} }()
+					go func() {
+						r, cov, held, e := s.Store.SearchArchiveWithCoverage(copyCtx, n.ID, q, false)
+						copies <- copyAnswer{r, cov, held, e}
+					}()
 				} else {
-					go func() { r, held, e := s.Store.SearchCopies(copyCtx, n.ID, q); copies <- copyAnswer{r, held, e} }()
+					go func() {
+						r, held, e := s.Store.SearchCopies(copyCtx, n.ID, q)
+						copies <- copyAnswer{r: r, held: held, err: e}
+					}()
 				}
 				p := peers[n.ID]
 				live := false
@@ -251,15 +280,17 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					stop()
 					live = e == nil && len(a.r.Hits) <= MaxPage && len(a.r.Sessions) <= MaxPage
 					if live {
+						if purged, pe := s.Store.PurgedKeys(ctx, n.ID); pe == nil && len(purged) > 0 {
+							filterPurgedSearchResult(&a.r, purged)
+						}
 						a.node.Searched = "live"
 						if hasGone, _ := s.Store.HasGone(ctx, n.ID); hasGone {
 							if s.Archive {
-								ar, held, e := s.Store.SearchArchive(copyCtx, n.ID, q, true)
+								ar, covered, held, e := s.Store.SearchArchiveWithCoverage(copyCtx, n.ID, q, true)
 								if e == nil && held {
 									if ar.Partial {
 										if sib, ok := queryArchive(n.ID, true); ok {
-											completeKeys, _ := s.Store.CompleteCopyKeys(copyCtx, n.ID, true)
-											mergeSiblingArchiveResult(n.ID, &ar, sib, completeKeys, q)
+											mergeSiblingArchiveResult(n.ID, &ar, sib, covered, q)
 										}
 									}
 									mergeGone(n, &a.r, ar)
@@ -283,14 +314,13 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 				if !live {
 					if s.Archive {
 						copied := <-copies
-						r, held, e := copied.r, copied.held, copied.err
+						r, covered, held, e := copied.r, copied.covered, copied.held, copied.err
 						if e == nil && held {
 							a.r = r
 							a.node.Searched = "archive"
 							if r.Partial {
 								if sib, ok := queryArchive(n.ID, false); ok {
-									completeKeys, _ := s.Store.CompleteCopyKeys(copyCtx, n.ID, false)
-									mergeSiblingArchiveResult(n.ID, &a.r, sib, completeKeys, q)
+									mergeSiblingArchiveResult(n.ID, &a.r, sib, covered, q)
 								}
 							}
 						} else if !held {
@@ -774,25 +804,60 @@ func mergeArchiveAndLocalCopies(nodeID string, dst *LocalSearchResult, local Loc
 		changed = true
 	}
 
+	dst.More = dst.More || local.More
+	dst.Partial = dst.Partial || local.Partial
+	dst.ScannedSince = max(dst.ScannedSince, local.ScannedSince)
+	if local.Note != "" {
+		dst.Note = JoinNote(dst.Note, local.Note)
+	}
 	if changed {
-		dst.More = dst.More || local.More
 		*dst = FinishSearch(*dst, q)
+	}
+}
+
+func filterPurgedSearchResult(r *LocalSearchResult, purged map[string]bool) {
+	if len(purged) == 0 {
+		return
+	}
+	if len(r.Hits) > 0 {
+		kept := r.Hits[:0]
+		for _, h := range r.Hits {
+			if !purged[h.Key] {
+				kept = append(kept, h)
+			}
+		}
+		r.Hits = kept
+	}
+	if len(r.Sessions) > 0 {
+		kept := r.Sessions[:0]
+		for _, g := range r.Sessions {
+			if !purged[g.Key] {
+				kept = append(kept, g)
+			}
+		}
+		r.Sessions = kept
 	}
 }
 
 // mergeSiblingArchiveResult supplements a partial local archive search result
 // with hits and grouped session entries from a sibling archive, keeping only
-// keys for which this archive does not already hold a complete up-to-date copy.
-func mergeSiblingArchiveResult(nodeID string, dst *LocalSearchResult, sib LocalSearchResult, completeKeys map[string]bool, q SearchQuery) {
-	filtered := LocalSearchResult{More: sib.More}
+// keys not already fully covered by this archive's snapshot for query q while
+// always preserving sibling pagination, bound, and partiality metadata.
+func mergeSiblingArchiveResult(nodeID string, dst *LocalSearchResult, sib LocalSearchResult, coveredKeys map[string]bool, q SearchQuery) {
+	filtered := LocalSearchResult{
+		More:         sib.More,
+		Partial:      sib.Partial,
+		ScannedSince: sib.ScannedSince,
+		Note:         sib.Note,
+	}
 	for _, h := range sib.Hits {
-		if completeKeys[h.Key] {
+		if coveredKeys[h.Key] {
 			continue
 		}
 		filtered.Hits = append(filtered.Hits, h)
 	}
 	for _, g := range sib.Sessions {
-		if completeKeys[g.Key] {
+		if coveredKeys[g.Key] {
 			continue
 		}
 		filtered.Sessions = append(filtered.Sessions, g)

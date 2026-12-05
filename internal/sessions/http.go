@@ -31,7 +31,13 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 		var pg messagesPage
 		var err error
 		if archive {
-			pg, err = s.LocalArchiveMessages(r.Context(), q.Get("key"), after, limit)
+			ifLastID, _ := strconv.ParseInt(q.Get("if_last_id"), 10, 64)
+			ifHash := q.Get("if_prefix_hash")
+			if after == 0 && ifLastID > 0 && ifHash != "" {
+				pg, err = s.LocalArchiveMessagesIfMatch(r.Context(), q.Get("key"), limit, ifLastID, ifHash)
+			} else {
+				pg, err = s.LocalArchiveMessages(r.Context(), q.Get("key"), after, limit)
+			}
 		} else {
 			pg, err = s.LocalMessages(r.Context(), q.Get("key"), after, limit)
 		}
@@ -128,7 +134,11 @@ func (s *Service) PeerRoutes(mux *http.ServeMux) {
 			}
 			after = &pushCursor{UpdatedAt: updatedAt, Key: key}
 		}
-		rep, err := s.PushState(r.Context(), caller, after)
+		callerFidelity := copyFidelityWire
+		if v, err := strconv.Atoi(q.Get("fidelity")); err == nil && v >= copyFidelityArchive {
+			callerFidelity = copyFidelityArchive
+		}
+		rep, err := s.pushStateWithFidelity(r.Context(), caller, after, callerFidelity)
 		answerPush(w, rep, err)
 	})
 	mux.HandleFunc("POST /v1/archive/push/sessions", func(w http.ResponseWriter, r *http.Request) {

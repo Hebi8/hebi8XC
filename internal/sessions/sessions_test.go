@@ -224,7 +224,13 @@ func (n *network) fetchAs(callerID string, ctx context.Context, p Peer, path str
 		answer, err = m.LocalChanges(ctx, after, limit)
 	case "/v1/sessions/messages":
 		if archFlag, _ := strconv.ParseBool(q.Get("archive")); archFlag {
-			answer, err = m.LocalArchiveMessages(ctx, q.Get("key"), after, limit)
+			ifLastID, _ := strconv.ParseInt(q.Get("if_last_id"), 10, 64)
+			ifHash := q.Get("if_prefix_hash")
+			if after == 0 && ifLastID > 0 && ifHash != "" {
+				answer, err = m.LocalArchiveMessagesIfMatch(ctx, q.Get("key"), limit, ifLastID, ifHash)
+			} else {
+				answer, err = m.LocalArchiveMessages(ctx, q.Get("key"), after, limit)
+			}
 		} else {
 			answer, err = m.LocalMessages(ctx, q.Get("key"), after, limit)
 		}

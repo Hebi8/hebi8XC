@@ -74,7 +74,7 @@ type Service struct {
 	pulling        sync.Mutex        // one feed is read at a time
 	evictMu        sync.Mutex        // serialize copy eviction passes
 	copying        map[[2]string]*copyLock
-	probed         map[probedKey]int64            // session revision last probed without newer structure, per provider
+	probed         map[probedKey]probedState      // session revision last probed without newer structure/fidelity, per provider
 	siblingMissing map[probedKey]siblingMissState // sibling archive negative cache for copy backfill
 	lastPushSeen   map[string]time.Time           // peerID -> last inbound /v1/archive/push/* timestamp
 	pushDrafts     map[[2]string]*pushDraft       // in-flight multi-page archive push copies
@@ -256,18 +256,20 @@ func (s *Service) Round(ctx context.Context) {
 		}
 	}
 	s.setPushMore(pushMore)
+	unreachableArchives := make(map[string]bool)
 	for _, p := range s.archivePeers(peers, s.Self.ID) {
 		if ctx.Err() != nil {
 			break
 		}
 		if err := s.PullArchive(ctx, p); err != nil {
+			unreachableArchives[p.ID] = true
 			s.say(slog.LevelWarn, "archive "+p.ID, fmt.Sprintf("archive from %s not updated: %v", p.Name, err))
 		} else {
 			s.say(slog.LevelInfo, "archive "+p.ID, "")
 		}
 	}
 	if s.Archive {
-		s.mirror(ctx)
+		s.mirrorWithSkip(ctx, unreachableArchives)
 		return
 	}
 	s.evictCopies(ctx, "", "")
@@ -447,6 +449,7 @@ type messagesPage struct {
 	Incomplete      bool      `json:"incomplete,omitempty"`
 	Stale           bool      `json:"stale,omitempty"`
 	ArchiveFidelity bool      `json:"archive_fidelity,omitempty"`
+	Unchanged       bool      `json:"unchanged,omitempty"`
 }
 
 // fit returns how many of the items fit into PageBudget bytes of JSON, at
@@ -513,6 +516,89 @@ func (s *Service) LocalMessages(ctx context.Context, key string, after int64, li
 // call fidelity for outbound archive push and /v1/sessions/messages?archive=1.
 func (s *Service) LocalArchiveMessages(ctx context.Context, key string, after int64, limit int) (messagesPage, error) {
 	return s.localMessages(ctx, key, after, limit, clampArchiveMessage, true)
+}
+
+// LocalArchiveMessagesIfMatch verifies whether the entire local session under
+// 64 KiB archive clamping ends at wantLastID with rolling hash wantHash. On an
+// exact end-to-end match it returns an empty Unchanged=true page so an archive
+// mirror can promote fidelity in place without transferring message payloads;
+// otherwise it falls back to LocalArchiveMessages(ctx, key, 0, limit).
+func (s *Service) LocalArchiveMessagesIfMatch(ctx context.Context, key string, limit int, wantLastID int64, wantHash string) (messagesPage, error) {
+	if s.Source == nil {
+		return messagesPage{}, ErrNotFound
+	}
+	epoch, err := s.Store.FeedEpoch()
+	if err != nil {
+		return messagesPage{}, err
+	}
+	sess, rev, ok, err := s.Store.Lookup(ctx, s.Self.ID, key)
+	if err != nil {
+		return messagesPage{}, err
+	}
+	if !ok {
+		return messagesPage{}, ErrNotFound
+	}
+	ing := newCopyIngester(clampArchiveMessage, 0, 0, "")
+	format := 0
+	var level *int
+	hasMsgs := false
+	matched := false
+	for page := 0; page < maxCopyPages; page++ {
+		msgs, more, err := s.Source.Messages(ctx, key, ing.lastID, MaxPage, PageBudget)
+		if err != nil {
+			return messagesPage{}, err
+		}
+		if len(msgs) > 0 {
+			hasMsgs = true
+			pageFormat := messageFormat(msgs)
+			pageLevel := structureLevel(sess, msgs)
+			if page == 0 {
+				format = pageFormat
+				level = pageLevel
+			} else {
+				format = min(format, pageFormat)
+				level = minLevelPtr(level, pageLevel)
+			}
+		} else if page == 0 {
+			format = 0
+			level = structureLevel(sess, msgs)
+		}
+		exceededID := false
+		for _, m := range msgs {
+			if m.ID > wantLastID {
+				exceededID = true
+				break
+			}
+		}
+		if exceededID {
+			break
+		}
+		if _, err := ing.ingestPage(msgs); err != nil {
+			break
+		}
+		if ing.cutAtMax {
+			break
+		}
+		if !more || len(msgs) == 0 {
+			if hasMsgs && ing.lastID == wantLastID && ing.prefixHash == wantHash {
+				matched = true
+			}
+			break
+		}
+	}
+	if matched {
+		return messagesPage{
+			Epoch:           epoch,
+			Rev:             rev,
+			Messages:        []Message{},
+			More:            false,
+			Format:          format,
+			StructureLevel:  level,
+			ArchiveFidelity: true,
+			Unchanged:       true,
+		}, nil
+	}
+	return s.LocalArchiveMessages(ctx, key, 0, limit)
 }
 
 func (s *Service) localMessages(ctx context.Context, key string, after int64, limit int, clampFn func(Message) Message, archiveFidelity bool) (messagesPage, error) {
@@ -1026,7 +1112,7 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 						probeFidelity = copyFidelityArchive
 					}
 					if err == nil && noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, probe.Format, probe.StructureLevel, probeFidelity, s.Archive) {
-						s.setProbed(p.ID, n.ID, key, rev)
+						s.setProbeNoUpgrade(ctx, p.ID, n.ID, key, rev, have, probeFidelity)
 						originProbedNoChange = true
 						break
 					}
@@ -1043,9 +1129,13 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 					out.Incomplete = !made.Complete
 					return made, nil
 				}
-				if errors.Is(err, errFidelityDowngrade) {
-					s.setProbed(p.ID, n.ID, key, rev)
+				if errors.Is(err, errFidelityDowngrade) || errors.Is(err, errIncompleteDowngrade) {
+					s.setProbeNoUpgrade(ctx, p.ID, n.ID, key, rev, have, copyFidelityWire)
 					originProbedNoChange = true
+					break
+				}
+				if errors.Is(err, errDegradedCopyRejected) {
+					why, code = "returned a degraded copy ("+err.Error()+")", ""
 					break
 				}
 				if errors.Is(err, ErrFeedChanged) {
@@ -1102,22 +1192,27 @@ func (s *Service) copyOfLocked(ctx context.Context, n *Node, key string, rev int
 // one page. On disk it stops at maxCopyBytes, or after maxCopyPages
 // answers, and is then marked as not reaching the end. A copy that is not
 // put in use, for whatever reason, is removed again.
-func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cached, err error) {
+func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (Cached, error) {
+	made, _, err := s.fetchCopyWithReconcile(ctx, p, key)
+	return made, err
+}
+
+func (s *Service) fetchCopyWithReconcile(ctx context.Context, p Peer, key string) (made Cached, reconciled bool, err error) {
 	// The copy belongs to the feed as it is on record now. If the node
 	// starts a new feed while the copy is under way, revisions mean
 	// something else and the copy must not be kept.
 	feed, err := s.Store.Feed(ctx, p.ID)
 	if err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	have, cached, err := s.Store.Cached(ctx, p.ID, key)
 	if err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	s.deletePushDraft([2]string{p.ID, key})
 	gen, err := s.Store.NewCopy(ctx, p.ID, key)
 	if err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	dropGen := gen
 	defer func() {
@@ -1128,43 +1223,49 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 
 	clampFn := clampMessage
 	archiveSuffix := ""
-	allArchiveFidelity := false
 	if s.Archive {
 		clampFn = clampArchiveMessage
 		archiveSuffix = "&archive=1"
-		allArchiveFidelity = true
 	}
 
 	var rev int64
 	format := 0
 	var level *int
 	complete := false
+	sawNonEmpty := false
+	allNonEmptyArchiveFidelity := true
+	emptyArchiveFidelity := false
 	ing := newCopyIngester(clampFn, 0, 0, "")
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
 		path := "/v1/sessions/messages?key=" + url.QueryEscape(key) +
 			"&after=" + strconv.FormatInt(ing.lastID, 10) + "&limit=" + strconv.Itoa(MaxPage) + archiveSuffix
 		if err := s.Fetch(ctx, p, path, &pg); err != nil {
-			return Cached{}, err
+			return Cached{}, false, err
 		}
 		// A build from before the answer carried the epoch leaves it out.
 		// Then this check is skipped; UseCopy still compares the feed on
 		// record with the one the copy was started under.
 		if pg.Epoch != "" && pg.Epoch != feed.Epoch {
-			return Cached{}, ErrFeedChanged
+			return Cached{}, false, ErrFeedChanged
 		}
 		if len(pg.Messages) > MaxPage {
-			return Cached{}, errors.New("the answer is not a page of a session")
+			return Cached{}, false, errors.New("the answer is not a page of a session")
 		}
-		if s.Archive && !pg.ArchiveFidelity {
-			allArchiveFidelity = false
+		if len(pg.Messages) > 0 {
+			sawNonEmpty = true
+			if !pg.ArchiveFidelity {
+				allNonEmptyArchiveFidelity = false
+			}
+		} else if !sawNonEmpty && !pg.More {
+			emptyArchiveFidelity = pg.ArchiveFidelity
 		}
 		if n == 0 {
 			rev = pg.Rev
 			format = pg.Format
 			level = pg.StructureLevel
 			pageFidelity := copyFidelityWire
-			if allArchiveFidelity {
+			if s.Archive && pg.ArchiveFidelity {
 				pageFidelity = copyFidelityArchive
 			}
 			// Monotonic fidelity early stop: avoid fetching remaining pages if
@@ -1173,7 +1274,7 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 			if cached && have.Complete && (feed.Epoch == "" || have.Epoch == feed.Epoch) &&
 				have.Rev == rev && have.Fidelity > pageFidelity &&
 				noStructureUpgrade(have.Format, have.StructureLevel, format, level) {
-				return Cached{}, errFidelityDowngrade
+				return Cached{}, false, errFidelityDowngrade
 			}
 		} else {
 			// A growing session can change between pages. Keep the first
@@ -1189,10 +1290,10 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 
 		keep, err := ing.ingestPage(pg.Messages)
 		if err != nil {
-			return Cached{}, err
+			return Cached{}, false, err
 		}
 		if err := s.Store.addEncodedToCopy(ctx, p.ID, key, gen, keep); err != nil {
-			return Cached{}, err
+			return Cached{}, false, err
 		}
 		if ing.cutAtMax {
 			break
@@ -1204,29 +1305,33 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 	}
 
 	fidelity := copyFidelityWire
-	if allArchiveFidelity {
+	if s.Archive && ((sawNonEmpty && allNonEmptyArchiveFidelity) || (!sawNonEmpty && emptyArchiveFidelity)) {
 		fidelity = copyFidelityArchive
 	}
-	rec, err := s.maybeReconcileDegradedCopy(ctx, p.ID, key, feed.Epoch, have, cached, gen, format, level, fidelity, ing.prefixHash)
+	rec, err := s.maybeReconcileDegradedCopy(ctx, p.ID, key, feed.Epoch, have, cached, gen, complete, format, level, fidelity, ing.prefixHash)
 	if err != nil {
-		return Cached{}, err
+		return Cached{}, false, err
 	}
 	if rec.rejected {
 		s.Store.DropCopy(context.WithoutCancel(ctx), p.ID, key, gen)
-		s.setProbed(p.ID, p.ID, key, rev)
-		return have, nil
+		s.setDegradedProbed(p.ID, p.ID, key, rev, fidelity)
+		return Cached{}, false, errDegradedCopyRejected
 	}
 	dropGen = rec.gen
-	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, rec.gen, rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
-		return Cached{}, err
+	if err := s.Store.useCopy(ctx, p.ID, key, feed.Epoch, rec.gen, rev, rec.complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+		return Cached{}, false, err
 	}
 	if rec.merged {
-		s.updateProbedWithFidelity(p.ID, p.ID, key, rev, rec.format, rec.level, rec.fidelity, s.Archive)
+		if needsCopyUpgrade(rec.format, rec.level, rec.fidelity, s.Archive) {
+			s.setDegradedProbed(p.ID, p.ID, key, rev, rec.fidelity)
+		} else {
+			s.clearProbed(p.ID, p.ID, key)
+		}
 	} else {
 		s.clearProbed(p.ID, p.ID, key)
 	}
 	made, _, err = s.Store.Cached(ctx, p.ID, key)
-	return made, err
+	return made, rec.merged, err
 }
 
 const (

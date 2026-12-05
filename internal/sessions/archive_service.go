@@ -18,6 +18,9 @@ const (
 	siblingMissMaxCooldown  = 6 * time.Hour
 )
 
+// Variable so deterministic tests can bound fidelity-only mirror upgrades per round.
+var maxMirrorFidelityUpgradesPerRound = 50
+
 // errArchiveNotNewer indicates an archive peer holds a copy no newer or richer
 // than the copy already cached on this node.
 var errArchiveNotNewer = errors.New("archive copy is not newer than local cache")
@@ -79,6 +82,10 @@ func (s *Service) evictCopies(ctx context.Context, keepNode, keepKey string) {
 // sibling archive peers. One failing session logs a warning via say and never
 // blocks mirroring the rest.
 func (s *Service) mirror(ctx context.Context) {
+	s.mirrorWithSkip(ctx, nil)
+}
+
+func (s *Service) mirrorWithSkip(ctx context.Context, skipSiblings map[string]bool) {
 	s.sweepExpiredPushDrafts(ctx)
 	if err := s.Store.EnsureArchiveRevs(ctx, s.Self.ID); err != nil {
 		s.say(slog.LevelWarn, "archive-revs", "assigning archive revisions failed: "+err.Error())
@@ -109,15 +116,21 @@ func (s *Service) mirror(ctx context.Context) {
 			continue
 		}
 		s.say(slog.LevelInfo, "mirror "+p.ID, "")
+		fidelityUpgrades := 0
 		for _, cand := range cands {
 			if ctx.Err() != nil {
 				return
 			}
-			s.mirrorOne(ctx, p, cand)
+			if cand.FidelityOnly && maxMirrorFidelityUpgradesPerRound > 0 && fidelityUpgrades >= maxMirrorFidelityUpgradesPerRound {
+				break
+			}
+			if s.mirrorOne(ctx, p, cand) && cand.FidelityOnly {
+				fidelityUpgrades++
+			}
 		}
 	}
 
-	s.backfillFromSiblings(ctx, s.archivePeers(peers, s.Self.ID), onlineByID)
+	s.backfillFromSiblings(ctx, s.archivePeers(peers, s.Self.ID), onlineByID, skipSiblings)
 }
 
 func (s *Service) isSiblingMissing(siblingID, node, key, epoch string, rev int64) bool {
@@ -170,8 +183,23 @@ func (s *Service) clearSiblingMissingForPeer(siblingID string) {
 	s.mu.Unlock()
 }
 
-func (s *Service) backfillFromSiblings(ctx context.Context, siblings []Peer, onlineByID map[string]bool) {
+func (s *Service) backfillFromSiblings(ctx context.Context, siblings []Peer, onlineByID, skipSiblings map[string]bool) {
 	if len(siblings) == 0 {
+		return
+	}
+	failedSiblings := make(map[string]bool, len(skipSiblings))
+	for id, skip := range skipSiblings {
+		if skip {
+			failedSiblings[id] = true
+		}
+	}
+	activeSiblings := make([]Peer, 0, len(siblings))
+	for _, ap := range siblings {
+		if !failedSiblings[ap.ID] {
+			activeSiblings = append(activeSiblings, ap)
+		}
+	}
+	if len(activeSiblings) == 0 {
 		return
 	}
 	cands, err := s.Store.ArchiveBackfillCandidates(ctx, s.Self.ID)
@@ -187,14 +215,14 @@ func (s *Service) backfillFromSiblings(ctx context.Context, siblings []Peer, onl
 		if !cand.Gone && onlineByID[cand.Node] && s.pushRecentlyActive(cand.Node) {
 			continue
 		}
-		s.backfillOne(ctx, siblings, cand)
+		s.backfillOne(ctx, activeSiblings, cand, failedSiblings)
 	}
 }
 
-func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfillCandidate) {
+func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfillCandidate, failedSiblings map[string]bool) {
 	anyEligible := false
 	for _, ap := range siblings {
-		if ap.ID == cand.Node {
+		if ap.ID == cand.Node || failedSiblings[ap.ID] {
 			continue
 		}
 		if !s.isSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev) {
@@ -237,7 +265,7 @@ func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfil
 		if ctx.Err() != nil {
 			return
 		}
-		if ap.ID == cand.Node {
+		if ap.ID == cand.Node || failedSiblings[ap.ID] {
 			continue
 		}
 		if s.isSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev) {
@@ -245,15 +273,19 @@ func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfil
 		}
 		made, _, err := s.fetchCopyFromArchive(ctx, ap, cand.Node, cand.Key, cand.NodeEpoch, have, cached)
 		if err != nil {
-			if isPushUnsupported(err) || errors.Is(err, errArchiveNotNewer) || errors.Is(err, ErrFeedChanged) {
+			if isPushUnsupported(err) || errors.Is(err, errArchiveNotNewer) || errors.Is(err, ErrFeedChanged) ||
+				errors.Is(err, errFidelityDowngrade) || errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errDegradedCopyRejected) {
 				s.setSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev)
 			} else {
-				s.say(slog.LevelWarn, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key,
-					fmt.Sprintf("backfill %s/%s from %s failed: %v", cand.Node, cand.Key, ap.Name, err))
+				// Transport/connection/server error: skip this sibling for the
+				// remainder of this round instead of failing on every candidate.
+				failedSiblings[ap.ID] = true
+				s.say(slog.LevelWarn, "backfill "+ap.ID,
+					fmt.Sprintf("backfill from %s failed (%s/%s): %v", ap.Name, cand.Node, cand.Key, err))
 			}
 			continue
 		}
-		s.say(slog.LevelInfo, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key, "")
+		s.say(slog.LevelInfo, "backfill "+ap.ID, "")
 		have, cached = made, true
 		if satisfied(have, cached) {
 			return
@@ -262,38 +294,64 @@ func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfil
 	}
 }
 
-func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
+func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) bool {
 	if s.pushRecentlyActive(p.ID) {
-		return
+		return false
 	}
 	defer s.lockCopy(p.ID, cand.Key)()
 	if s.hasActivePushDraft(ctx, p.ID, cand.Key) {
-		return
+		return false
 	}
 	have, cached, err := s.Store.Cached(ctx, p.ID, cand.Key)
 	if err != nil {
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
-		return
+		return false
 	}
 	epochMismatch := cand.NodeEpoch != "" && have.Epoch != cand.NodeEpoch
 	if cached && !epochMismatch && s.isProbed(p.ID, p.ID, cand.Key, cand.Rev) {
-		return
+		return false
 	}
 	fresh := cached && have.Rev >= cand.Rev && !epochMismatch
 
 	needsUpgrade := cached && needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, s.Archive)
 	if fresh && !needsUpgrade {
-		return
+		return false
 	}
 	if fresh && needsUpgrade {
 		var probe messagesPage
 		path := "/v1/sessions/messages?key=" + url.QueryEscape(cand.Key) + "&after=0&limit=1"
 		if s.Archive {
 			path += "&archive=1"
+			if have.Complete && have.LastID > 0 && have.PrefixHash != "" {
+				path += "&if_last_id=" + strconv.FormatInt(have.LastID, 10) + "&if_prefix_hash=" + url.QueryEscape(have.PrefixHash)
+			}
 		}
 		if err := s.Fetch(ctx, p, path, &probe); err != nil {
 			s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
-			return
+			return true
+		}
+		if s.Archive && probe.Unchanged && probe.ArchiveFidelity &&
+			(probe.Epoch == "" || have.Epoch == "" || probe.Epoch == have.Epoch) {
+			bumpEpoch := have.Epoch
+			if bumpEpoch == "" {
+				bumpEpoch = cand.NodeEpoch
+			}
+			if bumpEpoch == "" {
+				bumpEpoch = probe.Epoch
+			}
+			bumpRev := max(have.Rev, probe.Rev)
+			bumpFormat := max(have.Format, probe.Format)
+			bumpLevel := maxLevelPtr(have.StructureLevel, probe.StructureLevel)
+			err := s.Store.BumpCopyFidelity(ctx, p.ID, cand.Key, bumpEpoch, have.gen, bumpRev, bumpFormat, bumpLevel, have.PrefixHash)
+			if err == nil {
+				s.updateProbedWithFidelity(p.ID, p.ID, cand.Key, cand.Rev, bumpFormat, bumpLevel, copyFidelityArchive, true)
+				s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
+				return true
+			}
+			if !errors.Is(err, ErrFeedChanged) {
+				s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
+				return true
+			}
 		}
 		probeFidelity := copyFidelityWire
 		if s.Archive && probe.ArchiveFidelity {
@@ -301,25 +359,30 @@ func (s *Service) mirrorOne(ctx context.Context, p Peer, cand mirrorCandidate) {
 		}
 		if noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, probe.Format, probe.StructureLevel, probeFidelity, s.Archive) ||
 			(have.Complete && have.Rev == cand.Rev && probeFidelity < have.Fidelity && noStructureUpgrade(have.Format, have.StructureLevel, probe.Format, probe.StructureLevel)) {
-			s.setProbed(p.ID, p.ID, cand.Key, cand.Rev)
+			s.setProbeNoUpgrade(ctx, p.ID, p.ID, cand.Key, cand.Rev, have, probeFidelity)
 			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
-			return
+			return true
 		}
 	}
-	made, err := s.fetchCopy(ctx, p, cand.Key)
+	made, reconciled, err := s.fetchCopyWithReconcile(ctx, p, cand.Key)
 	if err != nil {
-		if errors.Is(err, errFidelityDowngrade) {
-			s.setProbed(p.ID, p.ID, cand.Key, cand.Rev)
+		if errors.Is(err, errFidelityDowngrade) || errors.Is(err, errIncompleteDowngrade) {
+			s.setProbeNoUpgrade(ctx, p.ID, p.ID, cand.Key, cand.Rev, have, copyFidelityWire)
 			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
-			return
+			return true
+		}
+		if errors.Is(err, errDegradedCopyRejected) {
+			s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
+			return true
 		}
 		s.say(slog.LevelWarn, "mirror "+p.ID+" "+cand.Key, fmt.Sprintf("mirror %s/%s failed: %v", p.Name, cand.Key, err))
-		return
+		return true
 	}
-	if made.Complete && made.Rev >= cand.Rev {
+	if !reconciled && made.Complete && made.Rev >= cand.Rev {
 		s.updateProbedWithFidelity(p.ID, p.ID, cand.Key, cand.Rev, made.Format, made.StructureLevel, made.Fidelity, s.Archive)
 	}
 	s.say(slog.LevelInfo, "mirror "+p.ID+" "+cand.Key, "")
+	return true
 }
 
 // ArchiveChanges serves GET /v1/archive/sessions on an archive node.
@@ -442,6 +505,9 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 	format := 0
 	var level *int
 	complete, sourceIncomplete := false, false
+	sawNonEmpty := false
+	allNonEmptyArchiveFidelity := true
+	emptyArchiveFidelity := false
 	ing := newCopyIngester(clampArchiveMessage, 0, 0, "")
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
@@ -460,6 +526,14 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 		if pg.Stale {
 			archiveStale = true
 		}
+		if len(pg.Messages) > 0 {
+			sawNonEmpty = true
+			if !pg.ArchiveFidelity {
+				allNonEmptyArchiveFidelity = false
+			}
+		} else if !sawNonEmpty && !pg.More {
+			emptyArchiveFidelity = pg.ArchiveFidelity
+		}
 		if n == 0 {
 			copyEpoch = pg.Epoch
 			rev = pg.Rev
@@ -472,10 +546,19 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 			if pg.ArchiveFidelity {
 				pageFidelity = copyFidelityArchive
 			}
-			if cached && (copyEpoch == "" || have.Epoch == copyEpoch) &&
-				(rev < have.Rev || (rev == have.Rev && (have.Complete || pg.Incomplete) &&
-					noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, format, level, pageFidelity, s.Archive))) {
-				return Cached{}, false, errArchiveNotNewer
+			if cached && (copyEpoch == "" || have.Epoch == copyEpoch) {
+				if rev < have.Rev {
+					return Cached{}, false, errArchiveNotNewer
+				}
+				if rev == have.Rev {
+					if have.Complete && pg.Incomplete {
+						return Cached{}, false, errArchiveNotNewer
+					}
+					if (have.Complete || pg.Incomplete) &&
+						noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, format, level, pageFidelity, s.Archive) {
+						return Cached{}, false, errArchiveNotNewer
+					}
+				}
 			}
 		} else {
 			if copyEpoch != "" && pg.Epoch != "" && pg.Epoch != copyEpoch {
@@ -505,19 +588,28 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 			break
 		}
 	}
-	rec, err := s.maybeReconcileDegradedCopy(ctx, targetNode, key, copyEpoch, have, cached, gen, format, level, copyFidelityArchive, ing.prefixHash)
+	fidelity := copyFidelityWire
+	if (sawNonEmpty && allNonEmptyArchiveFidelity) || (!sawNonEmpty && emptyArchiveFidelity) {
+		fidelity = copyFidelityArchive
+	}
+	rec, err := s.maybeReconcileDegradedCopy(ctx, targetNode, key, copyEpoch, have, cached, gen, complete, format, level, fidelity, ing.prefixHash)
 	if err != nil {
 		return Cached{}, false, err
 	}
 	if rec.rejected {
-		s.setProbed(archivePeer.ID, targetNode, key, rev)
+		s.setDegradedProbed(archivePeer.ID, targetNode, key, rev, fidelity)
 		return Cached{}, false, errArchiveNotNewer
 	}
 	dropGen = rec.gen
-	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, rec.gen, rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, true); err != nil {
+	if err := s.Store.useCopy(ctx, targetNode, key, copyEpoch, rec.gen, rev, rec.complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, true); err != nil {
+		if errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errFidelityDowngrade) {
+			return Cached{}, false, errArchiveNotNewer
+		}
 		return Cached{}, false, err
 	}
-	if complete {
+	if rec.merged && needsCopyUpgrade(rec.format, rec.level, rec.fidelity, s.Archive) {
+		s.setDegradedProbed(archivePeer.ID, targetNode, key, rev, rec.fidelity)
+	} else if rec.complete {
 		s.updateProbedWithFidelity(archivePeer.ID, targetNode, key, rev, rec.format, rec.level, rec.fidelity, s.Archive)
 	} else {
 		s.clearProbed(archivePeer.ID, targetNode, key)

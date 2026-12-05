@@ -2,12 +2,19 @@ package wake_test
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/Hebi8/hebi8XC/internal/sessions"
 	"github.com/Hebi8/hebi8XC/internal/sessions/wake"
@@ -142,5 +149,143 @@ func TestWakeAroundStartLongSession12000AndEdges(t *testing.T) {
 	// Missing session returns ErrNotFound.
 	if _, _, _, err := idx.AroundStart(ctx, "codex:missing", 1, 2); !errors.Is(err, sessions.ErrNotFound) {
 		t.Fatalf("AroundStart(missing) err = %v, want ErrNotFound", err)
+	}
+}
+
+// Wake AroundStart extremum lookups must use covering B-tree index seeks
+// (ORDER BY id ASC/DESC LIMIT 1) without scanning all messages.
+func TestWakeAroundStartExtremumQueryPlans(t *testing.T) {
+	db := waketest.New(t, t.TempDir())
+	db.Put(waketest.Session{Key: "codex:plan", Agent: "codex", Title: "Plan Check", UpdatedAt: 1000})
+	db.Exec(`INSERT INTO messages(id, session_key, seq, role, ts, text) VALUES (1, 'codex:plan', 1, 'user', 1000, 'hi')`)
+
+	raw, err := sql.Open("sqlite", db.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+
+	for _, q := range []string{
+		`EXPLAIN QUERY PLAN SELECT id FROM messages WHERE session_key = 'codex:plan' ORDER BY id ASC LIMIT 1`,
+		`EXPLAIN QUERY PLAN SELECT id FROM messages WHERE session_key = 'codex:plan' ORDER BY id DESC LIMIT 1`,
+	} {
+		rows, err := raw.Query(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var details []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			details = append(details, detail)
+		}
+		rows.Close()
+		joined := strings.Join(details, "; ")
+		if !strings.Contains(joined, "SEARCH messages USING COVERING INDEX idx_messages_session") || strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("query plan %q = %q, want covering index seek without temp B-tree", q, joined)
+		}
+	}
+}
+
+// End-to-end Wake degradation test: when Wake's side table becomes stale and
+// falls back to 32 KiB indexed m.text, an archive node preserves the previously
+// archived >32 KiB full_text (plus structured calls/thinking).
+func TestWakeSideTableDegradationPreservesArchivedFullText(t *testing.T) {
+	ctx := context.Background()
+	db := waketest.New(t, t.TempDir())
+
+	prefix32K := strings.Repeat("a", 32<<10)
+	full40K := prefix32K + "TAIL-BEYOND-32K-" + strings.Repeat("b", 8<<10)
+	db.Put(waketest.Session{Key: "codex:longtext", Agent: "codex", Title: "Long Text", UpdatedAt: 10_000})
+	db.Exec(`INSERT INTO messages(id, session_key, seq, role, ts, text) VALUES (1, 'codex:longtext', 1, 'assistant', 10000, ?)`, prefix32K)
+	db.Exec(`UPDATE sessions SET message_count = 1, file_size = 50000, file_mtime = 10000 WHERE key = 'codex:longtext'`)
+	db.Structure("codex:longtext", 1, sessions.Message{
+		Text:     full40K,
+		Thinking: "deep thought",
+		Calls:    []sessions.Call{{Call: "c1", Tool: "read", Input: "f.go", Output: "ok", Files: []sessions.File{{Path: "/home/alice/f.go", Op: "read"}}}},
+	})
+
+	idx := wake.Open(db.Path)
+	t.Cleanup(idx.Close)
+
+	now := time.Unix(1_700_000_000, 0)
+	originStore, err := sessions.OpenStore(filepath.Join(t.TempDir(), "origin.db"), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { originStore.Close() })
+	archStore, err := sessions.OpenStore(filepath.Join(t.TempDir(), "arch.db"), func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { archStore.Close() })
+
+	origin := &sessions.Service{
+		Self:     sessions.Peer{ID: "o1", Name: "origin", Protocol: 1},
+		Protocol: 1,
+		Store:    originStore,
+		Source:   idx,
+		Peers:    func() []sessions.Peer { return nil },
+		Now:      func() time.Time { return now },
+		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	originMux := http.NewServeMux()
+	origin.PeerRoutes(originMux)
+
+	arch := &sessions.Service{
+		Self:     sessions.Peer{ID: "a1", Name: "archive-a", Archive: true, Protocol: 1},
+		Protocol: 1,
+		Archive:  true,
+		Store:    archStore,
+		Peers: func() []sessions.Peer {
+			return []sessions.Peer{{ID: "o1", Name: "origin", Online: true, Addr: "o1", Protocol: 1}}
+		},
+		Fetch: func(ctx context.Context, _ sessions.Peer, path string, out any) error {
+			req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+			w := httptest.NewRecorder()
+			originMux.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				return errors.New(w.Body.String())
+			}
+			if out != nil {
+				return json.Unmarshal(w.Body.Bytes(), out)
+			}
+			return nil
+		},
+		Now: func() time.Time { return now },
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// Round 1: healthy Wake side table -> archive stores full 40 KiB text + structured call.
+	origin.SyncLocal(ctx)
+	arch.Round(ctx)
+	r1, err := arch.Read(ctx, "origin", "codex:longtext", 0, 10)
+	if err != nil || len(r1.Messages) != 1 || r1.Messages[0].Text != full40K || len(r1.Messages[0].Calls) != 1 {
+		t.Fatalf("healthy mirror = len:%d textLen:%d calls:%d err:%v", len(r1.Messages), len(r1.Messages[0].Text), len(r1.Messages[0].Calls), err)
+	}
+
+	// Now Wake appends message 2 and updates file_mtime without refreshing session_extras (stale side table!).
+	db.Exec(`INSERT INTO messages(id, session_key, seq, role, ts, text) VALUES (2, 'codex:longtext', 2, 'assistant', 20000, 'new tail text')`)
+	db.Exec(`UPDATE sessions SET message_count = 2, updated_at = 20000, file_size = 60000, file_mtime = 20000 WHERE key = 'codex:longtext'`)
+	origin.SyncLocal(ctx)
+	arch.Round(ctx)
+
+	// Archive must preserve message 1's full >32 KiB text and structured fields, AND include message 2!
+	r2, err := arch.Read(ctx, "origin", "codex:longtext", 0, 10)
+	if err != nil || len(r2.Messages) != 2 {
+		t.Fatalf("degraded mirror Read = len:%d err:%v", len(r2.Messages), err)
+	}
+	if r2.Messages[0].Text != full40K || !strings.Contains(r2.Messages[0].Text, "TAIL-BEYOND-32K-") {
+		t.Fatalf("archived full_text was truncated during Wake degradation: got len=%d want len=%d", len(r2.Messages[0].Text), len(full40K))
+	}
+	if len(r2.Messages[0].Calls) != 1 || r2.Messages[0].Thinking != "deep thought" {
+		t.Fatalf("archived structured fields lost during Wake degradation: %+v", r2.Messages[0])
+	}
+	if r2.Messages[1].Text != "new tail text" {
+		t.Fatalf("new tail message missing after degraded merge: %+v", r2.Messages[1])
 	}
 }

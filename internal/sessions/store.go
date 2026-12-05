@@ -588,29 +588,34 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 		if archive {
 			if have != "" {
 				// Peer restarted its feed (e.g. lost sessions.db or restored an older backup).
-				// Preserve any sessions we hold copies of by transitioning them to gone=1;
-				// tombstone unmirrored rows so downstream nodes drop them.
+				// Preserve mirrored copies (and already-gone historical entries) under their
+				// original old epoch as gone=1, and delete unmirrored non-purged old-epoch
+				// rows so stale revision numbers never bleed into the new epoch.
 				rows, err := tx.QueryContext(ctx, `
-					SELECT s.key, s.rev,
+					SELECT s.key, s.rev, s.deleted,
 					       EXISTS(SELECT 1 FROM content c WHERE c.node = s.node AND c.key = s.key),
 					       COALESCE(ss.purged, 0),
 					       COALESCE(ss.gone, 0),
-					       COALESCE(ss.live_rev, 0)
+					       COALESCE(ss.pending_forget, 0),
+					       COALESCE(ss.live_rev, 0),
+					       COALESCE(ss.node_epoch, ''),
+					       COALESCE(ss.archive_rev, 0)
 					FROM sessions s
 					LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-					WHERE s.node = ? AND s.deleted = 0`, node)
+					WHERE s.node = ?`, node)
 				if err != nil {
 					return err
 				}
 				type existing struct {
-					key                   string
-					rev, liveRev          int64
-					hasCopy, purged, gone bool
+					key                                           string
+					rev, liveRev, archiveRev                      int64
+					nodeEpoch                                     string
+					deleted, hasCopy, purged, gone, pendingForget bool
 				}
 				var list []existing
 				for rows.Next() {
 					var ex existing
-					if err := rows.Scan(&ex.key, &ex.rev, &ex.hasCopy, &ex.purged, &ex.gone, &ex.liveRev); err != nil {
+					if err := rows.Scan(&ex.key, &ex.rev, &ex.deleted, &ex.hasCopy, &ex.purged, &ex.gone, &ex.pendingForget, &ex.liveRev, &ex.nodeEpoch, &ex.archiveRev); err != nil {
 						rows.Close()
 						return err
 					}
@@ -624,7 +629,18 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 					if ex.purged {
 						continue
 					}
-					if ex.hasCopy {
+					if !ex.deleted && (ex.hasCopy || ex.gone) {
+						if ex.gone && ex.nodeEpoch != "" && ex.archiveRev > 0 {
+							if ex.hasCopy {
+								if _, err := tx.ExecContext(ctx, `
+									UPDATE session_state
+									SET copy_epoch = CASE WHEN copy_epoch = '' THEN ? ELSE copy_epoch END
+									WHERE node = ? AND key = ?`, ex.nodeEpoch, node, ex.key); err != nil {
+									return err
+								}
+							}
+							continue
+						}
 						ar, err := nextSeq()
 						if err != nil {
 							return err
@@ -632,6 +648,10 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 						liveRev := ex.liveRev
 						if !ex.gone || liveRev == 0 {
 							liveRev = ex.rev
+						}
+						copyEp := ""
+						if ex.hasCopy {
+							copyEp = have
 						}
 						if _, err := tx.ExecContext(ctx, `
 							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
@@ -641,31 +661,25 @@ func (s *Store) applyRemote(ctx context.Context, node, name, epoch string, page 
 							  node_epoch = CASE WHEN session_state.node_epoch = '' THEN excluded.node_epoch ELSE session_state.node_epoch END,
 							  copy_epoch = CASE WHEN session_state.copy_epoch = '' THEN excluded.copy_epoch ELSE session_state.copy_epoch END,
 							  live_rev = CASE WHEN session_state.gone = 1 AND session_state.live_rev > 0 THEN session_state.live_rev ELSE excluded.live_rev END`,
-							node, ex.key, ar, have, have, liveRev); err != nil {
+							node, ex.key, ar, have, copyEp, liveRev); err != nil {
 							return err
 						}
 					} else {
-						var ar int64
-						if !deferArchiveRev {
-							ar, err = nextSeq()
-							if err != nil {
+						if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE node = ? AND key = ?`, node, ex.key); err != nil {
+							return err
+						}
+						if ex.pendingForget {
+							if _, err := tx.ExecContext(ctx, `
+								UPDATE session_state SET gone = 0, archive_rev = 0, node_epoch = '', copy_epoch = '', live_rev = 0
+								WHERE node = ? AND key = ?`, node, ex.key); err != nil {
 								return err
 							}
-						}
-						if _, err := tx.ExecContext(ctx, `
-							UPDATE sessions SET deleted = 1, print = '', title = '', project = '', project_path = '',
-							       branch = '', model = '', parent = '', messages = 0,
-							       app = '', reader = '', tool_calls = NULL, tool_errors = NULL, tokens = 'null', files = 'null', structure = 0
-							WHERE node = ? AND key = ?`, node, ex.key); err != nil {
-							return err
-						}
-						if _, err := tx.ExecContext(ctx, `
-							INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch, live_rev)
-							VALUES (?, ?, 0, 0, ?, ?, '', 0)
-							ON CONFLICT(node, key) DO UPDATE SET
-							  gone = 0, archive_rev = excluded.archive_rev, node_epoch = excluded.node_epoch, copy_epoch = '', live_rev = 0`,
-							node, ex.key, ar, epoch); err != nil {
-							return err
+						} else {
+							if _, err := tx.ExecContext(ctx, `
+								DELETE FROM session_state WHERE node = ? AND key = ? AND purged = 0 AND pending_forget = 0`,
+								node, ex.key); err != nil {
+								return err
+							}
 						}
 					}
 				}
@@ -1275,10 +1289,10 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 	if listed == 0 {
 		return ErrFeedChanged
 	}
-	// Monotonic fidelity guard: never overwrite a complete higher-fidelity copy
-	// of the same (epoch, rev) with a lower-fidelity copy unless structure
-	// genuinely improves (e.g. a light node upgrading a text-only archive copy
-	// from an online origin that just gained structure).
+	// Monotonic completeness & fidelity guards: for the same (epoch, rev),
+	// completeness always wins over fidelity/structure, and never overwrite a
+	// complete higher-fidelity copy with a lower-fidelity copy unless structure
+	// genuinely improves.
 	var exRev int64
 	var exComplete bool
 	var exFormat, exFidelity int
@@ -1291,9 +1305,13 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 		LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
 		WHERE c.node = ? AND c.key = ?`, node, key).Scan(&exRev, &exComplete, &exFormat, &exFidelity, &exLevel, &exEpoch)
 	if exErr == nil {
-		if exComplete && exRev == rev && (epoch == "" || exEpoch == "" || exEpoch == epoch) &&
-			exFidelity > fidelity && noStructureUpgrade(exFormat, exLevel, format, level) {
-			return errFidelityDowngrade
+		if exRev == rev && (epoch == "" || exEpoch == "" || exEpoch == epoch) {
+			if exComplete && !complete {
+				return errIncompleteDowngrade
+			}
+			if exComplete && exFidelity > fidelity && noStructureUpgrade(exFormat, exLevel, format, level) {
+				return errFidelityDowngrade
+			}
 		}
 	} else if !errors.Is(exErr, sql.ErrNoRows) {
 		return exErr

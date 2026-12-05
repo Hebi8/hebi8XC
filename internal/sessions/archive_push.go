@@ -16,9 +16,11 @@ import (
 )
 
 const (
-	pushDraftTTL    = 10 * time.Minute
-	pushYieldWindow = 2 * Interval
-	maxPushResets   = 8
+	pushDraftTTL              = 10 * time.Minute
+	pushYieldWindow           = 2 * Interval
+	maxPushResets             = 8
+	degradedProbeBaseCooldown = Interval
+	degradedProbeMaxCooldown  = 16 * Interval
 )
 
 // Variables so deterministic tests can exercise batching, draft cap, and pacing bounds.
@@ -41,9 +43,9 @@ func cursorAfter(a, b pushCursor) bool {
 
 func pushStatePath(after *pushCursor) string {
 	if after == nil || after.Key == "" {
-		return "/v1/archive/push/state"
+		return "/v1/archive/push/state?fidelity=1"
 	}
-	return "/v1/archive/push/state?after_updated_at=" + strconv.FormatInt(after.UpdatedAt, 10) +
+	return "/v1/archive/push/state?fidelity=1&after_updated_at=" + strconv.FormatInt(after.UpdatedAt, 10) +
 		"&after_key=" + url.QueryEscape(after.Key)
 }
 
@@ -80,18 +82,36 @@ type pushSessionsReply struct {
 }
 
 type pushMessagesRequest struct {
-	Key            string    `json:"key"`
-	Page           int       `json:"page"`
-	Gen            int64     `json:"gen,omitempty"`
-	Epoch          string    `json:"epoch"`
-	Rev            int64     `json:"rev"`
-	Format         int       `json:"format,omitempty"`
-	StructureLevel *int      `json:"structure_level,omitempty"`
-	Messages       []Message `json:"messages"`
-	More           bool      `json:"more"`
-	AppendBaseGen  int64     `json:"append_base_gen,omitempty"`
-	AppendAfterID  int64     `json:"append_after_id,omitempty"`
-	AppendBaseHash string    `json:"append_base_hash,omitempty"`
+	Key             string    `json:"key"`
+	Page            int       `json:"page"`
+	Gen             int64     `json:"gen,omitempty"`
+	Epoch           string    `json:"epoch"`
+	Rev             int64     `json:"rev"`
+	Format          int       `json:"format,omitempty"`
+	StructureLevel  *int      `json:"structure_level,omitempty"`
+	ArchiveFidelity bool      `json:"archive_fidelity,omitempty"`
+	Messages        []Message `json:"messages"`
+	More            bool      `json:"more"`
+	AppendBaseGen   int64     `json:"append_base_gen,omitempty"`
+	AppendAfterID   int64     `json:"append_after_id,omitempty"`
+	AppendBaseHash  string    `json:"append_base_hash,omitempty"`
+}
+
+func pushPageArchiveFidelity(req pushMessagesRequest) bool {
+	if req.ArchiveFidelity {
+		return true
+	}
+	for _, m := range req.Messages {
+		if m.CallsDropped > 0 {
+			return false
+		}
+		for _, c := range m.Calls {
+			if c.Truncated {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 type pushMessagesReply struct {
@@ -111,6 +131,7 @@ type pushDraft struct {
 	lastID         int64
 	format         int
 	level          *int
+	fidelity       int
 	size           int
 	prefixHash     string
 	appendBaseGen  int64
@@ -189,22 +210,86 @@ type probedKey struct {
 	key      string
 }
 
+type probedState struct {
+	rev      int64
+	fidelity int
+	retryAt  time.Time // zero means permanent for this rev; non-zero means degraded backoff expiry
+	attempts int
+}
+
 func pushProvider(peerID string) string { return "push:" + peerID }
 
 func (s *Service) isProbed(provider, node, key string, rev int64) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	probedRev, ok := s.probed[probedKey{provider: provider, node: node, key: key}]
-	return ok && probedRev == rev
+	st, ok := s.probed[probedKey{provider: provider, node: node, key: key}]
+	s.mu.Unlock()
+	if !ok || st.rev != rev {
+		return false
+	}
+	if !st.retryAt.IsZero() && !s.now().Before(st.retryAt) {
+		return false
+	}
+	return true
 }
 
 func (s *Service) setProbed(provider, node, key string, rev int64) {
+	s.setProbedFidelity(provider, node, key, rev, copyFidelityArchive)
+}
+
+func (s *Service) setProbedFidelity(provider, node, key string, rev int64, fidelity int) {
 	s.mu.Lock()
 	if s.probed == nil {
-		s.probed = map[probedKey]int64{}
+		s.probed = map[probedKey]probedState{}
 	}
-	s.probed[probedKey{provider: provider, node: node, key: key}] = rev
+	s.probed[probedKey{provider: provider, node: node, key: key}] = probedState{rev: rev, fidelity: fidelity}
 	s.mu.Unlock()
+}
+
+func (s *Service) setDegradedProbed(provider, node, key string, rev int64, fidelity int) {
+	now := s.now()
+	pk := probedKey{provider: provider, node: node, key: key}
+	s.mu.Lock()
+	if s.probed == nil {
+		s.probed = map[probedKey]probedState{}
+	}
+	attempts := 1
+	if prev, ok := s.probed[pk]; ok && prev.rev == rev && !prev.retryAt.IsZero() {
+		attempts = prev.attempts + 1
+	}
+	cooldown := degradedProbeBaseCooldown
+	for i := 1; i < attempts && cooldown < degradedProbeMaxCooldown; i++ {
+		cooldown = min(cooldown*2, degradedProbeMaxCooldown)
+	}
+	s.probed[pk] = probedState{
+		rev:      rev,
+		fidelity: fidelity,
+		retryAt:  now.Add(cooldown),
+		attempts: attempts,
+	}
+	s.mu.Unlock()
+}
+
+// setProbeNoUpgrade records probe suppression when a source returns no upgrade:
+// if this key is already under degraded-copy backoff (or holds preserved
+// structured chunks beneath a degraded copy level), it extends bounded
+// exponential backoff so recovery at the same rev is still picked up;
+// otherwise it suppresses permanently for this rev and fidelity.
+func (s *Service) setProbeNoUpgrade(ctx context.Context, provider, node, key string, rev int64, have Cached, fidelity int) {
+	pk := probedKey{provider: provider, node: node, key: key}
+	s.mu.Lock()
+	prev, hadPrev := s.probed[pk]
+	s.mu.Unlock()
+	if hadPrev && prev.rev == rev && !prev.retryAt.IsZero() {
+		s.setDegradedProbed(provider, node, key, rev, fidelity)
+		return
+	}
+	if have.gen > 0 && levelRank(have.StructureLevel) < supportedStructureLevel && s.Store != nil {
+		if hasStruct, err := s.Store.copyHasFlag(ctx, node, key, have.gen, flagHasStructured); err == nil && hasStruct {
+			s.setDegradedProbed(provider, node, key, rev, fidelity)
+			return
+		}
+	}
+	s.setProbedFidelity(provider, node, key, rev, fidelity)
 }
 
 func (s *Service) clearProbed(provider, node, key string) {
@@ -246,9 +331,9 @@ func (s *Service) updateProbedWithFidelity(provider, node, key string, rev int64
 	pk := probedKey{provider: provider, node: node, key: key}
 	if needsCopyUpgrade(format, level, fidelity, wantArchiveFidelity) {
 		if s.probed == nil {
-			s.probed = map[probedKey]int64{}
+			s.probed = map[probedKey]probedState{}
 		}
-		s.probed[pk] = rev
+		s.probed[pk] = probedState{rev: rev, fidelity: fidelity}
 	} else {
 		delete(s.probed, pk)
 	}
@@ -438,6 +523,10 @@ func cloneIntPtr(p *int) *int {
 // PushState serves GET /v1/archive/push/state on an archive node for the
 // authenticated calling peer.
 func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor) (pushStateReply, error) {
+	return s.pushStateWithFidelity(ctx, caller, after, copyFidelityArchive)
+}
+
+func (s *Service) pushStateWithFidelity(ctx context.Context, caller Peer, after *pushCursor, callerFidelity int) (pushStateReply, error) {
 	if !s.Archive {
 		return pushStateReply{}, ErrNotFound
 	}
@@ -447,15 +536,23 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 	s.recordPushSeen(caller.ID)
 	s.sweepExpiredPushDrafts(ctx)
 
+	now := s.now()
 	s.mu.Lock()
 	var probed map[string]int64
 	if len(s.probed) > 0 {
 		wantProvider := pushProvider(caller.ID)
 		probed = make(map[string]int64)
-		for k, rev := range s.probed {
-			if k.provider == wantProvider && k.node == caller.ID {
-				probed[k.key] = rev
+		for k, st := range s.probed {
+			if k.provider != wantProvider || k.node != caller.ID {
+				continue
 			}
+			if !st.retryAt.IsZero() && !now.Before(st.retryAt) {
+				continue
+			}
+			if st.fidelity < callerFidelity {
+				continue
+			}
+			probed[k.key] = st.rev
 		}
 	}
 	s.mu.Unlock()
@@ -631,10 +728,14 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 				return pushMessagesReply{}, ErrFeedChanged
 			}
 		}
-		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel) && have.Fidelity >= copyFidelityArchive
+		pageFidelity := copyFidelityWire
+		if pushPageArchiveFidelity(req) {
+			pageFidelity = copyFidelityArchive
+		}
+		noUpgrade := noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, req.Format, req.StructureLevel, pageFidelity, true)
 		if cached && have.Epoch == req.Epoch && (have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade)) {
-			if needsStructureUpgrade(have.Format, have.StructureLevel) {
-				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
+			if needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, true) {
+				s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, req.Rev, have, pageFidelity)
 			}
 			return pushMessagesReply{OK: true, Done: true, AlreadyFresh: true}, nil
 		}
@@ -662,21 +763,29 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		done := !req.More || len(req.Messages) == 0 || ing.cutAtMax || req.Page == maxCopyPages-1
 		if done {
 			complete := !ing.cutAtMax && (!req.More || len(req.Messages) == 0)
-			rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, req.Epoch, have, cached, gen, req.Format, req.StructureLevel, copyFidelityArchive, ing.prefixHash)
+			rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, req.Epoch, have, cached, gen, complete, req.Format, req.StructureLevel, pageFidelity, ing.prefixHash)
 			if err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
 			}
 			if rec.rejected {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
-				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
+				s.setDegradedProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, pageFidelity)
 				return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
 			}
-			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, rec.gen, req.Rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+			if err := s.Store.useCopy(ctx, caller.ID, req.Key, req.Epoch, rec.gen, req.Rev, rec.complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, rec.gen)
+				if errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errFidelityDowngrade) {
+					s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, req.Rev, have, pageFidelity)
+					return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+				}
 				return pushMessagesReply{}, err
 			}
-			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, rec.format, rec.level, rec.fidelity, true)
+			if rec.merged && needsCopyUpgrade(rec.format, rec.level, rec.fidelity, true) {
+				s.setDegradedProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, rec.fidelity)
+			} else {
+				s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, rec.format, rec.level, rec.fidelity, true)
+			}
 			return pushMessagesReply{OK: true, Gen: rec.gen, Done: true}, nil
 		}
 
@@ -688,6 +797,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			lastID:     ing.lastID,
 			format:     req.Format,
 			level:      cloneIntPtr(req.StructureLevel),
+			fidelity:   pageFidelity,
 			size:       ing.size,
 			prefixHash: ing.prefixHash,
 			updatedAt:  s.now(),
@@ -749,6 +859,11 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 
 	format := min(draft.format, req.Format)
 	level := minLevelPtr(draft.level, req.StructureLevel)
+	pageFidelity := copyFidelityWire
+	if pushPageArchiveFidelity(req) {
+		pageFidelity = copyFidelityArchive
+	}
+	fidelity := min(draft.fidelity, pageFidelity)
 
 	done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 	if done {
@@ -759,21 +874,29 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, draft.epoch, have, cached, draft.gen, format, level, copyFidelityArchive, ing.prefixHash)
+		rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, draft.epoch, have, cached, draft.gen, complete, format, level, fidelity, ing.prefixHash)
 		if err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
 		if rec.rejected {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
-			s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev)
+			s.setDegradedProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, fidelity)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
 		}
-		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, rec.gen, draft.rev, complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
+		if err := s.Store.useCopy(ctx, caller.ID, req.Key, draft.epoch, rec.gen, draft.rev, rec.complete, rec.format, rec.level, rec.fidelity, rec.prefixHash, false); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, rec.gen)
+			if errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errFidelityDowngrade) {
+				s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, draft.rev, have, fidelity)
+				return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+			}
 			return pushMessagesReply{}, err
 		}
-		s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, rec.format, rec.level, rec.fidelity, true)
+		if rec.merged && needsCopyUpgrade(rec.format, rec.level, rec.fidelity, true) {
+			s.setDegradedProbed(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, rec.fidelity)
+		} else {
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, rec.format, rec.level, rec.fidelity, true)
+		}
 		return pushMessagesReply{OK: true, Gen: rec.gen, Done: true}, nil
 	}
 
@@ -781,6 +904,7 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	draft.lastID = ing.lastID
 	draft.format = format
 	draft.level = level
+	draft.fidelity = fidelity
 	draft.size = ing.size
 	draft.prefixHash = ing.prefixHash
 	draft.updatedAt = s.now()
@@ -806,10 +930,14 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			have.gen != req.AppendBaseGen || have.LastID != req.AppendAfterID || have.PrefixHash != req.AppendBaseHash {
 			return pushMessagesReply{}, ErrFeedChanged
 		}
-		noUpgrade := noStructureUpgrade(have.Format, have.StructureLevel, req.Format, req.StructureLevel) && have.Fidelity >= copyFidelityArchive
+		pageFidelity := copyFidelityWire
+		if req.ArchiveFidelity || (have.Fidelity >= copyFidelityArchive && pushPageArchiveFidelity(req)) {
+			pageFidelity = copyFidelityArchive
+		}
+		noUpgrade := noCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, req.Format, req.StructureLevel, pageFidelity, true)
 		if have.Rev > req.Rev || (have.Rev == req.Rev && have.Complete && noUpgrade) {
-			if needsStructureUpgrade(have.Format, have.StructureLevel) {
-				s.setProbed(pushProvider(caller.ID), caller.ID, req.Key, req.Rev)
+			if needsCopyUpgrade(have.Format, have.StructureLevel, have.Fidelity, true) {
+				s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, req.Rev, have, pageFidelity)
 			}
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
 		}
@@ -824,10 +952,10 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			}
 			bumpFormat := max(have.Format, format)
 			bumpLevel := maxLevelPtr(have.StructureLevel, level)
-			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, bumpFormat, bumpLevel, copyFidelityArchive, req.AppendBaseHash); err != nil {
+			if err := s.Store.BumpCopyRev(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, bumpFormat, bumpLevel, pageFidelity, req.AppendBaseHash); err != nil {
 				return pushMessagesReply{}, err
 			}
-			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, bumpFormat, bumpLevel, copyFidelityArchive, true)
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, bumpFormat, bumpLevel, max(have.Fidelity, pageFidelity), true)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -847,10 +975,14 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 		done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 		if done {
 			complete := !ing.cutAtMax && !req.More
-			if err := s.Store.appendEncodedToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, copyFidelityArchive, req.AppendBaseHash, keep, ing.prefixHash); err != nil {
+			if err := s.Store.appendEncodedToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, pageFidelity, req.AppendBaseHash, keep, ing.prefixHash); err != nil {
+				if errors.Is(err, errIncompleteDowngrade) {
+					s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, req.Rev, have, pageFidelity)
+					return pushMessagesReply{OK: true, Gen: have.gen, Done: true, AlreadyFresh: true}, nil
+				}
 				return pushMessagesReply{}, err
 			}
-			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level, copyFidelityArchive, true)
+			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level, max(have.Fidelity, pageFidelity), true)
 			return pushMessagesReply{OK: true, Gen: have.gen, Done: true}, nil
 		}
 
@@ -874,6 +1006,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			lastID:         ing.lastID,
 			format:         format,
 			level:          level,
+			fidelity:       pageFidelity,
 			size:           ing.size,
 			prefixHash:     ing.prefixHash,
 			appendBaseGen:  have.gen,
@@ -937,16 +1070,26 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 
 	format := min(draft.format, req.Format)
 	level := minLevelPtr(draft.level, req.StructureLevel)
+	pageFidelity := copyFidelityWire
+	if pushPageArchiveFidelity(req) {
+		pageFidelity = copyFidelityArchive
+	}
+	fidelity := min(draft.fidelity, pageFidelity)
 
 	done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 	if done {
 		s.deletePushDraft(draftKey)
 		complete := !ing.cutAtMax && !req.More
-		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, copyFidelityArchive, draft.appendBaseHash, ing.prefixHash); err != nil {
+		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, fidelity, draft.appendBaseHash, ing.prefixHash); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+			if errors.Is(err, errIncompleteDowngrade) {
+				have, _, _ := s.Store.Cached(ctx, caller.ID, req.Key)
+				s.setProbeNoUpgrade(ctx, pushProvider(caller.ID), caller.ID, req.Key, draft.rev, have, fidelity)
+				return pushMessagesReply{OK: true, Gen: draft.appendBaseGen, Done: true, AlreadyFresh: true}, nil
+			}
 			return pushMessagesReply{}, err
 		}
-		s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level, copyFidelityArchive, true)
+		s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, draft.rev, format, level, fidelity, true)
 		return pushMessagesReply{OK: true, Gen: draft.appendBaseGen, Done: true}, nil
 	}
 
@@ -954,6 +1097,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 	draft.lastID = ing.lastID
 	draft.format = format
 	draft.level = level
+	draft.fidelity = fidelity
 	draft.size = ing.size
 	draft.prefixHash = ing.prefixHash
 	draft.updatedAt = s.now()
@@ -1250,18 +1394,19 @@ func (s *Service) pushDeltaSession(ctx context.Context, p Peer, cand pushCandida
 			level = minLevelPtr(prefixLevel, pg.StructureLevel)
 		}
 		req := pushMessagesRequest{
-			Key:            cand.Key,
-			Page:           page,
-			Gen:            gen,
-			Epoch:          epoch,
-			Rev:            rev,
-			Format:         format,
-			StructureLevel: level,
-			Messages:       pg.Messages,
-			More:           pg.More,
-			AppendBaseGen:  cand.HaveGen,
-			AppendAfterID:  cand.HaveLastID,
-			AppendBaseHash: cand.HavePrefixHash,
+			Key:             cand.Key,
+			Page:            page,
+			Gen:             gen,
+			Epoch:           epoch,
+			Rev:             rev,
+			Format:          format,
+			StructureLevel:  level,
+			ArchiveFidelity: true,
+			Messages:        pg.Messages,
+			More:            pg.More,
+			AppendBaseGen:   cand.HaveGen,
+			AppendAfterID:   cand.HaveLastID,
+			AppendBaseHash:  cand.HavePrefixHash,
 		}
 		var rep pushMessagesReply
 		if err := s.Post(ctx, p, "/v1/archive/push/messages", req, &rep); err != nil {
@@ -1332,15 +1477,16 @@ func (s *Service) pushOneSession(ctx context.Context, p Peer, cand pushCandidate
 			return false, ErrFeedChanged
 		}
 		req := pushMessagesRequest{
-			Key:            cand.Key,
-			Page:           page,
-			Gen:            gen,
-			Epoch:          epoch,
-			Rev:            rev,
-			Format:         pg.Format,
-			StructureLevel: pg.StructureLevel,
-			Messages:       pg.Messages,
-			More:           pg.More,
+			Key:             cand.Key,
+			Page:            page,
+			Gen:             gen,
+			Epoch:           epoch,
+			Rev:             rev,
+			Format:          pg.Format,
+			StructureLevel:  pg.StructureLevel,
+			ArchiveFidelity: true,
+			Messages:        pg.Messages,
+			More:            pg.More,
 		}
 		var rep pushMessagesReply
 		if err := s.Post(ctx, p, "/v1/archive/push/messages", req, &rep); err != nil {

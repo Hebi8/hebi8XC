@@ -779,6 +779,9 @@ func TestArchiveMessagesPreservesIncompleteFlag(t *testing.T) {
 	laptop.Round(ctx)
 
 	// Store an incomplete copy (complete=false) on archive, as produced by the 256 MiB / 2000-page cap.
+	if _, _, err := arch.Store.EvictOneCopy(ctx, "d1", "claude:big"); err != nil {
+		t.Fatal(err)
+	}
 	e1, _ := desk.Store.Epoch()
 	gen, err := arch.Store.NewCopy(ctx, "d1", "claude:big")
 	if err != nil {

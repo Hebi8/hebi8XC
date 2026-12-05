@@ -16,6 +16,14 @@ const (
 // overwrite a complete higher-fidelity copy of the same (epoch, rev).
 var errFidelityDowngrade = errors.New("copy fidelity downgrade refused")
 
+// errIncompleteDowngrade is returned when a less complete or shorter copy
+// attempts to overwrite a more complete copy of the same (epoch, rev).
+var errIncompleteDowngrade = errors.New("incomplete copy cannot replace a more complete copy of the same revision")
+
+// errDegradedCopyRejected is returned when an incoming copy with degraded
+// structure conflicts with an already-archived structured generation.
+var errDegradedCopyRejected = errors.New("degraded copy replacement rejected")
+
 // A separate table keeps the declaration additive and rollback-safe. Any old
 // writer changing content invalidates it; new writers record it after content
 // in the same transaction. Generation/revision also bind it to the actual copy.

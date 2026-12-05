@@ -546,6 +546,31 @@ func finalizeCopyInTx(ctx context.Context, tx *sql.Tx, p copyFinalizeParams) err
 		if err != nil {
 			return err
 		}
+		// Completeness-first guard: for the same (epoch, rev), never replace a
+		// complete copy with an incomplete one, a longer incomplete copy with a
+		// shorter truncated one, or a complete copy with fewer messages unless
+		// structure genuinely improves (e.g. recovering from a torn format=0 read).
+		var exRev, exLastID, exMsgCount int64
+		var exComplete bool
+		var exFormat int
+		var exLevel *int
+		var exEpoch string
+		exErr := tx.QueryRowContext(ctx, `
+			SELECT c.rev, c.complete, c.last_id, c.msg_count, c.format, cs.level, COALESCE(ss.copy_epoch, '')
+			FROM content c
+			LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
+			LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
+			WHERE c.node = ? AND c.key = ?`, p.node, p.key).Scan(&exRev, &exComplete, &exLastID, &exMsgCount, &exFormat, &exLevel, &exEpoch)
+		if exErr == nil && exRev == p.rev && (p.epoch == "" || exEpoch == "" || exEpoch == p.epoch) {
+			if !p.complete && (exComplete || lastID < exLastID || msgCount < exMsgCount) {
+				return errIncompleteDowngrade
+			}
+			if exComplete && p.complete && noStructureUpgrade(exFormat, exLevel, p.format, p.level) && (lastID < exLastID || msgCount < exMsgCount) {
+				return errIncompleteDowngrade
+			}
+		} else if exErr != nil && !errors.Is(exErr, sql.ErrNoRows) {
+			return exErr
+		}
 		copyBytes, err := estimateCopyBytes(ctx, tx, p.node, p.key, p.gen)
 		if err != nil {
 			return err

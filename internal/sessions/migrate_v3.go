@@ -330,10 +330,30 @@ func (s *Store) migrateV3() error {
 				btx.Rollback()
 				return fmt.Errorf("migrate copy %s/%s: %w", c.node, c.key, err)
 			}
+			fidelity := copyFidelityWire
+			if c.complete == 1 {
+				if msgCount == 0 {
+					fidelity = copyFidelityArchive
+				} else {
+					var zeroToolCalls bool
+					_ = btx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE node = ? AND key = ? AND deleted = 0 AND tool_calls = 0)`,
+						c.node, c.key).Scan(&zeroToolCalls)
+					if zeroToolCalls {
+						fidelity = copyFidelityArchive
+					} else if c.format >= 1 {
+						var hasCall bool
+						_ = btx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM chunk_index WHERE node = ? AND key = ? AND gen = ? AND (flags & ?) <> 0)`,
+							c.node, c.key, c.gen, flagHasCalls|flagHasCallsDropped).Scan(&hasCall)
+						if !hasCall {
+							fidelity = copyFidelityArchive
+						}
+					}
+				}
+			}
 			if _, err := btx.ExecContext(ctx, `
-				INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				c.node, c.key, c.gen, c.rev, c.complete, c.fetchedAt, c.format, lastID, msgCount, prefixHash); err != nil {
+				INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash, fidelity)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				c.node, c.key, c.gen, c.rev, c.complete, c.fetchedAt, c.format, lastID, msgCount, prefixHash, fidelity); err != nil {
 				btx.Rollback()
 				return err
 			}

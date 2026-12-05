@@ -616,19 +616,30 @@ func (x *Index) AroundStart(ctx context.Context, key string, id int64, before in
 		return 0, 0, false, err
 	}
 
-	var minID, maxID sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MIN(id), MAX(id) FROM messages WHERE session_key = ?`, key).Scan(&minID, &maxID); err != nil {
-		return 0, 0, false, err
-	}
-	if !minID.Valid || !maxID.Valid {
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM messages
+		WHERE session_key = ?
+		ORDER BY id ASC
+		LIMIT 1`, key).Scan(&firstID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, false, nil
 	}
-	firstID = minID.Int64
+	if err != nil {
+		return 0, 0, false, err
+	}
 	if id <= firstID {
 		return firstID, 0, true, nil
 	}
+	var maxID int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT id FROM messages
+		WHERE session_key = ?
+		ORDER BY id DESC
+		LIMIT 1`, key).Scan(&maxID); err != nil {
+		return 0, 0, false, err
+	}
 	offset := max(before, 0)
-	if id > maxID.Int64 && offset == 0 {
+	if id > maxID && offset == 0 {
 		offset = 1
 	}
 	err = tx.QueryRowContext(ctx, `

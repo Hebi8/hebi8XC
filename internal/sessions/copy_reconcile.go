@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
 func msgHasStructure(m Message) bool {
@@ -81,9 +82,13 @@ func mergeDegradedMessage(oldMsg, newMsg Message, oldCopyLevel, newCopyLevel int
 	}
 
 	out := newMsg
-	if out.Text == "" && oldMsg.Text != "" {
-		out.Text = oldMsg.Text
-		out.Truncated = oldMsg.Truncated
+	if oldMsg.Text != "" {
+		if out.Text == "" ||
+			(len(oldMsg.Text) > len(out.Text) && strings.HasPrefix(oldMsg.Text, out.Text)) ||
+			(out.Truncated && !oldMsg.Truncated && len(oldMsg.Text) >= len(out.Text)) {
+			out.Text = oldMsg.Text
+			out.Truncated = oldMsg.Truncated
+		}
 	}
 	if out.Sidechain == "" && oldMsg.Sidechain != "" {
 		out.Sidechain = oldMsg.Sidechain
@@ -190,6 +195,7 @@ func (r *copyChunkReader) next(ctx context.Context) (Message, bool, error) {
 
 type degradedReconcileResult struct {
 	gen        int64
+	complete   bool
 	format     int
 	level      *int
 	fidelity   int
@@ -201,9 +207,10 @@ type degradedReconcileResult struct {
 // maybeReconcileDegradedCopy protects an archive node's already-stored
 // structured copy against transient source-side structure degradation (such as
 // a stale Wake side table falling back to text-only, or a format-2 to format-1
-// rollback). It streams old and staged chunks with bounded memory:
+// rollback). It streams old and staged chunks with bounded memory and enforces
+// maxCopyBytes on the merged generation:
 //   - Aligned messages (same ID, Role, Time) retain their archived structured
-//     fields while taking the non-empty latest Text.
+//     fields and full text (when incoming text is a truncated prefix).
 //   - New tail messages without structure are kept and lower the resulting
 //     copy's Format/StructureLevel so recovery can still trigger an upgrade.
 //   - Incompatible renumbering (Role/Time conflict, vanished old structured
@@ -213,11 +220,12 @@ func (s *Service) maybeReconcileDegradedCopy(
 	ctx context.Context,
 	node, key, copyEpoch string,
 	have Cached, cached bool,
-	stagedGen int64,
+	stagedGen int64, stagedComplete bool,
 	newFormat int, newLevel *int, newFidelity int, prefixHash string,
 ) (degradedReconcileResult, error) {
 	passthru := degradedReconcileResult{
 		gen:        stagedGen,
+		complete:   stagedComplete,
 		format:     newFormat,
 		level:      newLevel,
 		fidelity:   newFidelity,
@@ -293,6 +301,9 @@ func (s *Service) maybeReconcileDegradedCopy(
 	preservedAny := false
 	missedOldStructured := false
 	mergedPrefixHash := ""
+	totalSize := 0
+	mergedCount := 0
+	mergedCutAtMax := false
 
 	var outBuf []encodedMessage
 	outBufBytes := 0
@@ -321,14 +332,12 @@ func (s *Service) maybeReconcileDegradedCopy(
 		var outMsg Message
 		var effLvl int
 		var preserved bool
+		var isNewDegraded bool
 		if oldOK && oldMsg.ID == newMsg.ID {
 			if oldMsg.Role != newMsg.Role || oldMsg.Time != newMsg.Time {
 				return degradedReconcileResult{rejected: true}, nil
 			}
 			outMsg, effLvl, preserved = mergeDegradedMessage(oldMsg, newMsg, oldCopyLevel, newCopyLevel)
-			if preserved {
-				preservedAny = true
-			}
 			oldMsg, oldOK, err = oldReader.next(ctx)
 			if err != nil {
 				return degradedReconcileResult{}, err
@@ -337,10 +346,30 @@ func (s *Service) maybeReconcileDegradedCopy(
 			outMsg = newMsg
 			effLvl = inferMessageLevel(newMsg, newCopyLevel)
 			if effLvl < oldCopyLevel {
-				anyNewDegraded = true
+				isNewDegraded = true
 			}
 		}
 
+		if preserved {
+			outMsg = clampArchiveMessage(outMsg)
+		}
+		em, err := encodeMessage(outMsg)
+		if err != nil {
+			return degradedReconcileResult{}, err
+		}
+		ms := em.size()
+		if totalSize+ms > maxCopyBytes {
+			mergedCutAtMax = true
+			break
+		}
+		totalSize += ms
+		mergedCount++
+		if preserved {
+			preservedAny = true
+		}
+		if isNewDegraded {
+			anyNewDegraded = true
+		}
 		if outMsg.Kind == "" {
 			mergedFormat = 0
 		}
@@ -352,15 +381,7 @@ func (s *Service) maybeReconcileDegradedCopy(
 				minNonUserLevel = min(minNonUserLevel, effLvl)
 			}
 		}
-		if preserved {
-			outMsg = clampArchiveMessage(outMsg)
-		}
-		em, err := encodeMessage(outMsg)
-		if err != nil {
-			return degradedReconcileResult{}, err
-		}
 		mergedPrefixHash = nextPrefixHashRaw(mergedPrefixHash, em.raw)
-		ms := em.size()
 		if len(outBuf) > 0 && (len(outBuf) >= targetChunkMessages || outBufBytes+ms > targetChunkRawBytes) {
 			if err := flush(); err != nil {
 				return degradedReconcileResult{}, err
@@ -375,13 +396,18 @@ func (s *Service) maybeReconcileDegradedCopy(
 		}
 	}
 
-	for oldOK {
-		if msgHasStructure(oldMsg) {
-			missedOldStructured = true
-		}
-		oldMsg, oldOK, err = oldReader.next(ctx)
-		if err != nil {
-			return degradedReconcileResult{}, err
+	if mergedCutAtMax && mergedCount == 0 {
+		return degradedReconcileResult{rejected: true}, nil
+	}
+	if !mergedCutAtMax {
+		for oldOK {
+			if msgHasStructure(oldMsg) {
+				missedOldStructured = true
+			}
+			oldMsg, oldOK, err = oldReader.next(ctx)
+			if err != nil {
+				return degradedReconcileResult{}, err
+			}
 		}
 	}
 	if missedOldStructured {
@@ -408,11 +434,13 @@ func (s *Service) maybeReconcileDegradedCopy(
 	if preservedAny && !anyNewDegraded && have.Fidelity > mergedFidelity {
 		mergedFidelity = have.Fidelity
 	}
+	mergedComplete := stagedComplete && !mergedCutAtMax
 
 	cleanupMerged = false
 	_ = s.Store.DropStagedCopy(context.WithoutCancel(ctx), node, key, stagedGen)
 	return degradedReconcileResult{
 		gen:        mergedGen,
+		complete:   mergedComplete,
 		format:     mergedFormat,
 		level:      mergedLevel,
 		fidelity:   mergedFidelity,

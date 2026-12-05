@@ -11,16 +11,33 @@ import (
 )
 
 type copySearchOpts struct {
-	archive  bool
-	goneOnly bool
+	archive      bool
+	goneOnly     bool
+	archivedSelf bool
 }
 
 func (s *Store) SearchCopies(ctx context.Context, node string, q SearchQuery) (LocalSearchResult, bool, error) {
-	return s.searchCopies(ctx, node, q, copySearchOpts{})
+	out, _, held, err := s.searchCopies(ctx, node, q, copySearchOpts{})
+	return out, held, err
 }
 
 func (s *Store) SearchArchive(ctx context.Context, node string, q SearchQuery, goneOnly bool) (LocalSearchResult, bool, error) {
+	out, _, held, err := s.searchCopies(ctx, node, q, copySearchOpts{archive: true, goneOnly: goneOnly})
+	return out, held, err
+}
+
+// SearchArchiveWithCoverage searches local archived copies of node in one
+// read-only SQLite snapshot and also returns the exact set of session keys
+// fully covered for query q (complete, up-to-date, epoch-matching, and
+// satisfying q's structure/file requirements without search-bound truncation).
+func (s *Store) SearchArchiveWithCoverage(ctx context.Context, node string, q SearchQuery, goneOnly bool) (LocalSearchResult, map[string]bool, bool, error) {
 	return s.searchCopies(ctx, node, q, copySearchOpts{archive: true, goneOnly: goneOnly})
+}
+
+// SearchArchivedSelf searches locally cached copies of this node's own
+// archived_self (expired >30-day gone) sessions in one read-only snapshot.
+func (s *Store) SearchArchivedSelf(ctx context.Context, self string, q SearchQuery, archive bool) (LocalSearchResult, map[string]bool, bool, error) {
+	return s.searchCopies(ctx, self, q, copySearchOpts{archive: archive, goneOnly: true, archivedSelf: true})
 }
 
 func chunkEffectiveSpan(minTS, maxTS, flags, updatedAt int64) (effMin, effMax int64) {
@@ -40,18 +57,20 @@ func hitEffectiveTime(h SearchHit) int64 {
 	return h.UpdatedAt
 }
 
-func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, opts copySearchOpts) (out LocalSearchResult, held bool, err error) {
+func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, opts copySearchOpts) (out LocalSearchResult, covered map[string]bool, held bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var through int64
 	defer func() {
 		if SearchInterrupted(ctx, err) {
+			covered = nil
 			out.Bound(through, !errors.Is(err, ErrSearchBound))
 			err = nil
 		}
 		if err != nil {
 			var code interface{ Code() int }
 			if errors.As(err, &code) && (code.Code()&255) == 5 {
+				covered = nil
 				held = true
 				out.Partial = true
 				out.Note = JoinNote(out.Note, "copy search waited for a writer; results are incomplete; retry after the copy finishes")
@@ -65,21 +84,32 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 	// connection. One read snapshot covers both coverage checks and results.
 	db, err := s.readDB()
 	if err != nil {
-		return out, false, err
+		return out, nil, false, err
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return out, false, err
+		return out, nil, false, err
 	}
 	defer tx.Rollback()
 
 	var contentCount int
 	switch {
+	case opts.archivedSelf:
+		err = tx.QueryRowContext(ctx, `
+			SELECT count(*) FROM content c
+			JOIN archived_self a ON a.node = c.node AND a.key = c.key
+			WHERE c.node = ?
+			  AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.node = a.node AND s.key = a.key AND s.deleted = 0)
+			  AND NOT EXISTS (SELECT 1 FROM session_state ss WHERE ss.node = a.node AND ss.key = a.key AND ss.purged = 1)`, node).Scan(&contentCount)
+		held = contentCount > 0
+		if err != nil || !held {
+			return out, nil, held, err
+		}
 	case !opts.archive:
 		err = tx.QueryRowContext(ctx, "SELECT count(*) FROM content WHERE node=?", node).Scan(&contentCount)
 		held = contentCount > 0
 		if err != nil || !held {
-			return out, held, err
+			return out, nil, held, err
 		}
 	case !opts.goneOnly:
 		var sessionCount int
@@ -89,7 +119,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			 WHERE s.node=? AND s.deleted=0 AND COALESCE(ss.purged,0)=0)`, node, node).Scan(&contentCount, &sessionCount)
 		held = contentCount > 0 || sessionCount > 0
 		if err != nil || !held {
-			return out, held, err
+			return out, nil, held, err
 		}
 	default:
 		var known int
@@ -101,96 +131,145 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			node, node, node, node).Scan(&contentCount, &known)
 		held = contentCount > 0 || known > 0
 		if err != nil || !held {
-			return out, held, err
+			return out, nil, held, err
 		}
 	}
 
-	where := []string{"s.node=?", "s.deleted=0", "COALESCE(ss.purged,0)=0"}
-	if opts.goneOnly {
-		where = append(where, "COALESCE(ss.gone,0)=1")
+	var where []string
+	if opts.archivedSelf {
+		where = []string{
+			"a.node=?",
+			"NOT EXISTS (SELECT 1 FROM sessions cur WHERE cur.node=a.node AND cur.key=a.key AND cur.deleted=0)",
+			"COALESCE(ss.purged,0)=0",
+		}
+	} else {
+		where = []string{"s.node=?", "s.deleted=0", "COALESCE(ss.purged,0)=0"}
+		if opts.goneOnly {
+			where = append(where, "COALESCE(ss.gone,0)=1")
+		}
+	}
+	alias := "s"
+	if opts.archivedSelf {
+		alias = "a"
 	}
 	args := []any{node}
 	if q.Agent != "" {
-		where = append(where, "s.agent=?")
+		where = append(where, alias+".agent=?")
 		args = append(args, q.Agent)
 	}
 	if q.Project != "" {
-		where = append(where, `(s.project LIKE ? ESCAPE '\' OR s.project_path LIKE ? ESCAPE '\')`)
+		where = append(where, `(`+alias+`.project LIKE ? ESCAPE '\' OR `+alias+`.project_path LIKE ? ESCAPE '\')`)
 		args = append(args, Like(q.Project), Like(q.Project))
 	}
 	scopeWhere := append([]string{}, where...)
 	scopeArgs := append([]any{}, args...)
 	if q.Since > 0 {
-		scopeWhere = append(scopeWhere, "s.updated_at>=?")
+		scopeWhere = append(scopeWhere, alias+".updated_at>=?")
 		scopeArgs = append(scopeArgs, q.Since)
 	}
 	if q.Until > 0 {
-		scopeWhere = append(scopeWhere, "s.created_at<=?")
+		scopeWhere = append(scopeWhere, alias+".created_at<=?")
 		scopeArgs = append(scopeArgs, q.Until)
 	}
 	if opts.archive {
 		var unmirrored int
 		var newest int64
-		err = tx.QueryRowContext(ctx, `
-			SELECT count(*), COALESCE(max(s.updated_at), 0)
-			FROM sessions s
-			LEFT JOIN content c ON c.node=s.node AND c.key=s.key
-			LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key
-			LEFT JOIN nodes n ON n.node=s.node
-			WHERE `+strings.Join(scopeWhere, " AND ")+`
-			  AND (
-			    c.node IS NULL
-			    OR (CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END > 0
-			        AND c.rev < CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END)
-			    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
-			        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
-			  )`, scopeArgs...).Scan(&unmirrored, &newest)
+		if opts.archivedSelf {
+			err = tx.QueryRowContext(ctx, `
+				SELECT count(*), COALESCE(max(a.updated_at), 0)
+				FROM archived_self a
+				LEFT JOIN content c ON c.node=a.node AND c.key=a.key
+				LEFT JOIN session_state ss ON ss.node=a.node AND ss.key=a.key
+				WHERE `+strings.Join(scopeWhere, " AND ")+`
+				  AND (
+				    c.node IS NULL
+				    OR (CASE WHEN a.live_rev > 0 THEN a.live_rev ELSE a.rev END > 0
+				        AND c.rev < CASE WHEN a.live_rev > 0 THEN a.live_rev ELSE a.rev END)
+				    OR (a.node_epoch <> '' AND COALESCE(ss.copy_epoch, '') <> a.node_epoch)
+				  )`, scopeArgs...).Scan(&unmirrored, &newest)
+		} else {
+			err = tx.QueryRowContext(ctx, `
+				SELECT count(*), COALESCE(max(s.updated_at), 0)
+				FROM sessions s
+				LEFT JOIN content c ON c.node=s.node AND c.key=s.key
+				LEFT JOIN session_state ss ON ss.node=s.node AND ss.key=s.key
+				LEFT JOIN nodes n ON n.node=s.node
+				WHERE `+strings.Join(scopeWhere, " AND ")+`
+				  AND (
+				    c.node IS NULL
+				    OR (CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END > 0
+				        AND c.rev < CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END)
+				    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
+				        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
+				  )`, scopeArgs...).Scan(&unmirrored, &newest)
+		}
 		if err != nil {
-			return out, held, err
+			return out, nil, held, err
 		}
 		if unmirrored > 0 {
 			out.Missing(unmirrored, newest, "unmirrored copies", false)
 		}
 		if contentCount == 0 {
-			return out, held, nil
+			return out, nil, held, nil
 		}
 	}
 
 	type sessCopy struct {
-		sess     Session
-		gen      int64
-		rev      int64
-		complete bool
-		level    int // 0 when unknown/absent or text-only
+		sess        Session
+		gen         int64
+		rev         int64
+		expectedRev int64
+		nodeEpoch   string
+		copyEpoch   string
+		complete    bool
+		level       int // 0 when unknown/absent or text-only
 	}
 	sessMap := make(map[string]*sessCopy)
-	srows, err := tx.QueryContext(ctx, `
-		SELECT s.key, s.agent, s.title, s.project, s.project_path, s.created_at, s.updated_at,
-		       c.gen, c.rev, c.complete, COALESCE(cs.level, 0)
-		FROM content c
-		JOIN sessions s ON s.node = c.node AND s.key = c.key
-		LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
-		LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
-		WHERE `+strings.Join(where, " AND "), args...)
+	var srows *sql.Rows
+	if opts.archivedSelf {
+		srows, err = tx.QueryContext(ctx, `
+			SELECT a.key, a.agent, a.title, a.project, a.project_path, a.created_at, a.updated_at,
+			       c.gen, c.rev, c.complete, COALESCE(cs.level, 0),
+			       CASE WHEN a.live_rev > 0 THEN a.live_rev ELSE a.rev END,
+			       a.node_epoch, COALESCE(ss.copy_epoch, '')
+			FROM content c
+			JOIN archived_self a ON a.node = c.node AND a.key = c.key
+			LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
+			LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
+			WHERE `+strings.Join(where, " AND "), args...)
+	} else {
+		srows, err = tx.QueryContext(ctx, `
+			SELECT s.key, s.agent, s.title, s.project, s.project_path, s.created_at, s.updated_at,
+			       c.gen, c.rev, c.complete, COALESCE(cs.level, 0),
+			       CASE WHEN COALESCE(ss.gone, 0) = 0 THEN MAX(s.rev, COALESCE(ss.live_rev, 0)) ELSE COALESCE(ss.live_rev, 0) END,
+			       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')), COALESCE(ss.copy_epoch, '')
+			FROM content c
+			JOIN sessions s ON s.node = c.node AND s.key = c.key
+			LEFT JOIN session_state ss ON ss.node = c.node AND ss.key = c.key
+			LEFT JOIN nodes n ON n.node = s.node
+			LEFT JOIN copy_structure cs ON cs.node = c.node AND cs.key = c.key AND cs.gen = c.gen AND cs.rev = c.rev
+			WHERE `+strings.Join(where, " AND "), args...)
+	}
 	if err != nil {
-		return out, held, err
+		return out, nil, held, err
 	}
 	for srows.Next() {
 		sc := &sessCopy{}
 		if err := srows.Scan(&sc.sess.Key, &sc.sess.Agent, &sc.sess.Title, &sc.sess.Project, &sc.sess.ProjectPath,
-			&sc.sess.CreatedAt, &sc.sess.UpdatedAt, &sc.gen, &sc.rev, &sc.complete, &sc.level); err != nil {
+			&sc.sess.CreatedAt, &sc.sess.UpdatedAt, &sc.gen, &sc.rev, &sc.complete, &sc.level,
+			&sc.expectedRev, &sc.nodeEpoch, &sc.copyEpoch); err != nil {
 			srows.Close()
-			return out, held, err
+			return out, nil, held, err
 		}
 		sessMap[sc.sess.Key] = sc
 	}
 	if err := srows.Err(); err != nil {
 		srows.Close()
-		return out, held, err
+		return out, nil, held, err
 	}
 	srows.Close()
 	if len(sessMap) == 0 {
-		return out, held, nil
+		return out, nil, held, nil
 	}
 
 	// Pass 1: Coverage checks (incomplete copies and missing structure/files).
@@ -245,14 +324,14 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 				FROM chunk_index WHERE node = ?`, node)
 		}
 		if err != nil {
-			return out, held, err
+			return out, nil, held, err
 		}
 		for crows.Next() {
 			var chunkID, gen, minTS, maxTS, flags int64
 			var key string
 			if err := crows.Scan(&chunkID, &key, &gen, &minTS, &maxTS, &flags); err != nil {
 				crows.Close()
-				return out, held, err
+				return out, nil, held, err
 			}
 			sc, ok := sessMap[key]
 			if !ok || sc.gen != gen {
@@ -301,13 +380,13 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		}
 		if err := crows.Err(); err != nil {
 			crows.Close()
-			return out, held, err
+			return out, nil, held, err
 		}
 		crows.Close()
 
 		for _, b := range boundaries {
 			if ctx.Err() != nil {
-				return out, held, ctx.Err()
+				return out, nil, held, ctx.Err()
 			}
 			needInc := b.checkIncomplete
 			if needInc {
@@ -325,7 +404,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			sc := sessMap[b.key]
 			msgs, err := loadChunk(b.chunkID)
 			if err != nil {
-				return out, held, err
+				return out, nil, held, err
 			}
 			for _, m := range msgs {
 				if !q.TimeMatch(m, sc.sess) {
@@ -363,6 +442,33 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		out.Missing(len(incompleteMap), newest, MissingReason(q, true), !opts.archive)
 	}
 
+	// Build query-aware coverage set from this exact read snapshot: only keys
+	// whose local copy is complete, up-to-date, epoch-matching, and satisfies
+	// q's structure/file requirements are treated as covered when merging with
+	// a sibling archive.
+	covered = make(map[string]bool, len(sessMap))
+	for key, sc := range sessMap {
+		if !sc.complete {
+			continue
+		}
+		if sc.expectedRev > 0 && sc.rev < sc.expectedRev {
+			continue
+		}
+		if sc.nodeEpoch != "" && sc.copyEpoch != sc.nodeEpoch {
+			continue
+		}
+		if _, inc := incompleteMap[key]; inc {
+			continue
+		}
+		if _, sm := structMissingMap[key]; sm {
+			continue
+		}
+		if q.FileFilter() && sc.level < 2 {
+			continue
+		}
+		covered[key] = true
+	}
+
 	// Pass 2: Narrow candidate chunks via search_files (when file/op filtered).
 	var fileChunks map[int64]struct{}
 	if q.FileFilter() {
@@ -385,7 +491,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		}
 		frows, err := tx.QueryContext(ctx, `SELECT chunk_id, norm_path FROM search_files WHERE `+strings.Join(fWhere, " AND "), fArgs...)
 		if err != nil {
-			return out, held, err
+			return out, nil, held, err
 		}
 		fileChunks = make(map[int64]struct{})
 		for frows.Next() {
@@ -393,7 +499,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			var normPath string
 			if err := frows.Scan(&chunkID, &normPath); err != nil {
 				frows.Close()
-				return out, held, err
+				return out, nil, held, err
 			}
 			if q.File == "" || FileMatch(normPath, q.File) {
 				fileChunks[chunkID] = struct{}{}
@@ -401,11 +507,11 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		}
 		if err := frows.Err(); err != nil {
 			frows.Close()
-			return out, held, err
+			return out, nil, held, err
 		}
 		frows.Close()
 		if len(fileChunks) == 0 {
-			return out, held, nil
+			return out, covered, held, nil
 		}
 	}
 
@@ -463,7 +569,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 
 	crows, err := tx.QueryContext(ctx, cQuery, cArgs...)
 	if err != nil {
-		return out, held, err
+		return out, nil, held, err
 	}
 	var cands []candChunk
 	for crows.Next() {
@@ -471,7 +577,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 		var key string
 		if err := crows.Scan(&chunkID, &key, &gen, &firstID, &minTS, &maxTS, &flags); err != nil {
 			crows.Close()
-			return out, held, err
+			return out, nil, held, err
 		}
 		sc, ok := sessMap[key]
 		if !ok || sc.gen != gen {
@@ -497,12 +603,12 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 	}
 	if err := crows.Err(); err != nil {
 		crows.Close()
-		return out, held, err
+		return out, nil, held, err
 	}
 	crows.Close()
 
 	if len(cands) == 0 {
-		return out, held, nil
+		return out, covered, held, nil
 	}
 
 	// Pass 4: Decompress candidate chunks and verify exact matches.
@@ -539,14 +645,14 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 					if g.Hits > 0 {
 						out.Sessions = append(out.Sessions, g)
 					}
-					return out, held, ctx.Err()
+					return out, nil, held, ctx.Err()
 				}
 				msgs, err := loadChunk(cands[i].chunkID)
 				if err != nil {
 					if g.Hits > 0 && SearchInterrupted(ctx, err) {
 						out.Sessions = append(out.Sessions, g)
 					}
-					return out, held, err
+					return out, nil, held, err
 				}
 				for _, m := range msgs {
 					if q.NeedsStructure() && m.Kind == "" {
@@ -587,11 +693,12 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 				matchedGroups++
 			}
 			if bounded {
+				covered = nil
 				out.Bound(through, false)
 				break
 			}
 		}
-		return out, held, nil
+		return out, covered, held, nil
 	}
 
 	// Flat hits: visit chunks in descending effective upper-bound timestamp
@@ -615,12 +722,12 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			}
 		}
 		if ctx.Err() != nil {
-			return out, held, ctx.Err()
+			return out, nil, held, ctx.Err()
 		}
 		sc := sessMap[c.key]
 		msgs, err := loadChunk(c.chunkID)
 		if err != nil {
-			return out, held, err
+			return out, nil, held, err
 		}
 		for i := len(msgs) - 1; i >= 0; i-- {
 			m := msgs[i]
@@ -635,7 +742,7 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			}
 			if examined >= SearchCandidates {
 				out.Bound(through, false)
-				return out, held, nil
+				return out, nil, held, nil
 			}
 			examined++
 			hits := MatchMessage(q, sc.sess, m)
@@ -653,5 +760,5 @@ func (s *Store) searchCopies(ctx context.Context, node string, q SearchQuery, op
 			out.Hits = out.Hits[:q.Limit+1]
 		}
 	}
-	return out, held, nil
+	return out, covered, held, nil
 }
