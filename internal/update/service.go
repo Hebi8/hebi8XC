@@ -141,7 +141,7 @@ func (u *Updater) maybeRestartService(ctx context.Context, execPath, oldExecPath
 	case "darwin":
 		handled, err = u.restartDarwinService(ctx, execPath, res)
 	case "windows":
-		handled, err = u.restartWindowsService(ctx, execPath, oldExecPath, running, res)
+		handled, err = u.restartWindowsService(ctx, execPath, oldExecPath, res)
 	}
 	if err != nil {
 		return err
@@ -225,7 +225,7 @@ func (u *Updater) restartDarwinService(ctx context.Context, execPath string, res
 	return true, nil
 }
 
-func (u *Updater) restartWindowsService(ctx context.Context, execPath, oldExecPath string, nodeRunning bool, res *Result) (bool, error) {
+func (u *Updater) restartWindowsService(ctx context.Context, execPath, oldExecPath string, res *Result) (bool, error) {
 	inspectScript := fmt.Sprintf(
 		"$t = Get-ScheduledTask -TaskName '%s' -ErrorAction Stop; "+
 			"Write-Output ('State=' + $t.State); "+
@@ -245,7 +245,7 @@ func (u *Updater) restartWindowsService(ctx context.Context, execPath, oldExecPa
 		return false, nil
 	}
 
-	mentionsExec, otherPath := inspectWindowsActions(actions, execPath)
+	mentionsExec, otherPath := inspectWindowsActionsWithEnv(actions, execPath, u.lookupEnv)
 	if !mentionsExec && otherPath != "" {
 		res.ServiceAction = "skipped"
 		res.ServiceName = windowsTaskName
@@ -253,7 +253,7 @@ func (u *Updater) restartWindowsService(ctx context.Context, execPath, oldExecPa
 			fmt.Sprintf("scheduled task %q runs %s, not %s; skipping restart", windowsTaskName, otherPath, execPath))
 		return true, nil
 	}
-	if !mentionsExec && !nodeRunning && len(actions) > 0 {
+	if len(actions) > 0 && !mentionsExec {
 		return false, nil
 	}
 
@@ -307,8 +307,13 @@ func buildWindowsRestartScript(taskName, execPath, oldExecPath string, selfPID i
 }
 
 func inspectWindowsActions(actions []string, execPath string) (mentionsExec bool, otherPath string) {
+	return inspectWindowsActionsWithEnv(actions, execPath, nil)
+}
+
+func inspectWindowsActionsWithEnv(actions []string, execPath string, lookup func(string) (string, bool)) (mentionsExec bool, otherPath string) {
 	normExec := normalizeWindowsPath(execPath)
-	for _, a := range actions {
+	for _, raw := range actions {
+		a := expandWindowsEnv(raw, lookup)
 		if windowsActionMentionsPath(a, normExec) {
 			return true, ""
 		}
@@ -319,6 +324,61 @@ func inspectWindowsActions(actions []string, execPath string) (mentionsExec bool
 		}
 	}
 	return false, otherPath
+}
+
+var knownWindowsEnvVars = map[string]bool{
+	"USERPROFILE":       true,
+	"LOCALAPPDATA":      true,
+	"APPDATA":           true,
+	"PROGRAMFILES":      true,
+	"PROGRAMFILES(X86)": true,
+	"PROGRAMDATA":       true,
+	"SYSTEMDRIVE":       true,
+	"SYSTEMROOT":        true,
+	"WINDIR":            true,
+	"HOMEDRIVE":         true,
+	"HOMEPATH":          true,
+}
+
+func expandWindowsEnv(s string, lookup func(string) (string, bool)) string {
+	if lookup == nil || !strings.Contains(s, "%") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] != '%' {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(s[i+1:], '%')
+		if end <= 0 {
+			out.WriteByte(s[i])
+			i++
+			continue
+		}
+		name := s[i+1 : i+1+end]
+		upper := strings.ToUpper(name)
+		if knownWindowsEnvVars[upper] {
+			val, ok := lookup(name)
+			if (!ok || val == "") && upper != name {
+				val, ok = lookup(upper)
+			}
+			if ok && val != "" {
+				nextIdx := i + 1 + end + 1
+				if nextIdx < len(s) && (s[nextIdx] == '\\' || s[nextIdx] == '/') {
+					val = strings.TrimRight(val, `\/`)
+				}
+				out.WriteString(val)
+				i = nextIdx
+				continue
+			}
+		}
+		out.WriteString(s[i : i+1+end+1])
+		i += end + 2
+	}
+	return out.String()
 }
 
 func normalizeWindowsPath(p string) string {

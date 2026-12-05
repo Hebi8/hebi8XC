@@ -1857,3 +1857,113 @@ func TestInspectWindowsActionsAndSymlinkAndUnsignedDarwin(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsScheduledTaskEnvExpansionAndNoBlindRestart(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	zipBytes := makeZip(t, []zipEntry{{name: "h8c.exe", body: []byte("MZ-new-h8c-v0.2.0")}})
+	srv.addRelease("v0.2.0", "windows", "amd64", zipBytes, nil, false, false)
+
+	t.Run("unresolved env var action with running node does not auto-restart task", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.LookupEnv = func(string) (string, bool) { return "", false }
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "State=Running\nAction=conhost.exe --headless cmd.exe /d /c \"\"%USERPROFILE%\\bin\\h8c.exe\" up\"\n", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if res.ServiceAction != "manual" || len(*cmds) != 1 || len(res.Notes) == 0 {
+			t.Fatalf("expected manual fallback without restarting unverified task; res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("expanded env var matching different binary skips restart with warning", func(t *testing.T) {
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c.exe", "MZ-old")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.LookupEnv = func(k string) (string, bool) {
+			if strings.EqualFold(k, "USERPROFILE") {
+				return `C:\Users\alice`, true
+			}
+			return "", false
+		}
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			return "State=Running\nAction=conhost.exe --headless cmd.exe /d /c \"\"%USERPROFILE%\\bin\\h8c.exe\" up\"\n", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if res.ServiceAction != "skipped" || res.ServiceName != windowsTaskName || len(*cmds) != 1 {
+			t.Fatalf("expected skipped restart for mismatched expanded env path; res=%+v cmds=%v", res, *cmds)
+		}
+		if len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], `C:\Users\alice\bin\h8c.exe`) {
+			t.Fatalf("expected warning with expanded path, got %v", res.Warnings)
+		}
+	})
+
+	t.Run("expanded env var matching current binary restarts task", func(t *testing.T) {
+		dir := t.TempDir()
+		binDir := filepath.Join(dir, "bin")
+		if err := os.MkdirAll(binDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		execPath := writeFakeBinary(t, binDir, "h8c.exe", "MZ-old")
+		u, cmds := newTestUpdater(t, srv, "windows", "amd64", "v0.1.0", "", execPath)
+		u.CheckRunning = func(context.Context) (bool, error) { return true, nil }
+		u.LookupEnv = func(k string) (string, bool) {
+			if strings.EqualFold(k, "LOCALAPPDATA") {
+				return dir, true
+			}
+			return "", false
+		}
+		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if len(args) > 0 && strings.Contains(args[len(args)-1], "Get-ScheduledTask") {
+				return "State=Running\nAction=conhost.exe --headless cmd.exe /d /c \"\"%LocalAppData%\\bin\\h8c.exe\" up\"\n", "", nil
+			}
+			return "", "", nil
+		}
+
+		res, err := u.Run(context.Background(), Options{})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if res.ServiceAction != "restarted" || res.ServiceName != windowsTaskName || len(*cmds) != 2 {
+			t.Fatalf("expected restarted task for matching expanded env path; res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("inspectWindowsActionsWithEnv expands common Windows env vars and strips trailing slash", func(t *testing.T) {
+		env := map[string]string{
+			"USERPROFILE":  `C:\Users\alice\`,
+			"APPDATA":      `C:\Users\alice\AppData\Roaming`,
+			"PROGRAMFILES": `C:\Program Files`,
+		}
+		lookup := func(k string) (string, bool) {
+			v, ok := env[strings.ToUpper(k)]
+			return v, ok
+		}
+		if ok, other := inspectWindowsActionsWithEnv(
+			[]string{`conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`},
+			`C:\Users\alice\bin\h8c.exe`, lookup,
+		); !ok || other != "" {
+			t.Fatalf("trailing-slash USERPROFILE match failed: ok=%v other=%q", ok, other)
+		}
+		if ok, other := inspectWindowsActionsWithEnv(
+			[]string{`conhost.exe --headless cmd.exe /d /c ""%ProgramFiles%\hebi8xc\h8c.exe" up"`},
+			`C:\Users\alice\bin\h8c.exe`, lookup,
+		); ok || other != `C:\Program Files\hebi8xc\h8c.exe` {
+			t.Fatalf("ProgramFiles mismatch = ok=%v other=%q", ok, other)
+		}
+	})
+}

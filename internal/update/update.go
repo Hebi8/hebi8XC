@@ -72,6 +72,7 @@ type Updater struct {
 	Remove       func(path string) error
 	EvalSymlinks func(path string) (string, error)
 	SyncDir      func(dir string) error
+	LookupEnv    func(key string) (string, bool)
 
 	MaxChecksumsBytes int64
 	MaxArchiveBytes   int64
@@ -93,6 +94,13 @@ func (u *Updater) goos() string {
 		return u.GOOS
 	}
 	return runtime.GOOS
+}
+
+func (u *Updater) lookupEnv(key string) (string, bool) {
+	if u.LookupEnv != nil {
+		return u.LookupEnv(key)
+	}
+	return os.LookupEnv(key)
 }
 
 func (u *Updater) goarch() string {
