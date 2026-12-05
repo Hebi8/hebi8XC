@@ -1889,3 +1889,65 @@ func TestMigrateArchiveAdditiveColumnsFromEarlierStage1(t *testing.T) {
 		t.Fatalf("meta versions = schema:%q archive:%q", schemaVer, archVer)
 	}
 }
+
+func TestDualArchiveSameEpochLaggingLiveDoesNotReviveGone(t *testing.T) {
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	archA := net.machine("a1", "archive-a")
+	archA.Archive = true
+	archA.Self.Archive = true
+	archB := net.machine("a2", "archive-b")
+	archB.Archive = true
+	archB.Self.Archive = true
+	laptopAB := net.machine("l1", "laptop-ab")
+	laptopBA := net.machine("l2", "laptop-ba")
+
+	desk.src.put("claude:s1", "Session 1", 1000, "hello")
+	desk.SyncLocal(ctx)
+	archA.Round(ctx)
+	archB.Round(ctx)
+
+	// Desk removes claude:s1 (rev 2); only archA syncs and converts it to gone=1, rev=2.
+	// archB lags at live rev=1, gone=0 in the same origin epoch.
+	desk.src.remove("claude:s1")
+	desk.SyncLocal(ctx)
+	archA.Round(ctx)
+
+	peerA := Peer{ID: "a1", Name: "archive-a", Online: true, Addr: "a1", Protocol: 1, Archive: true}
+	peerB := Peer{ID: "a2", Name: "archive-b", Online: true, Addr: "a2", Protocol: 1, Archive: true}
+
+	// Arrival order 1: archA (gone rev=2) then archB (lagging live rev=1).
+	if err := laptopAB.PullArchive(ctx, peerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := laptopAB.PullArchive(ctx, peerB); err != nil {
+		t.Fatal(err)
+	}
+	// Arrival order 2: archB (lagging live rev=1) then archA (gone rev=2).
+	if err := laptopBA.PullArchive(ctx, peerB); err != nil {
+		t.Fatal(err)
+	}
+	if err := laptopBA.PullArchive(ctx, peerA); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, lp := range map[string]*machine{"A->B": laptopAB, "B->A": laptopBA} {
+		m, ok, err := lp.Store.lookupMeta(ctx, "d1", "claude:s1")
+		if err != nil || !ok || !m.Gone || m.Rev != 2 || m.LiveRev != 1 {
+			t.Fatalf("%s: lookupMeta = rev=%d liveRev=%d gone=%v ok=%v err=%v, want rev=2 liveRev=1 gone=true",
+				name, m.Rev, m.LiveRev, m.Gone, ok, err)
+		}
+	}
+
+	// A genuine recreation at higher rev=3 must still legally transition back to gone=false.
+	desk.src.put("claude:s1", "Session 1 Recreated", 3000, "hello again")
+	desk.SyncLocal(ctx)
+	archB.Round(ctx)
+	if err := laptopAB.PullArchive(ctx, peerB); err != nil {
+		t.Fatal(err)
+	}
+	m, ok, err := laptopAB.Store.lookupMeta(ctx, "d1", "claude:s1")
+	if err != nil || !ok || m.Gone || m.Rev != 3 || m.Session.Title != "Session 1 Recreated" {
+		t.Fatalf("recreated at higher rev: meta=%+v ok=%v err=%v", m, ok, err)
+	}
+}

@@ -669,12 +669,12 @@ func (s *Store) ApplyArchive(ctx context.Context, self, archiveNode, epoch strin
 
 		// Non-gone session relayed from archive (e.g. for an offline peer).
 		// Never let a different-epoch archive entry overwrite or inject into a
-		// directly observed feed, and never overwrite a newer live session in
-		// the same epoch.
+		// directly observed feed, and never overwrite a newer or equal revision
+		// in the same epoch (including a gone tombstone at a higher rev).
 		if !epochMatchesDirect {
 			continue
 		}
-		if haveRow && !haveDeleted && !isGone && sameEpoch && haveRev >= c.Rev {
+		if haveRow && !haveDeleted && sameEpoch && haveRev >= c.Rev {
 			continue
 		}
 		if err := upsert(ctx, tx, c.Node, c.Session, c.Rev, ""); err != nil {
