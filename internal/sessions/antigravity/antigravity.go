@@ -26,9 +26,11 @@ import (
 const Agent = "antigravity-acp"
 
 type Index struct {
-	dir   string
-	mu    sync.Mutex
-	cache map[string]sessions.Session
+	dir        string
+	mu         sync.Mutex
+	cache      map[string]sessions.Session
+	listed     bool
+	unreadable map[string]bool
 
 	tMu              sync.Mutex
 	tCache           []transcriptCacheEntry
@@ -119,13 +121,18 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 	defer x.mu.Unlock()
 	files, err := os.ReadDir(x.dir)
 	if errors.Is(err, os.ErrNotExist) {
+		x.listed = false
+		x.unreadable = nil
 		return nil, fmt.Errorf("%w: no Antigravity ACP directory", sessions.ErrNoIndex)
 	}
 	if err != nil {
+		x.listed = false
+		x.unreadable = nil
 		return nil, err
 	}
 	var out []sessions.Session
 	next := make(map[string]sessions.Session)
+	var unreadable map[string]bool
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -134,8 +141,9 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 			continue
 		}
 		name := file.Name()
+		path := filepath.Join(x.dir, name)
 		s, cached := x.cache[name]
-		stamp, err := fileStamp(filepath.Join(x.dir, name))
+		stamp, err := fileStamp(path)
 		if err == nil && (!cached || s.Stamp != stamp) {
 			var fresh sessions.Session
 			fresh, err = x.session(ctx, name)
@@ -149,13 +157,33 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 		if err == nil || cached {
 			next[name] = s
 			out = append(out, s)
+		} else if _, stErr := os.Stat(path); !errors.Is(stErr, os.ErrNotExist) {
+			if unreadable == nil {
+				unreadable = make(map[string]bool)
+			}
+			unreadable[Agent+":"+strings.TrimSuffix(name, ".db")] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	x.cache = next
+	x.unreadable = unreadable
+	x.listed = true
 	return out, nil
+}
+
+// CoversKey reports whether the latest Sessions call authoritatively observed
+// key's on-disk file (either read it cleanly or saw that it no longer exists).
+// A .db file that remains on disk but failed to open or parse without a cached
+// copy is excluded so previously published rows are not marked deleted.
+func (x *Index) CoversKey(key string) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if !strings.HasPrefix(key, Agent+":") || !x.listed {
+		return false
+	}
+	return !x.unreadable[key]
 }
 
 func fileStamp(path string) (string, error) {

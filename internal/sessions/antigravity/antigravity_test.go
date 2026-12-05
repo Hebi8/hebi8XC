@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -367,5 +369,80 @@ func TestEmptySessionUsesDatabaseMtime(t *testing.T) {
 	list, e := Open(dir).Sessions(ctx)
 	if e != nil || len(list) != 1 || list[0].Messages != 0 || list[0].CreatedAt != stamp.UnixMilli() || list[0].UpdatedAt != stamp.UnixMilli() {
 		t.Fatal(list, e)
+	}
+}
+
+func TestUnreadableACPFileOnColdStartDoesNotDeletePublishedSession(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	clock := func() time.Time { return time.Unix(1700000000, 0) }
+
+	good := acptest.New(t, dir, "keep")
+	good.Put(0, "user", "Published ACP session", "", "", 1700000000000)
+
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := sessions.OpenStore(dbPath, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &sessions.Service{
+		Self:   sessions.Peer{ID: "d1", Name: "desk"},
+		Store:  store,
+		Source: &sessions.Combined{ACP: Open(dir)},
+		Now:    clock,
+		Log:    discard,
+	}
+	if err := svc.RefreshLocal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := store.Lookup(ctx, "d1", "antigravity-acp:keep"); err != nil || !ok {
+		t.Fatalf("initial publish failed: ok=%v err=%v", ok, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt a step payload so the file remains on disk but cannot be parsed on cold start.
+	good.Exec("UPDATE steps SET step_payload = X'ff' WHERE idx = 0")
+	if err := good.SQL.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store2, err := sessions.OpenStore(dbPath, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+	acpCold := Open(dir)
+	comb := &sessions.Combined{ACP: acpCold}
+	svc2 := &sessions.Service{
+		Self:   sessions.Peer{ID: "d1", Name: "desk"},
+		Store:  store2,
+		Source: comb,
+		Now:    clock,
+		Log:    discard,
+	}
+	if err := svc2.RefreshLocal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if comb.CoversKey("antigravity-acp:keep") {
+		t.Fatalf("Combined.CoversKey must be false for unreadable on-disk ACP file")
+	}
+	if _, _, ok, err := store2.Lookup(ctx, "d1", "antigravity-acp:keep"); err != nil || !ok {
+		t.Fatalf("published ACP session was deleted on cold-start parse error: ok=%v err=%v", ok, err)
+	}
+
+	// Once the .db file is genuinely removed from disk, deletion must publish.
+	if err := os.Remove(filepath.Join(dir, "keep.db")); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc2.RefreshLocal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !comb.CoversKey("antigravity-acp:keep") {
+		t.Fatalf("CoversKey must be true once file is removed from disk")
+	}
+	if _, _, ok, err := store2.Lookup(ctx, "d1", "antigravity-acp:keep"); err != nil || ok {
+		t.Fatalf("removed ACP session was not deleted: ok=%v err=%v", ok, err)
 	}
 }

@@ -84,14 +84,23 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 }
 
 // CoversKey reports whether the latest Sessions call successfully enumerated
-// the source that owns key's namespace.
+// the source that owns key's namespace and authoritatively observed key.
 func (c *Combined) CoversKey(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	idx := 0
+	src := c.Wake
 	if strings.HasPrefix(key, "antigravity-acp:") {
-		return c.covered[1]
+		idx = 1
+		src = c.ACP
 	}
-	return c.covered[0]
+	if !c.covered[idx] {
+		return false
+	}
+	if sc, ok := src.(interface{ CoversKey(string) bool }); ok {
+		return sc.CoversKey(key)
+	}
+	return true
 }
 
 // Stale returns the errors of the sources whose last successful list the latest Sessions kept, or nil.
