@@ -834,6 +834,61 @@ func TestUnreachableSiblingSkippedOncePerRound(t *testing.T) {
 	}
 }
 
+// An HTTP 5xx error on the newest (head) backfill candidate from a reachable
+// sibling archive must back off only that key rather than skipping the sibling
+// for the whole round and starving healthy older sessions behind it.
+func TestSiblingHTTP500OnHeadKeyDoesNotStarveLaterBackfill(t *testing.T) {
+	net := newNetwork(t)
+	origin := net.machine("o1", "origin")
+	archA := net.machine("a1", "archive-a")
+	archA.Archive = true
+	archA.Self.Archive = true
+	archB := net.machine("a2", "archive-b")
+	archB.Archive = true
+	archB.Self.Archive = true
+
+	// codex:head has higher updated_at so ArchiveBackfillCandidates orders it first.
+	origin.src.put("codex:older", "Older Healthy", 1000, "healthy older body")
+	origin.src.messages["codex:older"][0].Kind = "text"
+	origin.src.put("codex:head", "Failing Head", 2000, "failing head body")
+	origin.src.messages["codex:head"][0].Kind = "text"
+	origin.SyncLocal(ctx)
+	archB.Round(ctx)
+
+	if err := archA.Pull(ctx, Peer{ID: "o1", Name: "origin", Online: true, Addr: "o1", Protocol: 1}); err != nil {
+		t.Fatal(err)
+	}
+	origin.online = false
+
+	origFetch := archA.Fetch
+	headCalls := 0
+	archA.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
+		if p.ID == "a2" && strings.HasPrefix(path, "/v1/archive/messages") && strings.Contains(path, "codex%3Ahead") {
+			headCalls++
+			return &link.StatusError{Status: http.StatusInternalServerError}
+		}
+		return origFetch(ctx, p, path, out)
+	}
+
+	// Round 1: codex:head hits HTTP 500, but codex:older MUST still backfill cleanly.
+	archA.Round(ctx)
+	if headCalls != 1 {
+		t.Fatalf("headCalls = %d, want 1", headCalls)
+	}
+	if cpHead, ok, _ := archA.Store.Cached(ctx, "o1", "codex:head"); ok {
+		t.Fatalf("failing head key should not be cached: %+v", cpHead)
+	}
+	if cpOlder, ok, _ := archA.Store.Cached(ctx, "o1", "codex:older"); !ok || !cpOlder.Complete {
+		t.Fatalf("HTTP 500 on head key starved healthy older key backfill: cp=%+v ok=%v", cpOlder, ok)
+	}
+
+	// Round 2 (within per-key cooldown): codex:head is backed off -> 0 extra 500 calls.
+	archA.Round(ctx)
+	if headCalls != 1 {
+		t.Fatalf("headCalls on immediate next round = %d, want 1 (per-key backoff)", headCalls)
+	}
+}
+
 // Symmetric mirror promotes matching fidelity=0 copies via
 // ?archive=1&if_last_id=...&if_prefix_hash=... with zero chunk writes, skips
 // zero-call sessions, and throttles fidelity-only upgrades per round without

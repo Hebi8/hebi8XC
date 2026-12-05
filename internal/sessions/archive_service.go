@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Hebi8/hebi8XC/internal/link"
 )
 
 const (
@@ -273,11 +275,22 @@ func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfil
 		}
 		made, _, err := s.fetchCopyFromArchive(ctx, ap, cand.Node, cand.Key, cand.NodeEpoch, have, cached)
 		if err != nil {
-			if isPushUnsupported(err) || errors.Is(err, errArchiveNotNewer) || errors.Is(err, ErrFeedChanged) ||
-				errors.Is(err, errFidelityDowngrade) || errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errDegradedCopyRejected) {
+			var statusErr *link.StatusError
+			switch {
+			case isPushUnsupported(err) || errors.Is(err, errArchiveNotNewer) || errors.Is(err, ErrFeedChanged) ||
+				errors.Is(err, errFidelityDowngrade) || errors.Is(err, errIncompleteDowngrade) || errors.Is(err, errDegradedCopyRejected):
 				s.setSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev)
-			} else {
-				// Transport/connection/server error: skip this sibling for the
+			case errors.As(err, &statusErr):
+				// HTTP status error (e.g. 5xx on a head session): back off only
+				// this key so healthy sessions behind it on the same sibling are
+				// never starved.
+				s.setSiblingMissing(ap.ID, cand.Node, cand.Key, cand.NodeEpoch, cand.ExpectedRev)
+				s.say(slog.LevelWarn, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key,
+					fmt.Sprintf("backfill %s/%s from %s failed: %v", cand.Node, cand.Key, ap.Name, err))
+			case ctx.Err() != nil:
+				return
+			default:
+				// Connection/transport failure: skip this sibling for the
 				// remainder of this round instead of failing on every candidate.
 				failedSiblings[ap.ID] = true
 				s.say(slog.LevelWarn, "backfill "+ap.ID,
@@ -286,6 +299,7 @@ func (s *Service) backfillOne(ctx context.Context, siblings []Peer, cand backfil
 			continue
 		}
 		s.say(slog.LevelInfo, "backfill "+ap.ID, "")
+		s.say(slog.LevelInfo, "backfill "+ap.ID+" "+cand.Node+" "+cand.Key, "")
 		have, cached = made, true
 		if satisfied(have, cached) {
 			return
