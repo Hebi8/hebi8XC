@@ -1135,16 +1135,15 @@ func (s *Service) fetchCopy(ctx context.Context, p Peer, key string) (made Cache
 		allArchiveFidelity = true
 	}
 
-	var rev, after int64
+	var rev int64
 	format := 0
 	var level *int
-	size, complete := 0, false
-	prefixHash := ""
-pages:
+	complete := false
+	ing := newCopyIngester(clampFn, 0, 0, "")
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
 		path := "/v1/sessions/messages?key=" + url.QueryEscape(key) +
-			"&after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(MaxPage) + archiveSuffix
+			"&after=" + strconv.FormatInt(ing.lastID, 10) + "&limit=" + strconv.Itoa(MaxPage) + archiveSuffix
 		if err := s.Fetch(ctx, p, path, &pg); err != nil {
 			return Cached{}, err
 		}
@@ -1188,25 +1187,15 @@ pages:
 			}
 		}
 
-		keep := pg.Messages[:0]
-		for _, m := range pg.Messages {
-			if m.ID <= after {
-				return Cached{}, errors.New("the session does not go forward")
-			}
-			after = m.ID
-			m = clampFn(m)
-			ms := MessageSize(m)
-			if size += ms; size > maxCopyBytes {
-				if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
-					return Cached{}, err
-				}
-				break pages
-			}
-			prefixHash = nextPrefixHash(prefixHash, m)
-			keep = append(keep, m)
-		}
-		if err := s.Store.AddToCopy(ctx, p.ID, key, gen, keep); err != nil {
+		keep, err := ing.ingestPage(pg.Messages)
+		if err != nil {
 			return Cached{}, err
+		}
+		if err := s.Store.addEncodedToCopy(ctx, p.ID, key, gen, keep); err != nil {
+			return Cached{}, err
+		}
+		if ing.cutAtMax {
+			break
 		}
 		if !pg.More || len(pg.Messages) == 0 {
 			complete = true
@@ -1218,7 +1207,7 @@ pages:
 	if allArchiveFidelity {
 		fidelity = copyFidelityArchive
 	}
-	rec, err := s.maybeReconcileDegradedCopy(ctx, p.ID, key, feed.Epoch, have, cached, gen, format, level, fidelity, prefixHash)
+	rec, err := s.maybeReconcileDegradedCopy(ctx, p.ID, key, feed.Epoch, have, cached, gen, format, level, fidelity, ing.prefixHash)
 	if err != nil {
 		return Cached{}, err
 	}

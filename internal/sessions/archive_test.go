@@ -1238,10 +1238,16 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 	desk.SyncLocal(ctx)
 	arch.Round(ctx)
 
-	// --- Case A: rolled-back binary updates content -> copy_meta deleted, copy_epoch cleared, recomputed on reopen ---
+	// --- Case A: archive_schema 4 dropped obsolete copy_meta_insert/copy_meta_update
+	// self-deleting triggers while keeping copy_meta_delete and reopen backfill ---
 	beforeBytes, err := arch.Store.CopyBytes(ctx)
 	if err != nil || beforeBytes <= 0 {
 		t.Fatalf("initial CopyBytes = %d, %v", beforeBytes, err)
+	}
+	var obsoleteTriggers int
+	if err := arch.Store.db.QueryRow(`
+		SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('copy_meta_insert', 'copy_meta_update')`).Scan(&obsoleteTriggers); err != nil || obsoleteTriggers != 0 {
+		t.Fatalf("Case A: obsolete content triggers still present: count=%d err=%v", obsoleteTriggers, err)
 	}
 	var bigBuf strings.Builder
 	for i := range 200 {
@@ -1257,13 +1263,16 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 	}
 	var cmCount int
 	var copyEp string
-	if err := arch.Store.db.QueryRow(`SELECT count(*) FROM copy_meta WHERE node='d1' AND key='claude:a'`).Scan(&cmCount); err != nil || cmCount != 0 {
-		t.Fatalf("Case A: copy_meta not invalidated on content UPDATE: count=%d err=%v", cmCount, err)
+	if err := arch.Store.db.QueryRow(`SELECT count(*) FROM copy_meta WHERE node='d1' AND key='claude:a'`).Scan(&cmCount); err != nil || cmCount != 1 {
+		t.Fatalf("Case A: copy_meta unexpectedly dropped on content UPDATE: count=%d err=%v", cmCount, err)
 	}
-	if err := arch.Store.db.QueryRow(`SELECT copy_epoch FROM session_state WHERE node='d1' AND key='claude:a'`).Scan(&copyEp); err != nil || copyEp != "" {
-		t.Fatalf("Case A: copy_epoch not cleared on content UPDATE: %q (%v)", copyEp, err)
+	if err := arch.Store.db.QueryRow(`SELECT copy_epoch FROM session_state WHERE node='d1' AND key='claude:a'`).Scan(&copyEp); err != nil || copyEp == "" {
+		t.Fatalf("Case A: copy_epoch unexpectedly cleared on content UPDATE: %q (%v)", copyEp, err)
 	}
-	// Reopen store (upgrade back): copy_meta.bytes must be recomputed from messages!
+	// If copy_meta is manually removed, reopening still backfills copy_meta.bytes from chunks.
+	if _, err := arch.Store.db.Exec(`DELETE FROM copy_meta WHERE node='d1' AND key='claude:a'`); err != nil {
+		t.Fatal(err)
+	}
 	arch.Store.Close()
 	arch.open("a1", "archive")
 	arch.Archive = true
@@ -1271,6 +1280,16 @@ func TestSchema2RollbackTriggersAllCases(t *testing.T) {
 	var recomputed int64
 	if err := arch.Store.db.QueryRow(`SELECT bytes FROM copy_meta WHERE node='d1' AND key='claude:a'`).Scan(&recomputed); err != nil || recomputed < 2000 {
 		t.Fatalf("Case A: recomputed copy_meta.bytes = %d (%v), want >= 2000", recomputed, err)
+	}
+	// copy_meta_delete trigger must still clean copy_meta and copy_epoch on DELETE FROM content.
+	if _, err := arch.Store.db.Exec(`DELETE FROM content WHERE node='d1' AND key='claude:a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.Store.db.QueryRow(`SELECT count(*) FROM copy_meta WHERE node='d1' AND key='claude:a'`).Scan(&cmCount); err != nil || cmCount != 0 {
+		t.Fatalf("Case A: copy_meta_delete did not clear copy_meta: count=%d err=%v", cmCount, err)
+	}
+	if err := arch.Store.db.QueryRow(`SELECT copy_epoch FROM session_state WHERE node='d1' AND key='claude:a'`).Scan(&copyEp); err != nil || copyEp != "" {
+		t.Fatalf("Case A: copy_meta_delete did not clear copy_epoch: %q (%v)", copyEp, err)
 	}
 
 	// --- Case B: rolled-back binary updates sessions -> archive_rev reset to 0, reassigned on upgrade ---
@@ -1885,8 +1904,14 @@ func TestMigrateArchiveAdditiveColumnsFromEarlierStage1(t *testing.T) {
 	var schemaVer, archVer string
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='schema'`).Scan(&schemaVer)
 	_ = st.db.QueryRow(`SELECT v FROM meta WHERE k='archive_schema'`).Scan(&archVer)
-	if schemaVer != "3" || archVer != "3" {
-		t.Fatalf("meta versions = schema:%q archive:%q", schemaVer, archVer)
+	if schemaVer != "3" || archVer != "4" {
+		t.Fatalf("meta versions = schema:%q archive:%q, want 3/4", schemaVer, archVer)
+	}
+	var obsolete, keptDelete int
+	_ = st.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name IN ('copy_meta_insert', 'copy_meta_update')`).Scan(&obsolete)
+	_ = st.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name = 'copy_meta_delete'`).Scan(&keptDelete)
+	if obsolete != 0 || keptDelete != 1 {
+		t.Fatalf("archive_schema 4 triggers: obsolete=%d keptDelete=%d, want 0/1", obsolete, keptDelete)
 	}
 }
 

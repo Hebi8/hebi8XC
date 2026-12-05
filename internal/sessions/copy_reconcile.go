@@ -294,13 +294,13 @@ func (s *Service) maybeReconcileDegradedCopy(
 	missedOldStructured := false
 	mergedPrefixHash := ""
 
-	var outBuf []Message
+	var outBuf []encodedMessage
 	outBufBytes := 0
 	flush := func() error {
 		if len(outBuf) == 0 {
 			return nil
 		}
-		if err := s.Store.AddToCopy(ctx, node, key, mergedGen, outBuf); err != nil {
+		if err := s.Store.addEncodedToCopy(ctx, node, key, mergedGen, outBuf); err != nil {
 			return err
 		}
 		outBuf = outBuf[:0]
@@ -355,14 +355,18 @@ func (s *Service) maybeReconcileDegradedCopy(
 		if preserved {
 			outMsg = clampArchiveMessage(outMsg)
 		}
-		mergedPrefixHash = nextPrefixHash(mergedPrefixHash, outMsg)
-		ms := MessageSize(outMsg)
+		em, err := encodeMessage(outMsg)
+		if err != nil {
+			return degradedReconcileResult{}, err
+		}
+		mergedPrefixHash = nextPrefixHashRaw(mergedPrefixHash, em.raw)
+		ms := em.size()
 		if len(outBuf) > 0 && (len(outBuf) >= targetChunkMessages || outBufBytes+ms > targetChunkRawBytes) {
 			if err := flush(); err != nil {
 				return degradedReconcileResult{}, err
 			}
 		}
-		outBuf = append(outBuf, outMsg)
+		outBuf = append(outBuf, em)
 		outBufBytes += ms
 
 		newMsg, newOK, err = newReader.next(ctx)

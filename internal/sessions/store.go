@@ -134,7 +134,7 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 		if _, err := tx.Exec(schemaV3Tables + archiveSchema +
 			`CREATE INDEX IF NOT EXISTS session_state_pending_forget ON session_state(node, key) WHERE pending_forget = 1;` +
 			copyStructureSchema + archiveTriggers +
-			`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', '3'), ('archive_schema', '3');`); err != nil {
+			`INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', '3'), ('archive_schema', '4');`); err != nil {
 			tx.Rollback()
 			return closeOnErr(fmt.Errorf("%s: %w", path, err))
 		}
@@ -1204,12 +1204,23 @@ func (s *Store) AddToCopy(ctx context.Context, node, key string, gen int64, msgs
 	if len(msgs) == 0 {
 		return nil
 	}
+	items, err := encodeMessages(msgs)
+	if err != nil {
+		return err
+	}
+	return s.addEncodedToCopy(ctx, node, key, gen, items)
+}
+
+func (s *Store) addEncodedToCopy(ctx context.Context, node, key string, gen int64, items []encodedMessage) error {
+	if len(items) == 0 {
+		return nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := addToCopyInTx(ctx, tx, node, key, gen, msgs); err != nil {
+	if err := addEncodedToCopyInTx(ctx, tx, node, key, gen, items); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1287,42 +1298,20 @@ func (s *Store) useCopy(ctx context.Context, node, key, epoch string, gen, rev i
 	} else if !errors.Is(exErr, sql.ErrNoRows) {
 		return exErr
 	}
-	now := s.now().UnixMilli()
-	lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, node, key, gen, prefixHash)
-	if err != nil {
-		return err
-	}
-	copyBytes, err := estimateCopyBytes(ctx, tx, node, key, gen)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash, fidelity)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(node, key) DO UPDATE SET gen = excluded.gen, rev = excluded.rev,
-		  complete = excluded.complete, fetched_at = excluded.fetched_at, format = excluded.format,
-		  last_id = excluded.last_id, msg_count = excluded.msg_count, prefix_hash = excluded.prefix_hash,
-		  fidelity = excluded.fidelity`,
-		node, key, gen, rev, complete, now, format, lastID, msgCount, prefixHash, fidelity); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, node, key, gen, rev, level); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
-		node, key, copyBytes, now); err != nil {
-		return err
-	}
-	if epoch != "" {
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
-			VALUES (?, ?, 0, 0, 0, ?, ?)
-			ON CONFLICT(node, key) DO UPDATE SET copy_epoch = excluded.copy_epoch`,
-			node, key, epoch, epoch); err != nil {
-			return err
-		}
-	}
-	if err := deleteCopyOtherGensInTx(ctx, tx, node, key, gen); err != nil {
+	if err := finalizeCopyInTx(ctx, tx, copyFinalizeParams{
+		node:          node,
+		key:           key,
+		epoch:         epoch,
+		gen:           gen,
+		rev:           rev,
+		complete:      complete,
+		format:        format,
+		level:         level,
+		fidelity:      fidelity,
+		prefixHash:    prefixHash,
+		dropOtherGens: true,
+		now:           s.now().UnixMilli(),
+	}); err != nil {
 		return err
 	}
 	return tx.Commit()

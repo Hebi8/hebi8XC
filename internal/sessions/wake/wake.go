@@ -590,6 +590,61 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 	return x.messages(ctx, tx, key, after, limit, budget, false)
 }
 
+// AroundStart locates the first message ID and starting cursor for --around
+// using Wake's covering (session_key, id) index inside one read-only snapshot.
+func (x *Index) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
+	db, err := x.open(ctx)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer func() {
+		tx.Rollback()
+		if err != nil && !errors.Is(err, sessions.ErrNotFound) {
+			x.fail(db)
+		}
+	}()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE key = ? AND host = ''`, key).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, false, sessions.ErrNotFound
+		}
+		return 0, 0, false, err
+	}
+
+	var minID, maxID sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT MIN(id), MAX(id) FROM messages WHERE session_key = ?`, key).Scan(&minID, &maxID); err != nil {
+		return 0, 0, false, err
+	}
+	if !minID.Valid || !maxID.Valid {
+		return 0, 0, false, nil
+	}
+	firstID = minID.Int64
+	if id <= firstID {
+		return firstID, 0, true, nil
+	}
+	offset := max(before, 0)
+	if id > maxID.Int64 && offset == 0 {
+		offset = 1
+	}
+	err = tx.QueryRowContext(ctx, `
+		SELECT id FROM messages
+		WHERE session_key = ? AND id < ?
+		ORDER BY id DESC
+		LIMIT 1 OFFSET ?`, key, id, offset).Scan(&startAfter)
+	if errors.Is(err, sql.ErrNoRows) {
+		return firstID, 0, true, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	return firstID, startAfter, true, nil
+}
+
 func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int64, limit, budget int, indexedText bool) ([]sessions.Message, bool, error) {
 	structured, err := x.structure(ctx, tx)
 	if err != nil {

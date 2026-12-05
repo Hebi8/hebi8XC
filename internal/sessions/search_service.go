@@ -542,7 +542,29 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 		return out, nil
 	}
 	touched := false
-	for scanned := 0; scanned < SearchCandidates; {
+	if !useCached {
+		if starter, ok := s.Source.(AroundStarter); ok {
+			// Ensure enough messages precede id for the requested before window,
+			// and when before == 0 also enough for the tail fallback
+			// (max(1, after+1)) if id lies past the end of the session.
+			needBefore := before
+			if needBefore <= 0 {
+				needBefore = max(1, after+1)
+			}
+			fID, startAfter, ok, e := starter.AroundStart(ctx, key, id, needBefore)
+			if e != nil {
+				if ctx.Err() != nil {
+					return finish(true)
+				}
+				return out, e
+			}
+			if ok && fID != 0 {
+				firstID = fID
+				cursor = startAfter
+			}
+		}
+	}
+	for scanned, pages := 0, 0; scanned < SearchCandidates; pages++ {
 		var pageMsgs []Message
 		var pageNext int64
 		if useCached {
@@ -562,7 +584,7 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 				pageNext = msgs[len(msgs)-1].ID
 			}
 		} else {
-			if cursor > 0 {
+			if pages > 0 {
 				curMeta, ok, e := s.Store.lookupMeta(ctx, n.ID, key)
 				if e != nil {
 					if ctx.Err() != nil {

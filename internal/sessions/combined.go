@@ -120,3 +120,39 @@ func (c *Combined) Messages(ctx context.Context, key string, after int64, limit,
 	}
 	return source.Messages(ctx, key, after, limit, budget)
 }
+
+func (c *Combined) isHiddenWakeDuplicate(key string) bool {
+	id, ok := strings.CutPrefix(key, "antigravity:")
+	if !ok {
+		return false
+	}
+	acpKey := "antigravity-acp:" + id
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, s := range c.last[1] {
+		if s.Key == acpKey {
+			return true
+		}
+	}
+	return false
+}
+
+// AroundStart routes --around index seeks by antigravity-acp: prefix while
+// rejecting Wake antigravity:<id> duplicates hidden by an ACP-native copy.
+func (c *Combined) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
+	if c.isHiddenWakeDuplicate(key) {
+		return 0, 0, false, ErrNotFound
+	}
+	source := c.Wake
+	if strings.HasPrefix(key, "antigravity-acp:") {
+		source = c.ACP
+	}
+	if source == nil {
+		return 0, 0, false, ErrNotFound
+	}
+	starter, ok := source.(AroundStarter)
+	if !ok {
+		return 0, 0, false, nil
+	}
+	return starter.AroundStart(ctx, key, id, before)
+}

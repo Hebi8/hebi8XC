@@ -426,3 +426,138 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 	}
 	return out, false, rows.Err()
 }
+
+// AroundStart locates the first message ID and starting cursor for --around by
+// reusing the parsed transcript cache and performing bounded forward/reverse
+// scans over steps without materializing intermediate messages.
+func (x *Index) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
+	sid, validKey := strings.CutPrefix(key, Agent+":")
+	if !validKey || sid == "" || strings.ContainsAny(sid, "/\\:") || sid == "." || sid == ".." {
+		return 0, 0, false, sessions.ErrNotFound
+	}
+	path := filepath.Join(x.dir, sid+".db")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return 0, 0, false, sessions.ErrNotFound
+	}
+	db, tx, err := open(ctx, path)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer db.Close()
+	defer tx.Rollback()
+
+	structure, _ := x.transcript(path)
+	stepIsMessage := func(idx int64, typ int, ps int64) (bool, error) {
+		if len(structure[idx].Calls) > 0 {
+			return true, nil
+		}
+		text, _, err := messageText(blob(ctx, tx, "steps", "step_payload", idx, ps), typ)
+		if err != nil {
+			return false, err
+		}
+		return text.size > 0, nil
+	}
+
+	// Find firstID (first non-empty user/assistant step).
+	firstRows, err := tx.QueryContext(ctx, `SELECT idx, step_type, coalesce(length(step_payload),0) FROM steps WHERE step_type IN (14,15) ORDER BY idx ASC`)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	for firstRows.Next() {
+		var idx, ps int64
+		var typ int
+		if err := firstRows.Scan(&idx, &typ, &ps); err != nil {
+			firstRows.Close()
+			return 0, 0, false, err
+		}
+		isMsg, err := stepIsMessage(idx, typ, ps)
+		if err != nil {
+			firstRows.Close()
+			return 0, 0, false, err
+		}
+		if isMsg {
+			firstID = idx + 1
+			break
+		}
+	}
+	fe := firstRows.Err()
+	firstRows.Close()
+	if fe != nil {
+		return 0, 0, false, fe
+	}
+	if firstID == 0 {
+		return 0, 0, false, nil
+	}
+	if id <= firstID {
+		return firstID, 0, true, nil
+	}
+
+	offset := max(before, 0)
+	if offset == 0 {
+		// When before == 0 and id is past the last message, back up by 1 so at
+		// least the tail message is reachable.
+		hasAtOrAfter := false
+		afterRows, err := tx.QueryContext(ctx, `SELECT idx, step_type, coalesce(length(step_payload),0) FROM steps WHERE step_type IN (14,15) AND idx >= ? ORDER BY idx ASC`, id-1)
+		if err != nil {
+			return 0, 0, false, err
+		}
+		for afterRows.Next() {
+			var idx, ps int64
+			var typ int
+			if err := afterRows.Scan(&idx, &typ, &ps); err != nil {
+				afterRows.Close()
+				return 0, 0, false, err
+			}
+			isMsg, err := stepIsMessage(idx, typ, ps)
+			if err != nil {
+				afterRows.Close()
+				return 0, 0, false, err
+			}
+			if isMsg {
+				hasAtOrAfter = true
+				break
+			}
+		}
+		ae := afterRows.Err()
+		afterRows.Close()
+		if ae != nil {
+			return 0, 0, false, ae
+		}
+		if !hasAtOrAfter {
+			offset = 1
+		}
+	}
+
+	prevRows, err := tx.QueryContext(ctx, `SELECT idx, step_type, coalesce(length(step_payload),0) FROM steps WHERE step_type IN (14,15) AND idx < ? ORDER BY idx DESC`, id-1)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	seen := 0
+	for prevRows.Next() {
+		var idx, ps int64
+		var typ int
+		if err := prevRows.Scan(&idx, &typ, &ps); err != nil {
+			prevRows.Close()
+			return 0, 0, false, err
+		}
+		isMsg, err := stepIsMessage(idx, typ, ps)
+		if err != nil {
+			prevRows.Close()
+			return 0, 0, false, err
+		}
+		if !isMsg {
+			continue
+		}
+		if seen == offset {
+			startAfter = idx + 1
+			break
+		}
+		seen++
+	}
+	pe := prevRows.Err()
+	prevRows.Close()
+	if pe != nil {
+		return 0, 0, false, pe
+	}
+	return firstID, startAfter, true, nil
+}

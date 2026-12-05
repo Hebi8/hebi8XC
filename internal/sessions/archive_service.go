@@ -438,17 +438,16 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 	}()
 
 	var copyEpoch string
-	var rev, after int64
+	var rev int64
 	format := 0
 	var level *int
-	size, complete, sourceIncomplete := 0, false, false
-	prefixHash := ""
-pages:
+	complete, sourceIncomplete := false, false
+	ing := newCopyIngester(clampArchiveMessage, 0, 0, "")
 	for n := 0; n < maxCopyPages; n++ {
 		var pg messagesPage
 		path := "/v1/archive/messages?node=" + url.QueryEscape(targetNode) +
 			"&key=" + url.QueryEscape(key) +
-			"&after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(MaxPage)
+			"&after=" + strconv.FormatInt(ing.lastID, 10) + "&limit=" + strconv.Itoa(MaxPage)
 		if err := s.Fetch(ctx, archivePeer, path, &pg); err != nil {
 			return Cached{}, false, err
 		}
@@ -491,32 +490,22 @@ pages:
 			}
 		}
 
-		keep := pg.Messages[:0]
-		for _, m := range pg.Messages {
-			if m.ID <= after {
-				return Cached{}, false, errors.New("the session does not go forward")
-			}
-			after = m.ID
-			m = clampArchiveMessage(m)
-			ms := MessageSize(m)
-			if size += ms; size > maxCopyBytes {
-				if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
-					return Cached{}, false, err
-				}
-				break pages
-			}
-			prefixHash = nextPrefixHash(prefixHash, m)
-			keep = append(keep, m)
-		}
-		if err := s.Store.AddToCopy(ctx, targetNode, key, gen, keep); err != nil {
+		keep, err := ing.ingestPage(pg.Messages)
+		if err != nil {
 			return Cached{}, false, err
+		}
+		if err := s.Store.addEncodedToCopy(ctx, targetNode, key, gen, keep); err != nil {
+			return Cached{}, false, err
+		}
+		if ing.cutAtMax {
+			break
 		}
 		if !pg.More || len(pg.Messages) == 0 {
 			complete = !sourceIncomplete
 			break
 		}
 	}
-	rec, err := s.maybeReconcileDegradedCopy(ctx, targetNode, key, copyEpoch, have, cached, gen, format, level, copyFidelityArchive, prefixHash)
+	rec, err := s.maybeReconcileDegradedCopy(ctx, targetNode, key, copyEpoch, have, cached, gen, format, level, copyFidelityArchive, ing.prefixHash)
 	if err != nil {
 		return Cached{}, false, err
 	}

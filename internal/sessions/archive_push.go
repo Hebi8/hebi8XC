@@ -643,37 +643,26 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		if err != nil {
 			return pushMessagesReply{}, err
 		}
-		var lastID int64
-		size := 0
-		prefixHash := ""
-		cutAtMax := false
-		keep := make([]Message, 0, len(req.Messages))
-		for _, m := range req.Messages {
-			if m.ID <= lastID {
-				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
-				return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+		ing := newCopyIngester(clampArchiveMessage, 0, 0, "")
+		keep, err := ing.ingestPage(req.Messages)
+		if err != nil {
+			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
+			if errors.Is(err, errSessionNotForward) {
+				return pushMessagesReply{}, pushBadRequestError{err.Error()}
 			}
-			lastID = m.ID
-			m = clampArchiveMessage(m)
-			ms := MessageSize(m)
-			if size += ms; size > maxCopyBytes {
-				cutAtMax = true
-				break
-			}
-			prefixHash = nextPrefixHash(prefixHash, m)
-			keep = append(keep, m)
+			return pushMessagesReply{}, err
 		}
 		if len(keep) > 0 {
-			if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, gen, keep); err != nil {
+			if err := s.Store.addEncodedToCopy(ctx, caller.ID, req.Key, gen, keep); err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
 			}
 		}
 
-		done := !req.More || len(req.Messages) == 0 || cutAtMax || req.Page == maxCopyPages-1
+		done := !req.More || len(req.Messages) == 0 || ing.cutAtMax || req.Page == maxCopyPages-1
 		if done {
-			complete := !cutAtMax && (!req.More || len(req.Messages) == 0)
-			rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, req.Epoch, have, cached, gen, req.Format, req.StructureLevel, copyFidelityArchive, prefixHash)
+			complete := !ing.cutAtMax && (!req.More || len(req.Messages) == 0)
+			rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, req.Epoch, have, cached, gen, req.Format, req.StructureLevel, copyFidelityArchive, ing.prefixHash)
 			if err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, gen)
 				return pushMessagesReply{}, err
@@ -696,11 +685,11 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 			page:       0,
 			epoch:      req.Epoch,
 			rev:        req.Rev,
-			lastID:     lastID,
+			lastID:     ing.lastID,
 			format:     req.Format,
 			level:      cloneIntPtr(req.StructureLevel),
-			size:       size,
-			prefixHash: prefixHash,
+			size:       ing.size,
+			prefixHash: ing.prefixHash,
 			updatedAt:  s.now(),
 		})
 		return pushMessagesReply{OK: true, Gen: gen, Done: false}, nil
@@ -740,29 +729,18 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 		return pushMessagesReply{}, ErrFeedChanged
 	}
 
-	lastID := draft.lastID
-	size := draft.size
-	prefixHash := draft.prefixHash
-	cutAtMax := false
-	keep := make([]Message, 0, len(req.Messages))
-	for _, m := range req.Messages {
-		if m.ID <= lastID {
-			s.deletePushDraft(draftKey)
-			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
-			return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+	ing := newCopyIngester(clampArchiveMessage, draft.lastID, draft.size, draft.prefixHash)
+	keep, err := ing.ingestPage(req.Messages)
+	if err != nil {
+		s.deletePushDraft(draftKey)
+		s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		if errors.Is(err, errSessionNotForward) {
+			return pushMessagesReply{}, pushBadRequestError{err.Error()}
 		}
-		lastID = m.ID
-		m = clampArchiveMessage(m)
-		ms := MessageSize(m)
-		if size += ms; size > maxCopyBytes {
-			cutAtMax = true
-			break
-		}
-		prefixHash = nextPrefixHash(prefixHash, m)
-		keep = append(keep, m)
+		return pushMessagesReply{}, err
 	}
 	if len(keep) > 0 {
-		if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, draft.gen, keep); err != nil {
+		if err := s.Store.addEncodedToCopy(ctx, caller.ID, req.Key, draft.gen, keep); err != nil {
 			s.deletePushDraft(draftKey)
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
@@ -772,16 +750,16 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	format := min(draft.format, req.Format)
 	level := minLevelPtr(draft.level, req.StructureLevel)
 
-	done := !req.More || cutAtMax || req.Page == maxCopyPages-1
+	done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 	if done {
 		s.deletePushDraft(draftKey)
-		complete := !cutAtMax && !req.More
+		complete := !ing.cutAtMax && !req.More
 		have, cached, err := s.Store.Cached(ctx, caller.ID, req.Key)
 		if err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
-		rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, draft.epoch, have, cached, draft.gen, format, level, copyFidelityArchive, prefixHash)
+		rec, err := s.maybeReconcileDegradedCopy(ctx, caller.ID, req.Key, draft.epoch, have, cached, draft.gen, format, level, copyFidelityArchive, ing.prefixHash)
 		if err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
@@ -800,11 +778,11 @@ func (s *Service) AcceptPushMessages(ctx context.Context, caller Peer, req pushM
 	}
 
 	draft.page = req.Page
-	draft.lastID = lastID
+	draft.lastID = ing.lastID
 	draft.format = format
 	draft.level = level
-	draft.size = size
-	draft.prefixHash = prefixHash
+	draft.size = ing.size
+	draft.prefixHash = ing.prefixHash
 	draft.updatedAt = s.now()
 	s.savePushDraft(ctx, draftKey, draft)
 	return pushMessagesReply{OK: true, Gen: draft.gen, Done: false}, nil
@@ -857,30 +835,19 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 		if err != nil {
 			return pushMessagesReply{}, err
 		}
-		lastID := req.AppendAfterID
-		size := int(existingBytes)
-		prefixHash := req.AppendBaseHash
-		cutAtMax := false
-		keep := make([]Message, 0, len(req.Messages))
-		for _, m := range req.Messages {
-			if m.ID <= lastID {
-				return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+		ing := newCopyIngester(clampArchiveMessage, req.AppendAfterID, int(existingBytes), req.AppendBaseHash)
+		keep, err := ing.ingestPage(req.Messages)
+		if err != nil {
+			if errors.Is(err, errSessionNotForward) {
+				return pushMessagesReply{}, pushBadRequestError{err.Error()}
 			}
-			lastID = m.ID
-			m = clampArchiveMessage(m)
-			ms := MessageSize(m)
-			if size += ms; size > maxCopyBytes {
-				cutAtMax = true
-				break
-			}
-			prefixHash = nextPrefixHash(prefixHash, m)
-			keep = append(keep, m)
+			return pushMessagesReply{}, err
 		}
 
-		done := !req.More || cutAtMax || req.Page == maxCopyPages-1
+		done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 		if done {
-			complete := !cutAtMax && !req.More
-			if err := s.Store.AppendToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, copyFidelityArchive, req.AppendBaseHash, keep, prefixHash); err != nil {
+			complete := !ing.cutAtMax && !req.More
+			if err := s.Store.appendEncodedToCopy(ctx, caller.ID, req.Key, req.Epoch, have.gen, req.Rev, complete, format, level, copyFidelityArchive, req.AppendBaseHash, keep, ing.prefixHash); err != nil {
 				return pushMessagesReply{}, err
 			}
 			s.updateProbedWithFidelity(pushProvider(caller.ID), caller.ID, req.Key, req.Rev, format, level, copyFidelityArchive, true)
@@ -894,7 +861,7 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			return pushMessagesReply{}, err
 		}
 		if len(keep) > 0 {
-			if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, stagedGen, keep); err != nil {
+			if err := s.Store.addEncodedToCopy(ctx, caller.ID, req.Key, stagedGen, keep); err != nil {
 				s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, stagedGen)
 				return pushMessagesReply{}, err
 			}
@@ -904,11 +871,11 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 			page:           0,
 			epoch:          req.Epoch,
 			rev:            req.Rev,
-			lastID:         lastID,
+			lastID:         ing.lastID,
 			format:         format,
 			level:          level,
-			size:           size,
-			prefixHash:     prefixHash,
+			size:           ing.size,
+			prefixHash:     ing.prefixHash,
 			appendBaseGen:  have.gen,
 			appendAfterID:  req.AppendAfterID,
 			appendBaseHash: req.AppendBaseHash,
@@ -950,29 +917,18 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 		return pushMessagesReply{}, ErrFeedChanged
 	}
 
-	lastID := draft.lastID
-	size := draft.size
-	prefixHash := draft.prefixHash
-	cutAtMax := false
-	keep := make([]Message, 0, len(req.Messages))
-	for _, m := range req.Messages {
-		if m.ID <= lastID {
-			s.deletePushDraft(draftKey)
-			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
-			return pushMessagesReply{}, pushBadRequestError{"the session does not go forward"}
+	ing := newCopyIngester(clampArchiveMessage, draft.lastID, draft.size, draft.prefixHash)
+	keep, err := ing.ingestPage(req.Messages)
+	if err != nil {
+		s.deletePushDraft(draftKey)
+		s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
+		if errors.Is(err, errSessionNotForward) {
+			return pushMessagesReply{}, pushBadRequestError{err.Error()}
 		}
-		lastID = m.ID
-		m = clampArchiveMessage(m)
-		ms := MessageSize(m)
-		if size += ms; size > maxCopyBytes {
-			cutAtMax = true
-			break
-		}
-		prefixHash = nextPrefixHash(prefixHash, m)
-		keep = append(keep, m)
+		return pushMessagesReply{}, err
 	}
 	if len(keep) > 0 {
-		if err := s.Store.AddToCopy(ctx, caller.ID, req.Key, draft.gen, keep); err != nil {
+		if err := s.Store.addEncodedToCopy(ctx, caller.ID, req.Key, draft.gen, keep); err != nil {
 			s.deletePushDraft(draftKey)
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
@@ -982,11 +938,11 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 	format := min(draft.format, req.Format)
 	level := minLevelPtr(draft.level, req.StructureLevel)
 
-	done := !req.More || cutAtMax || req.Page == maxCopyPages-1
+	done := !req.More || ing.cutAtMax || req.Page == maxCopyPages-1
 	if done {
 		s.deletePushDraft(draftKey)
-		complete := !cutAtMax && !req.More
-		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, copyFidelityArchive, draft.appendBaseHash, prefixHash); err != nil {
+		complete := !ing.cutAtMax && !req.More
+		if err := s.Store.CommitAppendCopy(ctx, caller.ID, req.Key, draft.epoch, draft.appendBaseGen, draft.gen, draft.rev, complete, format, level, copyFidelityArchive, draft.appendBaseHash, ing.prefixHash); err != nil {
 			s.Store.DropStagedCopy(context.WithoutCancel(ctx), caller.ID, req.Key, draft.gen)
 			return pushMessagesReply{}, err
 		}
@@ -995,11 +951,11 @@ func (s *Service) acceptAppendPushLocked(ctx context.Context, caller Peer, draft
 	}
 
 	draft.page = req.Page
-	draft.lastID = lastID
+	draft.lastID = ing.lastID
 	draft.format = format
 	draft.level = level
-	draft.size = size
-	draft.prefixHash = prefixHash
+	draft.size = ing.size
+	draft.prefixHash = ing.prefixHash
 	draft.updatedAt = s.now()
 	s.savePushDraft(ctx, draftKey, draft)
 	return pushMessagesReply{OK: true, Gen: draft.gen, Done: false}, nil
@@ -1252,11 +1208,15 @@ func (s *Service) verifyLocalPrefix(ctx context.Context, cand pushCandidate) (ma
 			if m.ID > cand.HaveLastID {
 				return false, false, "", 0, 0, nil, nil
 			}
-			size += MessageSize(m)
+			em, err := encodeMessage(m)
+			if err != nil {
+				return false, false, "", 0, 0, nil, err
+			}
+			size += em.size()
 			if size > maxCopyBytes {
 				return false, false, "", 0, 0, nil, nil
 			}
-			prefixHash = nextPrefixHash(prefixHash, m)
+			prefixHash = nextPrefixHashRaw(prefixHash, em.raw)
 			if m.ID == cand.HaveLastID {
 				if prefixHash == cand.HavePrefixHash {
 					return true, false, epoch, rev, format, level, nil

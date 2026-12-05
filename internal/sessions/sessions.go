@@ -148,6 +148,20 @@ type Source interface {
 	Messages(ctx context.Context, key string, after int64, limit, budget int) (msgs []Message, more bool, err error)
 }
 
+// AroundStarter is an optional interface implemented by local sources that can
+// jump directly to the starting cursor for --around without scanning from the
+// beginning of a long session.
+//
+// Given a target message id and how many preceding messages (before) must be
+// reachable, AroundStart returns:
+//   - firstID: the lowest message ID in the session (for HasBefore),
+//   - startAfter: the exclusive cursor to pass to Messages (0 to start from the
+//     beginning of the session),
+//   - ok: false when the session has no messages or the source cannot seek.
+type AroundStarter interface {
+	AroundStart(ctx context.Context, key string, id int64, before int) (firstID int64, startAfter int64, ok bool, err error)
+}
+
 // MessageSize is the size a message counts for: that of its JSON, which is
 // about what it takes to send and to store.
 func MessageSize(m Message) int {

@@ -576,7 +576,7 @@ func copyMetaAndTablesV3(ctx context.Context, oldDB *sql.DB, dstTx *sql.Tx) erro
 	if err := mrows.Err(); err != nil {
 		return err
 	}
-	if _, err := dstTx.ExecContext(ctx, `INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', '3'), ('archive_schema', '3')`); err != nil {
+	if _, err := dstTx.ExecContext(ctx, `INSERT OR REPLACE INTO meta(k, v) VALUES ('schema', '3'), ('archive_schema', '4')`); err != nil {
 		return err
 	}
 

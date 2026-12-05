@@ -37,10 +37,96 @@ const (
 	flagHasStructured       int64 = 1 << 7 // some message carries structured metadata (kind, calls, thinking, usage, model)
 )
 
-// nextPrefixHash computes the deterministic rolling prefix hash over clamped
-// messages (first 16 bytes of SHA-256 as lowercase hex).
-func nextPrefixHash(prevHash string, m Message) string {
-	raw, _ := json.Marshal(m)
+var errSessionNotForward = errors.New("the session does not go forward")
+
+// encodedMessage pairs a clamped Message with its canonical json.Marshal bytes
+// so size accounting, rolling prefix hashing, chunk splitting, and zlib chunk
+// encoding marshal each message exactly once.
+type encodedMessage struct {
+	msg Message
+	raw []byte
+}
+
+func encodeMessage(m Message) (encodedMessage, error) {
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return encodedMessage{}, err
+	}
+	return encodedMessage{msg: m, raw: raw}, nil
+}
+
+func encodeMessages(msgs []Message) ([]encodedMessage, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	out := make([]encodedMessage, len(msgs))
+	for i, m := range msgs {
+		em, err := encodeMessage(m)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = em
+	}
+	return out, nil
+}
+
+func (e encodedMessage) size() int {
+	return len(e.raw) + 1
+}
+
+// copyIngester is the shared streaming pipeline for fetchCopy,
+// fetchCopyFromArchive, and AcceptPushMessages (both full and append-delta
+// modes). It validates strictly increasing message IDs, applies the caller's
+// clamping function, enforces the cumulative maxCopyBytes budget, maintains
+// the rolling SHA-256 prefix hash, and marshals each kept message once.
+type copyIngester struct {
+	clampFn    func(Message) Message
+	lastID     int64
+	size       int
+	prefixHash string
+	cutAtMax   bool
+}
+
+func newCopyIngester(clampFn func(Message) Message, lastID int64, size int, prefixHash string) *copyIngester {
+	return &copyIngester{
+		clampFn:    clampFn,
+		lastID:     lastID,
+		size:       size,
+		prefixHash: prefixHash,
+	}
+}
+
+func (in *copyIngester) ingestPage(msgs []Message) ([]encodedMessage, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	keep := make([]encodedMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.ID <= in.lastID {
+			return nil, errSessionNotForward
+		}
+		in.lastID = m.ID
+		if in.clampFn != nil {
+			m = in.clampFn(m)
+		}
+		em, err := encodeMessage(m)
+		if err != nil {
+			return nil, err
+		}
+		if in.size += em.size(); in.size > maxCopyBytes {
+			in.cutAtMax = true
+			break
+		}
+		in.prefixHash = nextPrefixHashRaw(in.prefixHash, em.raw)
+		keep = append(keep, em)
+	}
+	return keep, nil
+}
+
+// nextPrefixHashRaw computes the deterministic rolling prefix hash over
+// pre-marshaled JSON bytes of a clamped message (first 16 bytes of SHA-256 as
+// lowercase hex).
+func nextPrefixHashRaw(prevHash string, raw []byte) string {
 	h := sha256.New()
 	h.Write([]byte(prevHash))
 	h.Write([]byte{0})
@@ -50,21 +136,52 @@ func nextPrefixHash(prevHash string, m Message) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func encodeChunk(msgs []Message) (data []byte, rawBytes int, err error) {
-	raw, err := json.Marshal(msgs)
-	if err != nil {
-		return nil, 0, err
-	}
+// nextPrefixHash computes the deterministic rolling prefix hash over clamped
+// messages (first 16 bytes of SHA-256 as lowercase hex).
+func nextPrefixHash(prevHash string, m Message) string {
+	raw, _ := json.Marshal(m)
+	return nextPrefixHashRaw(prevHash, raw)
+}
+
+func encodeChunkRaw(items []encodedMessage) (data []byte, rawBytes int, err error) {
 	var buf bytes.Buffer
 	w := zlib.NewWriter(&buf)
-	if _, err := w.Write(raw); err != nil {
+	if _, err := w.Write([]byte{'['}); err != nil {
 		w.Close()
 		return nil, 0, err
 	}
+	rawBytes = 1
+	for i, it := range items {
+		if i > 0 {
+			if _, err := w.Write([]byte{','}); err != nil {
+				w.Close()
+				return nil, 0, err
+			}
+			rawBytes++
+		}
+		if _, err := w.Write(it.raw); err != nil {
+			w.Close()
+			return nil, 0, err
+		}
+		rawBytes += len(it.raw)
+	}
+	if _, err := w.Write([]byte{']'}); err != nil {
+		w.Close()
+		return nil, 0, err
+	}
+	rawBytes++
 	if err := w.Close(); err != nil {
 		return nil, 0, err
 	}
-	return buf.Bytes(), len(raw), nil
+	return buf.Bytes(), rawBytes, nil
+}
+
+func encodeChunk(msgs []Message) (data []byte, rawBytes int, err error) {
+	items, err := encodeMessages(msgs)
+	if err != nil {
+		return nil, 0, err
+	}
+	return encodeChunkRaw(items)
 }
 
 func decodeChunk(codec int, data []byte) ([]Message, error) {
@@ -87,26 +204,27 @@ func decodeChunk(codec int, data []byte) ([]Message, error) {
 	return msgs, nil
 }
 
-// splitMessageChunks slices msgs into chunks sealed at targetChunkMessages (32)
-// or targetChunkRawBytes (96 KiB JSON), always allowing at least one message.
-func splitMessageChunks(msgs []Message) [][]Message {
-	if len(msgs) == 0 {
+// splitEncodedChunks slices items into chunks sealed at targetChunkMessages
+// (32) or targetChunkRawBytes (96 KiB JSON), always allowing at least one
+// message, without re-marshaling messages.
+func splitEncodedChunks(items []encodedMessage) [][]encodedMessage {
+	if len(items) == 0 {
 		return nil
 	}
-	var chunks [][]Message
+	var chunks [][]encodedMessage
 	start := 0
 	rawBytes := 0
-	for i, m := range msgs {
-		mBytes := MessageSize(m)
+	for i, it := range items {
+		mBytes := it.size()
 		if i > start && (i-start >= targetChunkMessages || rawBytes+mBytes > targetChunkRawBytes) {
-			chunks = append(chunks, msgs[start:i])
+			chunks = append(chunks, items[start:i])
 			start = i
 			rawBytes = 0
 		}
 		rawBytes += mBytes
 	}
-	if start < len(msgs) {
-		chunks = append(chunks, msgs[start:])
+	if start < len(items) {
+		chunks = append(chunks, items[start:])
 	}
 	return chunks
 }
@@ -151,9 +269,10 @@ func formatGramsText(set map[uint32]struct{}) string {
 	return string(buf)
 }
 
-func buildChunkMeta(msgs []Message) (minTS, maxTS, flags int64, gramCount int, gramsText string) {
+func buildChunkMetaEncoded(items []encodedMessage) (minTS, maxTS, flags int64, gramCount int, gramsText string) {
 	grams := make(map[uint32]struct{})
-	for _, m := range msgs {
+	for _, it := range items {
+		m := it.msg
 		if m.Time == 0 {
 			flags |= flagHasZeroTS
 		} else {
@@ -244,20 +363,20 @@ func pathBase(normPath string) string {
 	return normPath
 }
 
-func insertChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, msgs []Message) (int64, error) {
-	if len(msgs) == 0 {
+func insertEncodedChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, items []encodedMessage) (int64, error) {
+	if len(items) == 0 {
 		return 0, nil
 	}
-	data, rawBytes, err := encodeChunk(msgs)
+	data, rawBytes, err := encodeChunkRaw(items)
 	if err != nil {
 		return 0, err
 	}
-	firstID := msgs[0].ID
-	lastID := msgs[len(msgs)-1].ID
+	firstID := items[0].msg.ID
+	lastID := items[len(items)-1].msg.ID
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO message_chunks(node, key, gen, first_id, last_id, msg_count, raw_bytes, codec, data)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		node, key, gen, firstID, lastID, len(msgs), rawBytes, chunkCodecZlib, data)
+		node, key, gen, firstID, lastID, len(items), rawBytes, chunkCodecZlib, data)
 	if err != nil {
 		return 0, err
 	}
@@ -265,7 +384,7 @@ func insertChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int6
 	if err != nil {
 		return 0, err
 	}
-	minTS, maxTS, flags, gramCount, gramsText := buildChunkMeta(msgs)
+	minTS, maxTS, flags, gramCount, gramsText := buildChunkMetaEncoded(items)
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO chunk_index(chunk_id, node, key, gen, first_id, last_id, min_ts, max_ts, flags, gram_count)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -277,7 +396,8 @@ func insertChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int6
 			return 0, err
 		}
 	}
-	for _, m := range msgs {
+	for _, it := range items {
+		m := it.msg
 		for callIdx, c := range m.Calls {
 			errInt := 0
 			if c.Error {
@@ -298,6 +418,14 @@ func insertChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int6
 	return chunkID, nil
 }
 
+func insertChunkInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, msgs []Message) (int64, error) {
+	items, err := encodeMessages(msgs)
+	if err != nil {
+		return 0, err
+	}
+	return insertEncodedChunkInTx(ctx, tx, node, key, gen, items)
+}
+
 func deleteChunkByIDInTx(ctx context.Context, tx *sql.Tx, chunkID int64) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM chunk_fts WHERE rowid = ?`, chunkID); err != nil {
 		return err
@@ -314,13 +442,14 @@ func deleteChunkByIDInTx(ctx context.Context, tx *sql.Tx, chunkID int64) error {
 	return nil
 }
 
-// addToCopyInTx appends msgs to (node, key, gen), coalescing a small tail chunk
-// (< 16 messages and < 48 KiB raw JSON) with the new batch before chunking.
-func addToCopyInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, msgs []Message) error {
-	if len(msgs) == 0 {
+// addEncodedToCopyInTx appends pre-encoded messages to (node, key, gen),
+// coalescing a small tail chunk (< 16 messages and < 48 KiB raw JSON) with the
+// new batch before chunking.
+func addEncodedToCopyInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, items []encodedMessage) error {
+	if len(items) == 0 {
 		return nil
 	}
-	batch := msgs
+	batch := items
 	var tailID int64
 	var tailCount, tailRaw, tailCodec int
 	var tailData []byte
@@ -338,16 +467,127 @@ func addToCopyInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64,
 		if err != nil {
 			return err
 		}
+		tailEncoded, err := encodeMessages(tailMsgs)
+		if err != nil {
+			return err
+		}
 		if err := deleteChunkByIDInTx(ctx, tx, tailID); err != nil {
 			return err
 		}
-		combined := make([]Message, 0, len(tailMsgs)+len(msgs))
-		combined = append(combined, tailMsgs...)
-		combined = append(combined, msgs...)
+		combined := make([]encodedMessage, 0, len(tailEncoded)+len(items))
+		combined = append(combined, tailEncoded...)
+		combined = append(combined, items...)
 		batch = combined
 	}
-	for _, chunk := range splitMessageChunks(batch) {
-		if _, err := insertChunkInTx(ctx, tx, node, key, gen, chunk); err != nil {
+	for _, chunk := range splitEncodedChunks(batch) {
+		if _, err := insertEncodedChunkInTx(ctx, tx, node, key, gen, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addToCopyInTx appends msgs to (node, key, gen), coalescing a small tail chunk
+// (< 16 messages and < 48 KiB raw JSON) with the new batch before chunking.
+func addToCopyInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64, msgs []Message) error {
+	items, err := encodeMessages(msgs)
+	if err != nil {
+		return err
+	}
+	return addEncodedToCopyInTx(ctx, tx, node, key, gen, items)
+}
+
+type copyFinalizeParams struct {
+	node, key, epoch  string
+	gen, rev          int64
+	complete          bool
+	format            int
+	level             *int
+	fidelity          int
+	monotonicFidelity bool
+	prefixHash        string
+	keepExistingMeta  bool
+	dropOtherGens     bool
+	now               int64
+}
+
+// finalizeCopyInTx atomically commits content, copy_structure, copy_meta, and
+// session_state.copy_epoch for one copy generation (and optionally cleans up
+// superseded generations).
+func finalizeCopyInTx(ctx context.Context, tx *sql.Tx, p copyFinalizeParams) error {
+	if p.keepExistingMeta {
+		var oldBytes, oldReadAt int64
+		err := tx.QueryRowContext(ctx, `SELECT bytes, last_read_at FROM copy_meta WHERE node = ? AND key = ?`, p.node, p.key).Scan(&oldBytes, &oldReadAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			if oldBytes, err = estimateCopyBytes(ctx, tx, p.node, p.key, p.gen); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if oldReadAt == 0 {
+			oldReadAt = p.now
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE content SET rev = ?, fetched_at = ?, format = ?, fidelity = MAX(fidelity, ?)
+			WHERE node = ? AND key = ? AND gen = ? AND prefix_hash = ?`,
+			p.rev, p.now, p.format, p.fidelity, p.node, p.key, p.gen, p.prefixHash); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, p.node, p.key, p.gen, p.rev, p.level); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
+			p.node, p.key, oldBytes, oldReadAt); err != nil {
+			return err
+		}
+	} else {
+		lastID, msgCount, prefixHash, err := computeCopySummaryInTx(ctx, tx, p.node, p.key, p.gen, p.prefixHash)
+		if err != nil {
+			return err
+		}
+		copyBytes, err := estimateCopyBytes(ctx, tx, p.node, p.key, p.gen)
+		if err != nil {
+			return err
+		}
+		if p.monotonicFidelity {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE content SET rev = ?, complete = ?, fetched_at = ?, format = ?, last_id = ?, msg_count = ?, prefix_hash = ?, fidelity = MAX(fidelity, ?)
+				WHERE node = ? AND key = ? AND gen = ?`,
+				p.rev, p.complete, p.now, p.format, lastID, msgCount, prefixHash, p.fidelity, p.node, p.key, p.gen); err != nil {
+				return err
+			}
+		} else {
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO content(node, key, gen, rev, complete, fetched_at, format, last_id, msg_count, prefix_hash, fidelity)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(node, key) DO UPDATE SET gen = excluded.gen, rev = excluded.rev,
+				  complete = excluded.complete, fetched_at = excluded.fetched_at, format = excluded.format,
+				  last_id = excluded.last_id, msg_count = excluded.msg_count, prefix_hash = excluded.prefix_hash,
+				  fidelity = excluded.fidelity`,
+				p.node, p.key, p.gen, p.rev, p.complete, p.now, p.format, lastID, msgCount, prefixHash, p.fidelity); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_structure(node,key,gen,rev,level) VALUES(?,?,?,?,?)`, p.node, p.key, p.gen, p.rev, p.level); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO copy_meta(node, key, bytes, last_read_at) VALUES (?, ?, ?, ?)`,
+			p.node, p.key, copyBytes, p.now); err != nil {
+			return err
+		}
+	}
+	if p.epoch != "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO session_state(node, key, gone, purged, archive_rev, node_epoch, copy_epoch)
+			VALUES (?, ?, 0, 0, 0, ?, ?)
+			ON CONFLICT(node, key) DO UPDATE SET copy_epoch = excluded.copy_epoch`,
+			p.node, p.key, p.epoch, p.epoch); err != nil {
+			return err
+		}
+	}
+	if p.dropOtherGens {
+		if err := deleteCopyOtherGensInTx(ctx, tx, p.node, p.key, p.gen); err != nil {
 			return err
 		}
 	}
