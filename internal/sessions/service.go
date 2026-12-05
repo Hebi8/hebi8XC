@@ -68,6 +68,7 @@ type Service struct {
 
 	mu          sync.Mutex
 	unshared    string // why the sessions of this machine are not shared; "" if they are
+	localReady  bool   // true once SetLocal has succeeded in this process
 	refreshed   time.Time
 	said        map[string]string // last message logged per subject
 	pulling     sync.Mutex        // one feed is read at a time
@@ -231,7 +232,7 @@ func (s *Service) Round(ctx context.Context) {
 		}
 	}
 	pushMore := false
-	if s.Source != nil && s.localNote() == "" && s.Post != nil {
+	if s.canPushLocal(ctx) {
 		for _, p := range s.archivePeers(peers, s.Self.ID) {
 			if ctx.Err() != nil {
 				break
@@ -280,6 +281,26 @@ func (s *Service) setLocalNote(note string) {
 	s.mu.Lock()
 	s.unshared = note
 	s.mu.Unlock()
+}
+
+func (s *Service) setLocalReady(ready bool) {
+	s.mu.Lock()
+	s.localReady = ready
+	s.mu.Unlock()
+}
+
+func (s *Service) canPushLocal(ctx context.Context) bool {
+	if s.Source == nil || s.Post == nil {
+		return false
+	}
+	s.mu.Lock()
+	ready := s.localReady
+	s.mu.Unlock()
+	if ready {
+		return true
+	}
+	hasFeed, err := s.Store.HasLocalFeed(ctx, s.Self.ID)
+	return err == nil && hasFeed
 }
 
 // SyncLocal makes the feed of this machine match its index, after bringing
@@ -336,10 +357,15 @@ func (s *Service) refreshLocal(ctx context.Context) error {
 		}
 		return err
 	}
-	changed, err := s.Store.SetLocal(ctx, s.Self.ID, current)
+	var covers func(string) bool
+	if sc, ok := s.Source.(interface{ CoversKey(string) bool }); ok {
+		covers = sc.CoversKey
+	}
+	changed, err := s.Store.SetLocalScoped(ctx, s.Self.ID, current, covers)
 	if err != nil {
 		return fmt.Errorf("session feed not updated: %w", err)
 	}
+	s.setLocalReady(true)
 	if err := s.Store.scanExport(ctx, s.Self.ID, s.Source, nil); err != nil {
 		s.say(slog.LevelWarn, "export", err.Error())
 	} else {

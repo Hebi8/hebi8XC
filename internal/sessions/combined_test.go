@@ -150,16 +150,154 @@ func TestCombinedInitialFailureAndEmptySuccess(t *testing.T) {
 	acp.put("antigravity-acp:a", "ACP", 10, "text")
 	wake.err = errors.New("broken schema")
 	c := &Combined{Wake: wake, ACP: acp}
-	if _, err := c.Sessions(ctx); err != wake.err {
-		t.Fatal("a source without a successful list must fail the round", err)
+	list, err := c.Sessions(ctx)
+	if err != nil || len(list) != 1 || list[0].Key != "antigravity-acp:a" {
+		t.Fatal("a healthy source should still publish when the other fails initially", list, err)
 	}
+	if !errors.Is(c.Stale(), wake.err) {
+		t.Fatal("initial failure of the other source should be reported in Stale", c.Stale())
+	}
+	if c.CoversKey("codex:x") || !c.CoversKey("antigravity-acp:a") {
+		t.Fatal("CoversKey should cover only the healthy ACP namespace")
+	}
+	// When no source succeeds and neither has a prior list, the round fails.
+	acp.err = ErrNoIndex
+	c2 := &Combined{Wake: wake, ACP: acp}
+	if _, err := c2.Sessions(ctx); !errors.Is(err, wake.err) {
+		t.Fatal("when all sources fail without a prior list, the round must fail", err)
+	}
+	acp.err = nil
 	wake.err = nil
-	if list, err := c.Sessions(ctx); err != nil || len(list) != 1 {
-		t.Fatal(list, err)
+	if list, err := c.Sessions(ctx); err != nil || len(list) != 1 || c.Stale() != nil {
+		t.Fatal(list, err, c.Stale())
 	}
 	wake.err = errors.New("broken again")
 	acp.put("antigravity-acp:b", "New ACP", 20, "text")
 	if list, err := c.Sessions(ctx); err != nil || len(list) != 2 {
 		t.Fatal("an empty successful list also counts as a prior success", list, err)
+	}
+}
+
+func TestCombinedRestartSingleSourceUnavailablePreservesPersistedSessions(t *testing.T) {
+	n := newNetwork(t)
+	desk := n.machine("d1", "desk")
+	laptop := n.machine("l1", "laptop")
+	wake, acp := newSource(), newSource()
+	wake.put("codex:w1", "Wake 1", 1000, "wake body")
+	wake.put("antigravity:dup", "Wake dup", 1000, "old dup")
+	wake.put("antigravity:promote", "Wake promote", 1000, "old promote")
+	acp.put("antigravity-acp:a1", "ACP 1", 2000, "acp body 1")
+	acp.put("antigravity-acp:dup", "ACP dup", 2000, "new dup")
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+
+	desk.SyncLocal(ctx)
+	laptop.Round(ctx)
+	if _, _, err := laptop.readAll("desk", "codex:w1", 10); err != nil {
+		t.Fatal(err)
+	}
+
+	// Restart desk while Wake temporarily returns ErrNoIndex and ACP updates.
+	if err := desk.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	wake.err = ErrNoIndex
+	acp.remove("antigravity-acp:a1")
+	acp.put("antigravity-acp:a2", "ACP 2", 3000, "acp body 2")
+	acp.put("antigravity-acp:promote", "ACP promote", 3000, "promoted")
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+	desk.SyncLocal(ctx)
+
+	// Persisted Wake session codex:w1 must survive, ACP delta must apply, and
+	// active antigravity-acp:promote must still suppress persisted antigravity:promote.
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "codex:w1"); err != nil || !ok {
+		t.Fatalf("codex:w1 was deleted after restart with Wake ErrNoIndex: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity-acp:a1"); err != nil || ok {
+		t.Fatalf("removed ACP session a1 should be deleted: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity-acp:a2"); err != nil || !ok {
+		t.Fatalf("new ACP session a2 missing: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity:promote"); err != nil || ok {
+		t.Fatalf("antigravity:promote should be suppressed by active antigravity-acp:promote: ok=%v err=%v", ok, err)
+	}
+
+	// Downstream light node must keep codex:w1 and its cached copy after pulling desk.
+	laptop.Round(ctx)
+	if _, cached, err := laptop.Store.Cached(ctx, "d1", "codex:w1"); err != nil || !cached {
+		t.Fatalf("laptop lost cached copy of codex:w1: cached=%v err=%v", cached, err)
+	}
+
+	// Restart desk while Wake fails with a non-ErrNoIndex error and ACP adds a3.
+	if err := desk.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	wake.err = errors.New("broken schema")
+	acp.put("antigravity-acp:a3", "ACP 3", 4000, "acp body 3")
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+	desk.SyncLocal(ctx)
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity-acp:a3"); err != nil || !ok {
+		t.Fatalf("healthy ACP session a3 blocked by Wake initial error: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "codex:w1"); err != nil || !ok {
+		t.Fatalf("codex:w1 lost when Wake failed on startup: ok=%v err=%v", ok, err)
+	}
+	if note := desk.localNote(); !strings.Contains(note, "broken schema") {
+		t.Fatalf("localNote = %q, want broken schema warning", note)
+	}
+
+	// Restart desk while ACP returns ErrNoIndex and Wake succeeds (including antigravity:dup):
+	// persisted antigravity-acp:dup must stay alive AND keep suppressing antigravity:dup.
+	if err := desk.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	wake.err = nil
+	wake.put("codex:w2", "Wake 2", 5000, "wake body 2")
+	acp.err = ErrNoIndex
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+	desk.SyncLocal(ctx)
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity-acp:dup"); err != nil || !ok {
+		t.Fatalf("persisted ACP session dup lost when ACP unavailable: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "antigravity:dup"); err != nil || ok {
+		t.Fatalf("Wake duplicate antigravity:dup leaked while persisted antigravity-acp:dup is active: ok=%v err=%v", ok, err)
+	}
+	if _, _, _, ok, err := desk.Store.LookupAny(ctx, "d1", "codex:w2"); err != nil || !ok {
+		t.Fatalf("new Wake session codex:w2 missing: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestCombinedStaleSourceDoesNotBlockPushArchive(t *testing.T) {
+	n := newNetwork(t)
+	desk := n.machine("d1", "desk")
+	arch := n.machine("a1", "archive")
+	arch.Archive = true
+	arch.Self.Archive = true
+
+	wake, acp := newSource(), newSource()
+	wake.put("codex:w1", "Wake 1", 1000, "wake body")
+	acp.put("antigravity-acp:a1", "ACP 1", 2000, "acp body 1")
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+
+	// One-way topology: archive cannot pull desk; desk pushes to archive via Round.
+	desk.Round(ctx)
+	if _, cached, err := arch.Store.Cached(ctx, "d1", "antigravity-acp:a1"); err != nil || !cached {
+		t.Fatalf("initial push of a1 failed: cached=%v err=%v", cached, err)
+	}
+
+	// Wake breaks while ACP adds a new session; localNote is non-empty,
+	// yet healthy ACP session a2 must still push to the one-way archive.
+	wake.err = errors.New("broken schema")
+	acp.put("antigravity-acp:a2", "ACP 2", 3000, "fresh acp pushed during wake outage")
+	desk.Round(ctx)
+
+	if note := desk.localNote(); !strings.Contains(note, "broken schema") {
+		t.Fatalf("localNote = %q, want broken schema", note)
+	}
+	if _, cached, err := arch.Store.Cached(ctx, "d1", "antigravity-acp:a2"); err != nil || !cached {
+		t.Fatalf("healthy ACP session a2 was not pushed while Wake was stale: cached=%v err=%v", cached, err)
 	}
 }

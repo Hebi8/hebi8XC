@@ -16,6 +16,7 @@ type Combined struct {
 	Wake, ACP Source
 	mu        sync.Mutex
 	last      map[int][]Session
+	covered   [2]bool
 	stale     error
 }
 
@@ -26,8 +27,10 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 		c.last = make(map[int][]Session)
 	}
 	c.stale = nil
+	c.covered = [2]bool{}
 	all := make(map[string]Session)
 	var missing error
+	var firstErr error
 	available := false
 	for i, source := range []Source{c.Wake, c.ACP} {
 		if source == nil {
@@ -42,10 +45,15 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 				missing = errors.Join(missing, err)
 				continue
 			} else {
-				return nil, err
+				if firstErr == nil {
+					firstErr = err
+				}
+				c.stale = errors.Join(c.stale, err)
+				continue
 			}
 		} else {
 			c.last[i] = list
+			c.covered[i] = true
 		}
 		available = true
 		for _, s := range list {
@@ -53,6 +61,10 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 		}
 	}
 	if !available {
+		c.stale = nil
+		if firstErr != nil {
+			return nil, firstErr
+		}
 		if missing == nil {
 			missing = ErrNoIndex
 		}
@@ -69,6 +81,17 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 	}
 	slices.SortFunc(out, func(a, b Session) int { return cmp.Compare(a.Key, b.Key) })
 	return out, nil
+}
+
+// CoversKey reports whether the latest Sessions call successfully enumerated
+// the source that owns key's namespace.
+func (c *Combined) CoversKey(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.HasPrefix(key, "antigravity-acp:") {
+		return c.covered[1]
+	}
+	return c.covered[0]
 }
 
 // Stale returns the errors of the sources whose last successful list the latest Sessions kept, or nil.

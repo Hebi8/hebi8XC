@@ -208,6 +208,15 @@ func fingerprint(sess Session) string {
 // do the marks left for sessions that are gone. It returns how many rows
 // changed.
 func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (changed int, err error) {
+	return s.SetLocalScoped(ctx, self, current, nil)
+}
+
+// SetLocalScoped updates node self's local feed from current. When covers is
+// non-nil, only missing sessions for which covers(key) is true are marked
+// deleted, preserving persisted rows belonging to temporarily unavailable
+// sub-sources while still enforcing antigravity-acp:<id> deduplication over
+// antigravity:<id>.
+func (s *Store) SetLocalScoped(ctx context.Context, self string, current []Session, covers func(string) bool) (changed int, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -255,6 +264,28 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 		return 0, err
 	}
 
+	var activeACP map[string]bool
+	if covers != nil {
+		activeACP = make(map[string]bool)
+		for _, sess := range current {
+			sess = clamp(sess)
+			if purged[sess.Key] {
+				continue
+			}
+			if id, ok := strings.CutPrefix(sess.Key, "antigravity-acp:"); ok {
+				activeACP[id] = true
+			}
+		}
+		for key, old := range known {
+			if old.deleted || covers(key) {
+				continue
+			}
+			if id, ok := strings.CutPrefix(key, "antigravity-acp:"); ok {
+				activeACP[id] = true
+			}
+		}
+	}
+
 	var rev int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev), 0) FROM sessions WHERE node = ?`, self).Scan(&rev); err != nil {
 		return 0, err
@@ -264,6 +295,11 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 		sess = clamp(sess)
 		if purged[sess.Key] {
 			continue
+		}
+		if activeACP != nil {
+			if id, ok := strings.CutPrefix(sess.Key, "antigravity:"); ok && activeACP[id] {
+				continue
+			}
 		}
 		seen[sess.Key] = true
 		p := fingerprint(sess)
@@ -292,6 +328,12 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 		if seen[key] || old.deleted {
 			continue
 		}
+		if covers != nil && !covers(key) {
+			id, ok := strings.CutPrefix(key, "antigravity:")
+			if !ok || !activeACP[id] {
+				continue
+			}
+		}
 		rev++
 		changed++
 		if _, err := tx.ExecContext(ctx, `
@@ -303,6 +345,13 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 		}
 	}
 	return changed, tx.Commit()
+}
+
+// HasLocalFeed reports whether node self has any published rows in sessions.
+func (s *Store) HasLocalFeed(ctx context.Context, self string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sessions WHERE node = ?)`, self).Scan(&exists)
+	return exists, err
 }
 
 func upsert(ctx context.Context, tx *sql.Tx, node string, sess Session, rev int64, p string) error {
