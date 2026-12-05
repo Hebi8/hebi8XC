@@ -395,10 +395,6 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 		return pushStateReply{}, pushBadRequestError{"invalid caller"}
 	}
 	s.sweepExpiredPushDrafts(ctx)
-	feed, rows, err := s.Store.PushState(ctx, caller.ID, after)
-	if err != nil {
-		return pushStateReply{}, err
-	}
 
 	s.mu.Lock()
 	var probed map[string]int64
@@ -416,20 +412,19 @@ func (s *Service) PushState(ctx context.Context, caller Peer, after *pushCursor)
 	if batch < 1 {
 		batch = 1
 	}
-	cands := make([]pushCandidate, 0, min(len(rows), batch))
+	feed, rows, err := s.Store.PushState(ctx, caller.ID, after, probed, batch+1)
+	if err != nil {
+		return pushStateReply{}, err
+	}
+
 	more := false
+	if len(rows) > batch {
+		more = true
+		rows = rows[:batch]
+	}
+	cands := make([]pushCandidate, 0, len(rows))
 	for _, r := range rows {
 		epochMismatch := r.NodeEpoch != "" && r.CopyEpoch != r.NodeEpoch
-		fresh := r.HasCopy && r.CopyRev >= r.Rev && !epochMismatch
-		probedRev, wasProbed := probed[r.Key]
-		needsFormat := r.HasCopy && (r.Format < 1 || r.StructureLevel == nil) && (!wasProbed || probedRev != r.Rev)
-		if fresh && !needsFormat {
-			continue
-		}
-		if len(cands) >= batch {
-			more = true
-			break
-		}
 		cand := pushCandidate{Key: r.Key, Rev: r.Rev, UpdatedAt: r.UpdatedAt}
 		// Rolling-upgrade invariant: older archive builds never emit have_prefix_hash
 		// in /v1/archive/push/state, so its presence proves to Origin that this

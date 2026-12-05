@@ -1642,3 +1642,91 @@ func TestPushArchiveDraftSweepTwoPhaseSafety(t *testing.T) {
 		t.Fatalf("committed retry copy = %+v, %v", gotRetry, err)
 	}
 }
+
+func TestPushStateBoundedScanAndEmptySessionSkip(t *testing.T) {
+	origScan, origBatch := pushStateScanBatch, maxPushBatch
+	t.Cleanup(func() {
+		pushStateScanBatch, maxPushBatch = origScan, origBatch
+	})
+	pushStateScanBatch = 4
+	maxPushBatch = 3
+
+	net := newNetwork(t)
+	desk := net.machine("d1", "desk")
+	arch := net.machine("a1", "archive")
+	setOneWayArchive(net, arch)
+
+	// 1. Empty 0-message session is synced once on initial c.node IS NULL, then NOT
+	//    re-selected by PushState or MirrorCandidates even after restart (probed=nil).
+	desk.src.put("codex:empty", "Empty session", 50000) // 0 messages
+	desk.Round(ctx)
+	if _, ok, err := arch.Store.Cached(ctx, "d1", "codex:empty"); err != nil || !ok {
+		t.Fatalf("empty session should still be initially cached: ok=%v err=%v", ok, err)
+	}
+	arch.probed = nil // simulate archive restart
+	deskCaller := Peer{ID: "d1", Name: "desk", Online: true, Protocol: 1}
+	st, err := arch.PushState(ctx, deskCaller, nil)
+	if err != nil || len(st.Candidates) != 0 {
+		t.Fatalf("PushState after restart re-listed 0-message empty session: %+v (%v)", st.Candidates, err)
+	}
+	mc, err := arch.Store.MirrorCandidates(ctx, "d1")
+	if err != nil || len(mc) != 0 {
+		t.Fatalf("MirrorCandidates re-listed 0-message empty session: %+v (%v)", mc, err)
+	}
+
+	// Adding a message (rev advances, messages > 0) immediately re-selects the session.
+	desk.src.add("codex:empty", "first real message")
+	desk.src.messages["codex:empty"][0].Kind = "text"
+	desk.Round(ctx)
+	gotEmpty, err := arch.ArchiveMessages(ctx, "d1", "codex:empty", 0, 10)
+	if err != nil || len(gotEmpty.Messages) != 1 || gotEmpty.Messages[0].Text != "first real message" {
+		t.Fatalf("empty session update did not sync: %+v (%v)", gotEmpty, err)
+	}
+
+	// 2. Bounded scan advances keyset cursor across multiple LIMIT=4 SQL batches past
+	//    10 probed text-only sessions to collect exactly maxPushBatch+1 (4) unprobed rows.
+	for i := 1; i <= 10; i++ {
+		pad := strconv.Itoa(i)
+		if i < 10 {
+			pad = "0" + pad
+		}
+		key := "codex:probed" + pad
+		desk.src.put(key, "Probed "+strconv.Itoa(i), int64(20000+i*100), "plain text")
+	}
+	desk.Round(ctx) // pushes & records probed for all 10 text-only sessions
+	for i := 1; i <= 5; i++ {
+		key := "codex:new0" + strconv.Itoa(i)
+		desk.src.put(key, "New "+strconv.Itoa(i), int64(10000+i*100), "new body")
+	}
+	desk.SyncLocal(ctx)
+	// Sync only metadata to archive (no copies yet for new01..new05).
+	feedEpoch, _ := desk.Store.FeedEpoch()
+	archFeed, err := arch.Store.Feed(ctx, "d1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := desk.Store.Changes(ctx, "d1", archFeed.Cursor, MaxPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arch.AcceptPushSessions(ctx, deskCaller, pushSessionsRequest{
+		Epoch: feedEpoch, After: archFeed.Cursor, Changes: changes, More: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stPage1, err := arch.PushState(ctx, deskCaller, nil)
+	if err != nil || len(stPage1.Candidates) != 3 || !stPage1.MoreCandidates || stPage1.Next == nil {
+		t.Fatalf("page 1 bounded PushState = %+v (%v), want 3 candidates + MoreCandidates", stPage1, err)
+	}
+	if stPage1.Candidates[0].Key != "codex:new05" || stPage1.Candidates[2].Key != "codex:new03" {
+		t.Fatalf("page 1 candidate order = %+v", stPage1.Candidates)
+	}
+	stPage2, err := arch.PushState(ctx, deskCaller, stPage1.Next)
+	if err != nil || len(stPage2.Candidates) != 2 || stPage2.MoreCandidates || stPage2.Next != nil {
+		t.Fatalf("page 2 bounded PushState = %+v (%v), want 2 candidates + !MoreCandidates", stPage2, err)
+	}
+	if stPage2.Candidates[0].Key != "codex:new02" || stPage2.Candidates[1].Key != "codex:new01" {
+		t.Fatalf("page 2 candidate order = %+v", stPage2.Candidates)
+	}
+}

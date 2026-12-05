@@ -1021,8 +1021,7 @@ func (s *Store) MirrorCandidates(ctx context.Context, node string) ([]mirrorCand
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
-		    OR c.format < 1
-		    OR cs.level IS NULL
+		    OR ((c.format < 1 OR cs.level IS NULL) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 		  )
@@ -1513,6 +1512,7 @@ type pushCandidateRow struct {
 	Key            string
 	Rev            int64
 	UpdatedAt      int64
+	Messages       int64
 	CopyEpoch      string
 	NodeEpoch      string
 	HasCopy        bool
@@ -1525,10 +1525,15 @@ type pushCandidateRow struct {
 	StructureLevel *int
 }
 
-// PushState reads the archive's feed progress and unmirrored/stale/probe-due
-// candidate sessions for node from one consistent read transaction, ordered
-// newest updated_at first, optionally paginated strictly after after.
-func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (feed Feed, rows []pushCandidateRow, err error) {
+// pushStateScanBatch bounds each SQL page scanned by Store.PushState while
+// advancing its keyset cursor to collect up to limit unprobed candidates.
+var pushStateScanBatch = 256
+
+// PushState reads the archive's feed progress and up to limit unprobed
+// unmirrored/stale/probe-due candidate sessions for node from one consistent
+// read transaction, ordered newest updated_at first and paginated strictly
+// after after using bounded SQL batches.
+func (s *Store) PushState(ctx context.Context, node string, after *pushCursor, probed map[string]int64, limit int) (feed Feed, rows []pushCandidateRow, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Feed{}, nil, err
@@ -1545,8 +1550,8 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (
 		feed.SyncedAt = time.UnixMilli(synced)
 	}
 
-	query := `
-		SELECT s.key, s.rev, s.updated_at,
+	const baseQuery = `
+		SELECT s.key, s.rev, s.updated_at, s.messages,
 		       COALESCE(ss.copy_epoch, ''),
 		       COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')),
 		       CASE WHEN c.node IS NOT NULL THEN 1 ELSE 0 END,
@@ -1567,33 +1572,71 @@ func (s *Store) PushState(ctx context.Context, node string, after *pushCursor) (
 		  AND (
 		    c.node IS NULL
 		    OR c.rev < s.rev
-		    OR c.format < 1
-		    OR cs.level IS NULL
+		    OR ((c.format < 1 OR cs.level IS NULL) AND s.messages > 0)
 		    OR (COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')) <> ''
 		        AND COALESCE(ss.copy_epoch, '') <> COALESCE(NULLIF(ss.node_epoch, ''), COALESCE(n.epoch, '')))
 		  )`
-	args := []any{node}
-	if after != nil && after.Key != "" {
-		query += ` AND (s.updated_at < ? OR (s.updated_at = ? AND s.key > ?))`
-		args = append(args, after.UpdatedAt, after.UpdatedAt, after.Key)
-	}
-	query += ` ORDER BY s.updated_at DESC, s.key ASC`
 
-	qrows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return Feed{}, nil, err
+	scanBatch := max(pushStateScanBatch, 1)
+	var cur *pushCursor
+	if after != nil && after.Key != "" {
+		cp := *after
+		cur = &cp
 	}
-	defer qrows.Close()
-	for qrows.Next() {
-		var r pushCandidateRow
-		if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy,
-			&r.Gen, &r.Complete, &r.LastID, &r.PrefixHash, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+	if limit > 0 {
+		rows = make([]pushCandidateRow, 0, limit)
+	}
+
+	for {
+		query := baseQuery
+		args := []any{node}
+		if cur != nil {
+			query += ` AND (s.updated_at < ? OR (s.updated_at = ? AND s.key > ?))`
+			args = append(args, cur.UpdatedAt, cur.UpdatedAt, cur.Key)
+		}
+		query += ` ORDER BY s.updated_at DESC, s.key ASC LIMIT ?`
+		args = append(args, scanBatch)
+
+		qrows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
 			return Feed{}, nil, err
 		}
-		rows = append(rows, r)
-	}
-	if err := qrows.Err(); err != nil {
-		return Feed{}, nil, err
+		fetched := 0
+		var lastCur pushCursor
+		done := false
+		for qrows.Next() {
+			var r pushCandidateRow
+			if err := qrows.Scan(&r.Key, &r.Rev, &r.UpdatedAt, &r.Messages, &r.CopyEpoch, &r.NodeEpoch, &r.HasCopy,
+				&r.Gen, &r.Complete, &r.LastID, &r.PrefixHash, &r.CopyRev, &r.Format, &r.StructureLevel); err != nil {
+				qrows.Close()
+				return Feed{}, nil, err
+			}
+			fetched++
+			lastCur = pushCursor{UpdatedAt: r.UpdatedAt, Key: r.Key}
+
+			epochMismatch := r.NodeEpoch != "" && r.CopyEpoch != r.NodeEpoch
+			fresh := r.HasCopy && r.CopyRev >= r.Rev && !epochMismatch
+			probedRev, wasProbed := probed[r.Key]
+			needsFormat := r.HasCopy && r.Messages > 0 && (r.Format < 1 || r.StructureLevel == nil) && (!wasProbed || probedRev != r.Rev)
+			if fresh && !needsFormat {
+				continue
+			}
+			rows = append(rows, r)
+			if limit > 0 && len(rows) >= limit {
+				done = true
+				break
+			}
+		}
+		re := qrows.Err()
+		qrows.Close()
+		if re != nil {
+			return Feed{}, nil, re
+		}
+		if done || fetched < scanBatch {
+			break
+		}
+		cp := lastCur
+		cur = &cp
 	}
 	return feed, rows, nil
 }
