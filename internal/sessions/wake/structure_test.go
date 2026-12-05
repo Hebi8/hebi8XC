@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -320,5 +321,47 @@ func TestMessagesBatchLoadsToolCallsAndFiles(t *testing.T) {
 	}
 	if len(msgs2[0].Calls) != 0 || len(msgs2[1].Calls) != 1 || !reflect.DeepEqual(msgs2[1].Calls[0].Files, []sessions.File{{Path: "/p/c.go", Op: "change"}}) {
 		t.Fatalf("page 2 calls: %+v", msgs2)
+	}
+}
+
+func TestMessagesBatchedToolsRespectBudgetAndClip(t *testing.T) {
+	d := waketest.New(t, t.TempDir())
+	const key = "claude:bigtools"
+	const count = 200
+	msgs := make([]waketest.Message, count)
+	for i := range msgs {
+		msgs[i] = waketest.Message{Role: "assistant", Text: "short"}
+	}
+	d.Put(waketest.Session{Key: key, Agent: "claude"}, msgs...)
+	bigOut := strings.Repeat("x", 64<<10)
+	for i := 1; i <= count; i++ {
+		d.Structure(key, int64(i), sessions.Message{
+			Calls: []sessions.Call{{
+				Call:   fmt.Sprintf("c%d", i),
+				Tool:   "bash",
+				Input:  "run",
+				Output: bigOut,
+			}},
+		})
+	}
+
+	x := wake.Open(d.Path)
+	defer x.Close()
+	if _, err := x.Sessions(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	got, more, err := x.Messages(ctx, key, 0, sessions.MaxPage, 256<<10)
+	runtime.ReadMemStats(&after)
+	if err != nil || !more || len(got) != 3 {
+		t.Fatalf("Messages = len=%d more=%v err=%v, want len=3 more=true", len(got), more, err)
+	}
+	if cap(got) != len(got) {
+		t.Fatalf("returned slice pins backing array: len=%d cap=%d", len(got), cap(got))
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 3<<20 {
+		t.Fatalf("reading 3 messages within 256 KiB budget allocated %d KiB (over 3 MiB), loaded tool_calls beyond budget", used>>10)
 	}
 }

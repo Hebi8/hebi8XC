@@ -673,10 +673,24 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 		return nil, false, nil
 	}
 
-	if valid {
-		seqPos := make(map[int64][]int, len(rawMsgs))
-		minSeq, maxSeq := rawMsgs[0].Seq, rawMsgs[0].Seq
-		for i, m := range rawMsgs {
+	if !valid {
+		return slices.Clip(rawMsgs), hasMoreRows, nil
+	}
+
+	// Load tool calls and files in progressive batches (8 -> 16 -> 32 -> 64)
+	// and stop as soon as the byte budget fills so heavy-tool sessions do not
+	// materialize megabytes of tool outputs beyond the returned page.
+	agent, _, _ := strings.Cut(key, ":")
+	batchSize := 8
+	out := make([]sessions.Message, 0, min(len(rawMsgs), batchSize))
+	size := 0
+	for start := 0; start < len(rawMsgs); {
+		end := min(start+batchSize, len(rawMsgs))
+		batch := rawMsgs[start:end]
+
+		seqPos := make(map[int64][]int, len(batch))
+		minSeq, maxSeq := batch[0].Seq, batch[0].Seq
+		for i, m := range batch {
 			seqPos[m.Seq] = append(seqPos[m.Seq], i)
 			if m.Seq < minSeq {
 				minSeq = m.Seq
@@ -685,7 +699,6 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 				maxSeq = m.Seq
 			}
 		}
-		agent, _, _ := strings.Cut(key, ":")
 		type callRef struct {
 			msgIdx  int
 			callIdx int
@@ -713,8 +726,8 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 				c.Agent = agent + ":" + c.Agent
 			}
 			for _, msgIdx := range positions {
-				callIdx := len(rawMsgs[msgIdx].Calls)
-				rawMsgs[msgIdx].Calls = append(rawMsgs[msgIdx].Calls, c)
+				callIdx := len(batch[msgIdx].Calls)
+				batch[msgIdx].Calls = append(batch[msgIdx].Calls, c)
 				if callRefs != nil {
 					k := [2]int64{seq, idx}
 					callRefs[k] = append(callRefs[k], callRef{msgIdx: msgIdx, callIdx: callIdx})
@@ -739,7 +752,7 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 					return nil, false, err
 				}
 				for _, ref := range callRefs[[2]int64{seq, idx}] {
-					rawMsgs[ref.msgIdx].Calls[ref.callIdx].Files = append(rawMsgs[ref.msgIdx].Calls[ref.callIdx].Files, f)
+					batch[ref.msgIdx].Calls[ref.callIdx].Files = append(batch[ref.msgIdx].Calls[ref.callIdx].Files, f)
 				}
 			}
 			fe := frows.Err()
@@ -748,18 +761,19 @@ func (x *Index) messages(ctx context.Context, tx *sql.Tx, key string, after int6
 				return nil, false, fe
 			}
 		}
-	}
-
-	out := rawMsgs[:0]
-	size := 0
-	for _, m := range rawMsgs {
-		size += sessions.MessageSize(m)
-		if size > budget && len(out) > 0 {
-			return out, true, nil
+		for _, m := range batch {
+			size += sessions.MessageSize(m)
+			if size > budget && len(out) > 0 {
+				return slices.Clip(out), true, nil
+			}
+			out = append(out, m)
 		}
-		out = append(out, m)
+		start = end
+		if batchSize < 64 {
+			batchSize *= 2
+		}
 	}
-	return out, hasMoreRows, nil
+	return slices.Clip(out), hasMoreRows, nil
 }
 
 // CLI runs wake-cli to keep the index current while Wake itself is closed.
