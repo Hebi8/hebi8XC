@@ -68,7 +68,16 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 			err = nil
 		} else if errors.Is(err, ErrNoIndex) {
 			if s.Archive {
-				return LocalSearchResult{Hits: []SearchHit{}}, nil
+				hasMatching := false
+				for _, sess := range q.LocalSessions {
+					if q.SessionMatch(sess) && (q.Since == 0 || sess.UpdatedAt >= q.Since) && (q.Until == 0 || sess.CreatedAt <= q.Until) {
+						hasMatching = true
+						break
+					}
+				}
+				if !hasMatching {
+					return LocalSearchResult{Hits: []SearchHit{}}, nil
+				}
 			}
 			return r, ErrNoIndex
 		} else {

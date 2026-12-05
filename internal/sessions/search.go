@@ -651,23 +651,56 @@ func searchSource(ctx context.Context, src Source, q SearchQuery) (LocalSearchRe
 }
 
 func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult, error) {
+	hasPublishedForSource := func(srcIdx int) bool {
+		wantACP := srcIdx == 1
+		if q.LocalSessions != nil {
+			for _, sess := range q.LocalSessions {
+				if strings.HasPrefix(sess.Key, "antigravity-acp:") != wantACP {
+					continue
+				}
+				if !q.SessionMatch(sess) {
+					continue
+				}
+				if q.Since > 0 && sess.UpdatedAt < q.Since {
+					continue
+				}
+				if q.Until > 0 && sess.CreatedAt > q.Until {
+					continue
+				}
+				return true
+			}
+			return false
+		}
+		for key := range q.AllowedKeys {
+			if strings.HasPrefix(key, "antigravity-acp:") == wantACP {
+				return true
+			}
+		}
+		return false
+	}
+
 	type result struct {
+		i int
 		r LocalSearchResult
 		e error
 	}
 	ch := make(chan result, 2)
 	count := 0
+	missingPublished := false
 	for i, src := range []Source{c.Wake, c.ACP} {
 		if src == nil {
+			if hasPublishedForSource(i) {
+				missingPublished = true
+			}
 			continue
 		}
 		count++
 		go func(i int, src Source) {
 			sourceQuery := q
-			if i == 1 && q.LocalSessions != nil {
+			if q.LocalSessions != nil {
 				sourceQuery.LocalSessions = []Session{}
 				for _, sess := range q.LocalSessions {
-					if strings.HasPrefix(sess.Key, "antigravity-acp:") {
+					if strings.HasPrefix(sess.Key, "antigravity-acp:") == (i == 1) {
 						sourceQuery.LocalSessions = append(sourceQuery.LocalSessions, sess)
 					}
 				}
@@ -675,14 +708,18 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			sc, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
 			r, e := searchSource(sc, src, sourceQuery)
-			ch <- result{r, e}
+			ch <- result{i: i, r: r, e: e}
 		}(i, src)
 	}
 	out := LocalSearchResult{}
 	available := false
+	unknownCoverage := false
 	for range count {
 		v := <-ch
 		if errors.Is(v.e, ErrNoIndex) {
+			if hasPublishedForSource(v.i) {
+				missingPublished = true
+			}
 			continue
 		}
 		available = true
@@ -691,9 +728,13 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 				v.r.Bound(0, !errors.Is(v.e, ErrSearchBound))
 			} else {
 				v.r.Partial = true
+				v.r.ScannedSince = 0
 				slog.WarnContext(ctx, "local search source failed", "err", v.e)
 				v.r.Note = JoinNote(v.r.Note, searchSourceUnavailableNote)
 			}
+		}
+		if v.r.Partial && v.r.ScannedSince == 0 {
+			unknownCoverage = true
 		}
 		out.Hits = append(out.Hits, v.r.Hits...)
 		out.Sessions = append(out.Sessions, v.r.Sessions...)
@@ -704,6 +745,14 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 	}
 	if !available {
 		return out, ErrNoIndex
+	}
+	if missingPublished {
+		out.Partial = true
+		unknownCoverage = true
+		out.Note = JoinNote(out.Note, searchSourceUnavailableNote)
+	}
+	if unknownCoverage {
+		out.ScannedSince = 0
 	}
 	return FinishSearch(out, q), nil
 }

@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -299,5 +300,55 @@ func TestCombinedStaleSourceDoesNotBlockPushArchive(t *testing.T) {
 	}
 	if _, cached, err := arch.Store.Cached(ctx, "d1", "antigravity-acp:a2"); err != nil || !cached {
 		t.Fatalf("healthy ACP session a2 was not pushed while Wake was stale: cached=%v err=%v", cached, err)
+	}
+}
+
+type searchErrSource struct {
+	*memSource
+}
+
+func (s *searchErrSource) Search(ctx context.Context, q SearchQuery) (LocalSearchResult, error) {
+	if s.err != nil {
+		return LocalSearchResult{}, s.err
+	}
+	return ScanSearch(ctx, s.memSource, q)
+}
+
+func TestCombinedSearchReportsPartialWhenMissingSourceHasPublishedSessions(t *testing.T) {
+	n := newNetwork(t)
+	desk := n.machine("d1", "desk")
+	wake := &searchErrSource{memSource: newSource()}
+	acp := newSource()
+	wake.put("codex:w1", "Wake 1", 1000, "wakeneedle")
+	acp.put("antigravity-acp:a1", "ACP 1", 2000, "acpneedle")
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+	desk.SyncLocal(ctx)
+
+	// Simulate restart where Wake index is temporarily missing (ErrNoIndex),
+	// while sessions.db still holds the published Wake session codex:w1.
+	if err := desk.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	desk.open("d1", "desk")
+	wake.err = ErrNoIndex
+	desk.Source = &Combined{Wake: wake, ACP: acp}
+	desk.SyncLocal(ctx)
+
+	res, err := desk.LocalSearch(ctx, SearchQuery{Terms: []string{"wakeneedle"}, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Partial || !strings.Contains(res.Note, searchSourceUnavailableNote) {
+		t.Fatalf("LocalSearch with missing Wake source and published Wake session = %+v, want partial=true and unavailable note", res)
+	}
+
+	// Filtering strictly to the healthy source (agent=antigravity-acp) has no published
+	// matching sessions on the missing Wake source, so it stays complete (partial=false).
+	resACP, err := desk.LocalSearch(ctx, SearchQuery{Terms: []string{"acpneedle"}, Agent: "antigravity-acp", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resACP.Partial || len(resACP.Hits) != 1 {
+		t.Fatalf("LocalSearch scoped to healthy ACP = %+v, want 1 hit partial=false", resACP)
 	}
 }
