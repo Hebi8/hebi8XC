@@ -3,6 +3,8 @@ package sessions
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -35,6 +37,34 @@ type ForgetResult struct {
 	Key     string   `json:"key"`
 	Pending []string `json:"pending,omitempty"`
 	Errors  []string `json:"errors,omitempty"`
+}
+
+// PurgedPage is the answer of GET /v1/sessions/purged on the control socket.
+type PurgedPage struct {
+	Sessions []PurgedEntry `json:"sessions"`
+	Next     string        `json:"next,omitempty"`
+}
+
+type purgedCursor struct {
+	Node string `json:"n"`
+	Key  string `json:"k"`
+}
+
+func (c purgedCursor) String() string {
+	raw, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func parsePurgedCursor(text string) (purgedCursor, error) {
+	var c purgedCursor
+	raw, err := base64.RawURLEncoding.DecodeString(text)
+	if err == nil {
+		err = json.Unmarshal(raw, &c)
+	}
+	if err != nil || c.Node == "" || c.Key == "" {
+		return purgedCursor{}, errors.New("after is not a valid cursor")
+	}
+	return c, nil
 }
 
 func (s *Service) copyEvictionEnabled() bool {
@@ -849,4 +879,58 @@ func (s *Service) deliverPendingForget(ctx context.Context, node, key, peerID st
 	if err := s.Store.AckPendingForget(context.WithoutCancel(ctx), node, key, peerID); err != nil {
 		s.Log.Warn("acknowledging pending forget failed", "peer", p.Name, "node", node, "key", key, "err", err)
 	}
+}
+
+// Purged returns a keyset-paginated page of explicit forget tombstones
+// (purged=1 or pending_forget=1) recorded in this node's store, ordered by
+// (node_id ASC, key ASC).
+func (s *Service) Purged(ctx context.Context, after string, limit int) (PurgedPage, error) {
+	var afterNode, afterKey string
+	if after != "" {
+		c, err := parsePurgedCursor(after)
+		if err != nil {
+			return PurgedPage{}, err
+		}
+		afterNode, afterKey = c.Node, c.Key
+	}
+	if limit < 1 {
+		limit = MaxPage
+	}
+	limit = min(limit, MaxPage)
+	entries, err := s.Store.PurgedSessions(ctx, afterNode, afterKey, limit+1)
+	if err != nil {
+		return PurgedPage{}, err
+	}
+	next := ""
+	if len(entries) > limit {
+		entries = entries[:limit]
+		last := entries[len(entries)-1]
+		next = purgedCursor{Node: last.NodeID, Key: last.Key}.String()
+	}
+	if entries == nil {
+		entries = []PurgedEntry{}
+	}
+	var peerNames map[string]string
+	for i := range entries {
+		if entries[i].Node != "" {
+			continue
+		}
+		if entries[i].NodeID == s.Self.ID {
+			entries[i].Node = s.Self.Name
+			continue
+		}
+		if s.Peers != nil {
+			if peerNames == nil {
+				peers := s.Peers()
+				peerNames = make(map[string]string, len(peers))
+				for _, p := range peers {
+					if p.ID != "" && p.Name != "" {
+						peerNames[p.ID] = p.Name
+					}
+				}
+			}
+			entries[i].Node = peerNames[entries[i].NodeID]
+		}
+	}
+	return PurgedPage{Sessions: entries, Next: next}, nil
 }

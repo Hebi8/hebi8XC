@@ -236,6 +236,11 @@ func (s *Service) ControlRoutes(mux *http.ServeMux) {
 		res, err := s.Forget(r.Context(), uq.Get("node"), key)
 		answer(w, res, err)
 	})
+	mux.HandleFunc("GET /v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		pg, err := s.Purged(r.Context(), q.Get("after"), limitParam(q.Get("limit"), MaxPage))
+		answer(w, pg, err)
+	})
 	mux.HandleFunc("GET /v1/sessions/export", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)

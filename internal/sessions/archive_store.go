@@ -1833,6 +1833,45 @@ func (s *Store) PurgedKeys(ctx context.Context, node string) (map[string]bool, e
 	return out, rows.Err()
 }
 
+// PurgedEntry is one explicit forget tombstone returned by GET /v1/sessions/purged.
+type PurgedEntry struct {
+	NodeID        string `json:"node_id"`
+	Node          string `json:"node"`
+	Key           string `json:"key"`
+	Purged        bool   `json:"purged"`
+	PendingForget bool   `json:"pending_forget"`
+}
+
+// PurgedSessions returns up to limit explicit forget tombstones (purged=1 or
+// pending_forget=1) strictly after (afterNode, afterKey), ordered by
+// (node ASC, key ASC).
+func (s *Store) PurgedSessions(ctx context.Context, afterNode, afterKey string, limit int) ([]PurgedEntry, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT ss.node, COALESCE(n.name, ''), ss.key, ss.purged, ss.pending_forget
+		FROM session_state ss
+		LEFT JOIN nodes n ON n.node = ss.node
+		WHERE (ss.purged = 1 OR ss.pending_forget = 1)
+		  AND (ss.node > ? OR (ss.node = ? AND ss.key > ?))
+		ORDER BY ss.node ASC, ss.key ASC
+		LIMIT ?`, afterNode, afterNode, afterKey, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []PurgedEntry
+	for rows.Next() {
+		var e PurgedEntry
+		if err := rows.Scan(&e.NodeID, &e.Node, &e.Key, &e.Purged, &e.PendingForget); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // ArchiveCursorNodes returns every archive peer id we have pulled an archive feed from.
 func (s *Store) ArchiveCursorNodes(ctx context.Context) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT archive_node FROM archive_cursors ORDER BY archive_node`)
