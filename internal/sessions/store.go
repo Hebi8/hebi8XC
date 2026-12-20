@@ -181,6 +181,9 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 		}
 	}
 
+	if _, err := s.db.Exec(webSchema); err != nil {
+		return closeOnErr(err)
+	}
 	if _, err := s.Epoch(); err != nil {
 		return closeOnErr(fmt.Errorf("%s: %w", path, err))
 	}

@@ -4,6 +4,8 @@ Updated on 2026-12-05. How things work is in [design.md](design.md); this page s
 
 ## What exists
 
+- **Opt-in webchat source.** Local `--webchat` ingestion joins the session feed, search, archive copies and explicit forget. The origin keeps revisions. Older peers may only show the transcript. Capture, account policy and identifying a trusted human submission remain the collector's responsibility.
+
 - **Nodes.** Each machine has a node with a fixed id, a name (`h8c name`) and an Ed25519 key.
 - **Same user = same GitHub account.** `h8c login` registers the node's key on the account as an SSH signing key titled `hebi8xc: <name> (<id>)`. Nodes read the account's public key list, keep a cache of it and need no token afterwards. Keys can also be trusted by hand for machines without internet access.
 - **Discovery.** mDNS on the LAN, the Tailscale peer list, remembered addresses and `--peer`. Addresses that do not answer are asked less often.

@@ -40,17 +40,18 @@ func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.L
 		return nil, nil, err
 	}
 	svc := &sessions.Service{
-		Self:    sessions.Peer{ID: ident.ID, Name: ident.Name, Version: buildinfo.String(), Archive: o.archive},
-		Store:   store,
-		Archive: o.archive,
-		Now:     time.Now,
-		Log:     log,
+		Self:          sessions.Peer{ID: ident.ID, Name: ident.Name, Version: buildinfo.String(), Archive: o.archive},
+		Store:         store,
+		Archive:       o.archive,
+		WebchatIngest: o.webchat,
+		Now:           time.Now,
+		Log:           log,
 	}
 	if !o.archive && o.copyCacheMB > 0 {
 		svc.CopyCacheBytes = int64(o.copyCacheMB) << 20
 	}
 	closeAll := func() { store.Close() }
-	combined := &sessions.Combined{}
+	combined := &sessions.Combined{Web: sessions.NewWebIndex(store, ident.ID)}
 	svc.Source = combined
 	acpDir := o.acpDir
 	if acpDir == "" {

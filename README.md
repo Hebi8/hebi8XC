@@ -101,6 +101,8 @@ Sessions of a machine that is off are still listed, as they were when it was las
 - The index is the one Wake uses itself, at Wake's default place. `--wake-db` points `h8c` at another.
 - Antigravity ACP sessions are also read directly from `~/.gemini/antigravity-acp/conversations` (override with `--acp-dir`), without Wake. They appear as `antigravity-acp`; if Wake has the same native session ID, the ACP copy wins. Only user and assistant text is included.
 
+Optional [webchat ingestion](docs/design.md#local-webchat-ingestion) uses `h8c up --webchat` and the private control socket. Only enable it on the origin that should publish the selected conversations to your other trusted nodes. A local collector supplies the messages. No browser profile or provider login is required by h8c. Inspect the result with `h8c sessions --agent webchat --json`, then `h8c show NODE/KEY --all --json` for the event timeline.
+
 A machine without Wake still lists and reads the sessions of the others. The index is read-only to `h8c`, and it never leaves the machine as a whole: other nodes get the list of sessions, and the text of a session when someone reads it.
 
 ## Web

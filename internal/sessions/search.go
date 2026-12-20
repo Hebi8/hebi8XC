@@ -652,10 +652,9 @@ func searchSource(ctx context.Context, src Source, q SearchQuery) (LocalSearchRe
 
 func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult, error) {
 	hasPublishedForSource := func(srcIdx int) bool {
-		wantACP := srcIdx == 1
 		if q.LocalSessions != nil {
 			for _, sess := range q.LocalSessions {
-				if strings.HasPrefix(sess.Key, "antigravity-acp:") != wantACP {
+				if sourceIndex(sess.Key) != srcIdx {
 					continue
 				}
 				if !q.SessionMatch(sess) {
@@ -672,7 +671,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			return false
 		}
 		for key := range q.AllowedKeys {
-			if strings.HasPrefix(key, "antigravity-acp:") == wantACP {
+			if sourceIndex(key) == srcIdx {
 				return true
 			}
 		}
@@ -684,10 +683,13 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 		r LocalSearchResult
 		e error
 	}
-	ch := make(chan result, 2)
+	ch := make(chan result, len(c.sources()))
 	count := 0
 	missingPublished := false
-	for i, src := range []Source{c.Wake, c.ACP} {
+	for i, src := range c.sources() {
+		if i == 2 && q.LocalSessions != nil && !hasPublishedForSource(i) {
+			continue
+		}
 		if src == nil {
 			if hasPublishedForSource(i) {
 				missingPublished = true
@@ -700,7 +702,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			if q.LocalSessions != nil {
 				sourceQuery.LocalSessions = []Session{}
 				for _, sess := range q.LocalSessions {
-					if strings.HasPrefix(sess.Key, "antigravity-acp:") == (i == 1) {
+					if sourceIndex(sess.Key) == i {
 						sourceQuery.LocalSessions = append(sourceQuery.LocalSessions, sess)
 					}
 				}

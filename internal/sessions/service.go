@@ -43,7 +43,8 @@ type Service struct {
 	// exchanged with peers that speak the same one.
 	Protocol int
 	// Archive runs this node as an archive (full mirror) node.
-	Archive bool
+	Archive       bool
+	WebchatIngest bool
 	// CopyCacheBytes caps total cached cross-node message copies on non-archive
 	// nodes (0 disables size eviction; ignored when Archive is true).
 	CopyCacheBytes int64
