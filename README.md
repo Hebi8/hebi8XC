@@ -1,5 +1,9 @@
 # hebi8XC
 
+**Web Task prototype** · [Three-repository setup and client findings](https://github.com/Hebi8/hebi8-spine/blob/poc/gemini-webtask/docs/webtask/README.md) · [Local ingestion contract](docs/design.md#local-webchat-ingestion)
+
+This branch adds an opt-in local control-socket receiver. See the linked guide for the matching Spine and Orbit branches and a disposable demo.
+
 A LAN-first network of one user's own machines, with no central server. Every machine runs a node; nodes find each other, prove they belong to the same user and connect directly, and each shares what it knows about the AI coding agent sessions on its machine.
 
 Nodes find each other, check that they belong to the same GitHub account, and show the agent sessions of every machine from any of them. The command is `h8c`.
