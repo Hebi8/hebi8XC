@@ -3,6 +3,7 @@ package link
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -339,5 +340,30 @@ func TestArchivePushBodyLimit(t *testing.T) {
 	}
 	if received.Load() != 0 {
 		t.Fatalf("untrusted caller reached push handler and delivered %d bytes", received.Load())
+	}
+}
+
+func TestCallCancelMidHandshakeNoRace(t *testing.T) {
+	a, b := newSide(t), newSide(t)
+	a.trust(t, b)
+	b.trust(t, a)
+	addr := b.serve(t)
+
+	for i := 0; i < 20; i++ {
+		c, err := NewClient(a.auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		verify := c.cfg.VerifyConnection
+		c.cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			// Cancel just before client.go stores trusted so hc.Do can return
+			// concurrently with the background addTLS goroutine.
+			cancel()
+			return verify(cs)
+		}
+		var out ed25519.PublicKey
+		_, _ = c.Call(ctx, addr, "GET", "/whoami", nil, &out)
+		cancel()
 	}
 }
