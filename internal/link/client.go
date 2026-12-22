@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync/atomic"
 )
 
 // Client makes authenticated requests to other nodes.
@@ -47,14 +48,16 @@ func (c *Client) Get(ctx context.Context, addr, path string, out any, maxReply i
 }
 
 func (c *Client) call(ctx context.Context, addr, method, path string, in, out any, maxReply int64) (ed25519.PublicKey, error) {
-	var trusted ed25519.PublicKey
+	var trusted atomic.Pointer[ed25519.PublicKey]
 	cfg := c.cfg.Clone()
 	verify := cfg.VerifyConnection
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
 		if err := verify(cs); err != nil {
 			return err
 		}
-		trusted, _ = peerKey(cs)
+		if k, err := peerKey(cs); err == nil && k != nil {
+			trusted.Store(&k)
+		}
 		return nil
 	}
 	hc := &http.Client{
@@ -81,23 +84,27 @@ func (c *Client) call(ctx context.Context, addr, method, path string, in, out an
 	}
 
 	resp, err := hc.Do(req)
+	var peer ed25519.PublicKey
+	if p := trusted.Load(); p != nil {
+		peer = *p
+	}
 	if err != nil {
 		// A peer that rejects our certificate does so after our side of the
 		// TLS 1.3 handshake is done, so its alert arrives here.
-		if trusted != nil && isCertificateAlert(err) {
-			return trusted, fmt.Errorf("%w: %v", ErrRejected, err)
+		if peer != nil && isCertificateAlert(err) {
+			return peer, fmt.Errorf("%w: %v", ErrRejected, err)
 		}
-		return trusted, err
+		return peer, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusForbidden {
-		return trusted, ErrRejected
+		return peer, ErrRejected
 	}
 	if resp.StatusCode != http.StatusOK {
 		said, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return trusted, &StatusError{Status: resp.StatusCode, Message: strings.TrimSpace(string(said))}
+		return peer, &StatusError{Status: resp.StatusCode, Message: strings.TrimSpace(string(said))}
 	}
-	return trusted, json.NewDecoder(io.LimitReader(resp.Body, maxReply)).Decode(out)
+	return peer, json.NewDecoder(io.LimitReader(resp.Body, maxReply)).Decode(out)
 }
 
 // isCertificateAlert reports whether err is a TLS alert from the peer saying

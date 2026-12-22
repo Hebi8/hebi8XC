@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     env:
       TAG: ${{ github.ref_name }}
       ARTIFACTS_DIR: /tmp/h8c-artifacts
@@ -25,20 +28,117 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
 
-      - name: Run quality gates
-        run: |
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          go test -race ./...
-
-      - name: Build release targets
+      - name: Run fast deterministic gates
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "tag $TAG is not a valid SemVer tag" >&2
             exit 1
           fi
+          test -z "$(git status --porcelain)"
+          test -z "$(gofmt -l .)"
+
+      - name: Check verified CI run for this SHA
+        id: ci-reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          empty_wait="${CI_REUSE_EMPTY_WAIT_SEC:-5}"
+          max_wait="${CI_REUSE_MAX_WAIT_SEC:-300}"
+          poll_sec="${CI_REUSE_POLL_SEC:-10}"
+          output_file="${GITHUB_OUTPUT:-/dev/null}"
+
+          emit() {
+            echo "reuse=$1" >> "$output_file"
+            echo "ci-reuse: reuse=$1 (${2:-})"
+          }
+
+          fetch_latest_run() {
+            local raw
+            if ! raw="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20" 2>/dev/null)"; then
+              return 2
+            fi
+            printf '%s' "$raw" | jq -c '
+              [.workflow_runs[]? | select(.event == "push" or .event == "workflow_dispatch")]
+              | sort_by((.run_started_at // .created_at // ""), .id)
+              | reverse
+              | .[0] // empty
+            '
+          }
+
+          run_json=""
+          rc=0
+          run_json="$(fetch_latest_run)" || rc=$?
+          if (( rc != 0 )); then
+            emit false "API error on initial poll"
+            exit 0
+          fi
+
+          if [[ -z "$run_json" ]]; then
+            sleep "$empty_wait"
+            rc=0
+            run_json="$(fetch_latest_run)" || rc=$?
+            if (( rc != 0 )); then
+              emit false "API error on retry poll"
+              exit 0
+            fi
+            if [[ -z "$run_json" ]]; then
+              emit false "no push/workflow_dispatch CI run found for ${GITHUB_SHA}"
+              exit 0
+            fi
+          fi
+
+          deadline=$(( $(date +%s) + max_wait ))
+          while true; do
+            status="$(printf '%s' "$run_json" | jq -r '.status // ""')"
+            conclusion="$(printf '%s' "$run_json" | jq -r '.conclusion // ""')"
+            run_id="$(printf '%s' "$run_json" | jq -r '.id // ""')"
+            if [[ "$status" == "completed" ]]; then
+              break
+            fi
+            now="$(date +%s)"
+            if (( now >= deadline )); then
+              emit false "CI run ${run_id} still ${status} after ${max_wait}s"
+              exit 0
+            fi
+            sleep "$poll_sec"
+            rc=0
+            run_json="$(fetch_latest_run)" || rc=$?
+            if (( rc != 0 || ${#run_json} == 0 )); then
+              emit false "API error or empty response while polling run ${run_id}"
+              exit 0
+            fi
+          done
+
+          if [[ "$conclusion" != "success" ]]; then
+            emit false "CI run ${run_id} concluded ${conclusion}"
+            exit 0
+          fi
+
+          if ! jobs_raw="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" 2>/dev/null)"; then
+            emit false "API error fetching jobs for run ${run_id}"
+            exit 0
+          fi
+
+          job_ok="$(printf '%s' "$jobs_raw" | jq -r '(.jobs // []) | any((.name == "Test" or .name == "test") and .conclusion == "success")')"
+          if [[ "$job_ok" == "true" ]]; then
+            emit true "verified run ${run_id} job Test/test success"
+          else
+            emit false "run ${run_id} missing successful Test/test job"
+          fi
+
+      - name: Run Go vet & race tests
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Build release targets
+        run: |
+          set -euo pipefail
           test -z "$(git status --porcelain)"
           rm -rf "$ARTIFACTS_DIR" "$STAGE_DIR"
           mkdir -p "$ARTIFACTS_DIR/dist" "$STAGE_DIR"
@@ -76,12 +176,21 @@ jobs:
             )
           }
 
-          build_tar linux amd64
-          build_tar linux arm64
-          build_darwin_raw amd64
-          build_darwin_raw arm64
-          build_zip windows amd64
-          build_zip windows arm64
+          pids=()
+          build_tar linux amd64 & pids+=($!)
+          build_tar linux arm64 & pids+=($!)
+          build_darwin_raw amd64 & pids+=($!)
+          build_darwin_raw arm64 & pids+=($!)
+          build_zip windows amd64 & pids+=($!)
+          build_zip windows arm64 & pids+=($!)
+
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=$?
+          done
+          if (( rc != 0 )); then
+            exit "$rc"
+          fi
 
           test -z "$(git status --porcelain)"
 
