@@ -44,6 +44,8 @@ type Service struct {
 	Protocol int
 	// Archive runs this node as an archive (full mirror) node.
 	Archive bool
+	// WebchatIngest enables POST /v1/sessions/webchat on control.sock only.
+	WebchatIngest bool
 	// CopyCacheBytes caps total cached cross-node message copies on non-archive
 	// nodes (0 disables size eviction; ignored when Archive is true).
 	CopyCacheBytes int64
@@ -605,20 +607,41 @@ func (s *Service) localMessages(ctx context.Context, key string, after int64, li
 	if s.Source == nil {
 		return messagesPage{}, ErrNotFound
 	}
-	epoch, err := s.Store.FeedEpoch()
-	if err != nil {
-		return messagesPage{}, err
-	}
-	sess, rev, ok, err := s.Store.Lookup(ctx, s.Self.ID, key)
-	if err != nil {
-		return messagesPage{}, err
-	}
-	if !ok {
-		return messagesPage{}, ErrNotFound
-	}
-	msgs, more, err := s.Source.Messages(ctx, key, after, limit, PageBudget)
-	if err != nil {
-		return messagesPage{}, err
+	var (
+		epoch string
+		sess  Session
+		rev   int64
+		msgs  []Message
+		more  bool
+		ok    bool
+		err   error
+	)
+	if strings.HasPrefix(key, "webchat:") {
+		var meta sessionMeta
+		epoch, meta, ok, msgs, more, err = s.Store.readWebchatSnapshot(ctx, s.Self.ID, key, after, limit, PageBudget)
+		if err != nil {
+			return messagesPage{}, err
+		}
+		if !ok || meta.Gone {
+			return messagesPage{}, ErrNotFound
+		}
+		sess, rev = meta.Session, meta.Rev
+	} else {
+		epoch, err = s.Store.FeedEpoch()
+		if err != nil {
+			return messagesPage{}, err
+		}
+		sess, rev, ok, err = s.Store.Lookup(ctx, s.Self.ID, key)
+		if err != nil {
+			return messagesPage{}, err
+		}
+		if !ok {
+			return messagesPage{}, ErrNotFound
+		}
+		msgs, more, err = s.Source.Messages(ctx, key, after, limit, PageBudget)
+		if err != nil {
+			return messagesPage{}, err
+		}
 	}
 	if msgs == nil {
 		msgs = []Message{}
@@ -1009,7 +1032,23 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	if err != nil {
 		return Reading{}, err
 	}
-	meta, ok, err := s.Store.lookupMeta(ctx, n.ID, key)
+	var (
+		meta sessionMeta
+		ok   bool
+		msgs []Message
+		more bool
+	)
+	webSnap := n.Self && strings.HasPrefix(key, "webchat:")
+	if webSnap {
+		_, meta, ok, msgs, more, err = s.Store.readWebchatSnapshot(ctx, n.ID, key, after, limit, PageBudget)
+		if err == nil && !ok {
+			meta, ok, err = s.Store.lookupMeta(ctx, n.ID, key)
+		} else if err == nil && meta.Gone {
+			ok = false
+		}
+	} else {
+		meta, ok, err = s.Store.lookupMeta(ctx, n.ID, key)
+	}
 	if err != nil {
 		return Reading{}, err
 	}
@@ -1019,15 +1058,15 @@ func (s *Service) read(ctx context.Context, node, key string, after int64, limit
 	sess, rev, gone := meta.Session, meta.expectedRev(), meta.Gone
 	out := Reading{Session: entry(sess, n, nodes, gone), Rev: rev}
 
-	var msgs []Message
-	var more bool
 	if n.Self && !gone {
 		if s.Source == nil {
 			return Reading{}, ErrNoIndex
 		}
 		out.From = "local"
-		if msgs, more, err = s.Source.Messages(ctx, key, after, limit, PageBudget); err != nil {
-			return Reading{}, err
+		if !webSnap {
+			if msgs, more, err = s.Source.Messages(ctx, key, after, limit, PageBudget); err != nil {
+				return Reading{}, err
+			}
 		}
 		out.Format = messageFormat(msgs)
 		out.StructureLevel = structureLevel(sess, msgs)
@@ -1277,6 +1316,9 @@ func (s *Service) fetchCopyWithReconcile(ctx context.Context, p Peer, key string
 				return Cached{}, false, errFidelityDowngrade
 			}
 		} else {
+			if strings.HasPrefix(key, "webchat:") && pg.Rev != rev {
+				return Cached{}, false, ErrFeedChanged
+			}
 			// A growing session can change between pages. Keep the first
 			// revision and the lowest format so a later read can refresh it.
 			format = min(format, pg.Format)

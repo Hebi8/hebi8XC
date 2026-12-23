@@ -605,7 +605,7 @@ func (s *Service) fetchCopyFromArchive(ctx context.Context, archivePeer Peer, ta
 				}
 			}
 		} else {
-			if copyEpoch != "" && pg.Epoch != "" && pg.Epoch != copyEpoch {
+			if (copyEpoch != "" && pg.Epoch != "" && pg.Epoch != copyEpoch) || (strings.HasPrefix(key, "webchat:") && pg.Rev != rev) {
 				return Cached{}, false, ErrFeedChanged
 			}
 			format = min(format, pg.Format)

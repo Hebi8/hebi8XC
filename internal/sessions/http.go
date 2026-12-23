@@ -226,6 +226,9 @@ func answerPush(w http.ResponseWriter, v any, err error) {
 // whole network, and a session to read.
 func (s *Service) ControlRoutes(mux *http.ServeMux) {
 	s.ReadRoutes(mux)
+	if s.WebchatIngest {
+		mux.HandleFunc("POST /v1/sessions/webchat", s.receiveWebchat)
+	}
 	mux.HandleFunc("POST /v1/sessions/forget", func(w http.ResponseWriter, r *http.Request) {
 		uq := r.URL.Query()
 		key := uq.Get("key")

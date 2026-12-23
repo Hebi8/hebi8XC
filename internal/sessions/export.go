@@ -224,12 +224,17 @@ func (s *Store) prepareExportSession(ctx context.Context, source Source, c Chang
 			}
 		}
 	}
-	degraded := !c.Deleted && c.Structure < previousLevel
+	authWebchat := c.Reader == "webchat"
+	degraded := !c.Deleted && !authWebchat && c.Structure < previousLevel
 	var current []exportMessage
 	changed, renumbered := c.Deleted, false
+	matchedKnown := 0
 	for _, m := range messages {
 		old, exists := known[m.Seq]
-		lower := exists && m.Structure < old.structured
+		if exists {
+			matchedKnown++
+		}
+		lower := !authWebchat && exists && m.Structure < old.structured
 		if lower {
 			degraded = true
 			if logged {
@@ -250,6 +255,10 @@ func (s *Store) prepareExportSession(ctx context.Context, source Source, c Chang
 			renumbered = renumbered || (exists && (old.role != m.Role || old.time != m.Time))
 		}
 		current = append(current, exportMessage{message: m, print: print, downgraded: lower})
+	}
+	if !c.Deleted && authWebchat && matchedKnown < len(known) {
+		changed = true
+		renumbered = true
 	}
 	if logged && degraded && renumbered {
 		renumbered = false

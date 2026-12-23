@@ -412,13 +412,31 @@ func MatchMessage(q SearchQuery, s Session, m Message) []SearchHit {
 	base := SearchHit{Agent: s.Agent, ProjectPath: s.ProjectPath, Key: s.Key, ID: m.ID, Time: m.Time, Kind: m.Kind, Title: s.Title, Project: s.Project, UpdatedAt: s.UpdatedAt}
 	body := q.textMatch(m.Text)
 	thinking := m.Thinking != "" && q.textMatch(m.Thinking)
+	artifactText := ""
+	if !body && !thinking {
+		for _, a := range m.Artifacts {
+			if a.Title != "" && q.textMatch(a.Title) {
+				artifactText = a.Title
+				break
+			}
+			if a.Content != "" && q.textMatch(a.Content) {
+				artifactText = a.Content
+				break
+			}
+		}
+	}
+	artifact := artifactText != ""
 	callFilter := q.CallFilter()
 	var out []SearchHit
-	if !callFilter && (body || thinking) {
+	if !callFilter && (body || thinking || artifact) {
 		h := base
 		text := m.Text
 		if !body {
-			text = m.Thinking
+			if thinking {
+				text = m.Thinking
+			} else {
+				text = artifactText
+			}
 		}
 		h.Snippet = Snippet(text, q.Terms)
 		out = append(out, h)
@@ -446,7 +464,7 @@ func MatchMessage(q SearchQuery, s Session, m Message) []SearchHit {
 		}
 		input := q.textMatch(c.Input)
 		output := len(q.Terms) > 0 && c.Output != "" && q.textMatch(c.Output)
-		if !(input || output || (callFilter && (body || thinking))) {
+		if !(input || output || (callFilter && (body || thinking || artifact))) {
 			continue
 		}
 		// With no call filter an empty query lists messages, not every call too.
@@ -463,8 +481,10 @@ func MatchMessage(q SearchQuery, s Session, m Message) []SearchHit {
 				text = c.Output
 			} else if body {
 				text = m.Text
-			} else {
+			} else if thinking {
 				text = m.Thinking
+			} else {
+				text = artifactText
 			}
 		}
 		h.Snippet = Snippet(text, q.Terms)
@@ -615,10 +635,14 @@ func ScanSearch(ctx context.Context, source Source, q SearchQuery) (out LocalSea
 					missing[s.Key] = s.UpdatedAt
 				}
 				if len(m.Calls) > 0 {
+					callLimit := 16 << 10
+					if s.Reader == "webchat" || strings.HasPrefix(s.Key, "webchat:") {
+						callLimit = 64 << 10
+					}
 					calls := slices.Clone(m.Calls)
 					for i := range calls {
-						calls[i].Input, _ = cutBytes(calls[i].Input, 16<<10)
-						calls[i].Output, _ = cutBytes(calls[i].Output, 16<<10)
+						calls[i].Input, _ = cutBytes(calls[i].Input, callLimit)
+						calls[i].Output, _ = cutBytes(calls[i].Output, callLimit)
 					}
 					m.Calls = calls
 				}
@@ -652,10 +676,9 @@ func searchSource(ctx context.Context, src Source, q SearchQuery) (LocalSearchRe
 
 func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult, error) {
 	hasPublishedForSource := func(srcIdx int) bool {
-		wantACP := srcIdx == 1
 		if q.LocalSessions != nil {
 			for _, sess := range q.LocalSessions {
-				if strings.HasPrefix(sess.Key, "antigravity-acp:") != wantACP {
+				if sourceIndex(sess.Key) != srcIdx {
 					continue
 				}
 				if !q.SessionMatch(sess) {
@@ -672,7 +695,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			return false
 		}
 		for key := range q.AllowedKeys {
-			if strings.HasPrefix(key, "antigravity-acp:") == wantACP {
+			if sourceIndex(key) == srcIdx {
 				return true
 			}
 		}
@@ -684,10 +707,13 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 		r LocalSearchResult
 		e error
 	}
-	ch := make(chan result, 2)
+	ch := make(chan result, len(c.sources()))
 	count := 0
 	missingPublished := false
-	for i, src := range []Source{c.Wake, c.ACP} {
+	for i, src := range c.sources() {
+		if i == 2 && q.LocalSessions != nil && !hasPublishedForSource(i) {
+			continue
+		}
 		if src == nil {
 			if hasPublishedForSource(i) {
 				missingPublished = true
@@ -700,7 +726,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			if q.LocalSessions != nil {
 				sourceQuery.LocalSessions = []Session{}
 				for _, sess := range q.LocalSessions {
-					if strings.HasPrefix(sess.Key, "antigravity-acp:") == (i == 1) {
+					if sourceIndex(sess.Key) == i {
 						sourceQuery.LocalSessions = append(sourceQuery.LocalSessions, sess)
 					}
 				}

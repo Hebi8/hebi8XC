@@ -47,19 +47,20 @@ type Message struct {
 	Structure int `json:"-"` // local source level, not a protocol field
 	// ID grows from one message of a session to the next. It is the cursor
 	// for reading a session in pages and has no other meaning.
-	ID           int64  `json:"id"`
-	Seq          int64  `json:"seq"`                 // number of the message as the agent's own tools show it
-	Sidechain    string `json:"sidechain,omitempty"` // set for messages of a side thread, such as a subagent's
-	Role         string `json:"role"`
-	Time         int64  `json:"time,omitempty"` // Unix milliseconds, 0 if unknown
-	Text         string `json:"text"`
-	Truncated    bool   `json:"truncated,omitempty"` // Text is only the beginning
-	Kind         string `json:"kind,omitempty"`
-	Thinking     string `json:"thinking,omitempty"`
-	Calls        []Call `json:"calls,omitempty"`
-	CallsDropped int    `json:"calls_dropped,omitempty"`
-	Usage        *Usage `json:"usage,omitempty"`
-	Model        string `json:"model,omitempty"`
+	ID           int64         `json:"id"`
+	Seq          int64         `json:"seq"`                 // number of the message as the agent's own tools show it
+	Sidechain    string        `json:"sidechain,omitempty"` // set for messages of a side thread, such as a subagent's
+	Role         string        `json:"role"`
+	Time         int64         `json:"time,omitempty"` // Unix milliseconds, 0 if unknown
+	Text         string        `json:"text"`
+	Truncated    bool          `json:"truncated,omitempty"` // Text is only the beginning
+	Kind         string        `json:"kind,omitempty"`
+	Thinking     string        `json:"thinking,omitempty"`
+	Calls        []Call        `json:"calls,omitempty"`
+	Artifacts    []WebArtifact `json:"artifacts,omitempty"`
+	CallsDropped int           `json:"calls_dropped,omitempty"`
+	Usage        *Usage        `json:"usage,omitempty"`
+	Model        string        `json:"model,omitempty"`
 }
 
 // Call is a tool invocation, with its result nested in the message that made it.

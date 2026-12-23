@@ -300,6 +300,10 @@ func buildChunkMetaEncoded(items []encodedMessage) (minTS, maxTS, flags int64, g
 		}
 		addGrams(grams, m.Text)
 		addGrams(grams, m.Thinking)
+		for _, a := range m.Artifacts {
+			addGrams(grams, a.Title)
+			addGrams(grams, a.Content)
+		}
 		if len(m.Calls) > 0 {
 			flags |= flagHasCalls
 			for _, c := range m.Calls {

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/link"
@@ -1339,7 +1340,7 @@ func (s *Service) verifyLocalPrefix(ctx context.Context, cand pushCandidate) (ma
 			format = pg.Format
 			level = pg.StructureLevel
 		} else {
-			if pg.Epoch != epoch {
+			if pg.Epoch != epoch || (strings.HasPrefix(cand.Key, "webchat:") && pg.Rev != rev) {
 				return false, false, "", 0, 0, nil, ErrFeedChanged
 			}
 			format = min(format, pg.Format)
@@ -1384,7 +1385,7 @@ func (s *Service) pushDeltaSession(ctx context.Context, p Peer, cand pushCandida
 		if err != nil {
 			return false, false, &pushLocalError{err: err}
 		}
-		if pg.Epoch != epoch {
+		if pg.Epoch != epoch || (strings.HasPrefix(cand.Key, "webchat:") && pg.Rev != rev) {
 			return false, false, ErrFeedChanged
 		}
 		format := prefixFormat
@@ -1473,7 +1474,7 @@ func (s *Service) pushOneSession(ctx context.Context, p Peer, cand pushCandidate
 			}
 			epoch = pg.Epoch
 			rev = pg.Rev
-		} else if pg.Epoch != epoch {
+		} else if pg.Epoch != epoch || (strings.HasPrefix(cand.Key, "webchat:") && pg.Rev != rev) {
 			return false, ErrFeedChanged
 		}
 		req := pushMessagesRequest{

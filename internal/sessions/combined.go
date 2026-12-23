@@ -9,15 +9,27 @@ import (
 	"sync"
 )
 
-// Combined publishes Wake and ACP sessions. An ACP-native copy wins over Wake's antigravity:<id>:
+// Combined publishes Wake, ACP and locally imported web sessions. An ACP-native copy wins over Wake's antigravity:<id>:
 // the native database is current without waiting for Wake to refresh.
 // Titles and paths are not identities: only the same native id is deduplicated.
 type Combined struct {
-	Wake, ACP Source
-	mu        sync.Mutex
-	last      map[int][]Session
-	covered   [2]bool
-	stale     error
+	Wake, ACP, Web Source
+	mu             sync.Mutex
+	last           map[int][]Session
+	covered        [3]bool
+	stale          error
+}
+
+func (c *Combined) sources() [3]Source { return [3]Source{c.Wake, c.ACP, c.Web} }
+
+func sourceIndex(key string) int {
+	switch {
+	case strings.HasPrefix(key, "antigravity-acp:"):
+		return 1
+	case strings.HasPrefix(key, "webchat:"):
+		return 2
+	}
+	return 0
 }
 
 func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
@@ -27,16 +39,28 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 		c.last = make(map[int][]Session)
 	}
 	c.stale = nil
-	c.covered = [2]bool{}
+	c.covered = [3]bool{}
 	all := make(map[string]Session)
 	var missing error
 	var firstErr error
 	available := false
-	for i, source := range []Source{c.Wake, c.ACP} {
+	for i, source := range c.sources() {
 		if source == nil {
 			continue
 		}
 		list, err := source.Sessions(ctx)
+		if i == 2 && err == nil && len(list) == 0 {
+			keep := false
+			if wa, ok := source.(interface {
+				HasAny(context.Context) (bool, error)
+			}); ok {
+				keep, err = wa.HasAny(ctx)
+			}
+			if err == nil && !keep {
+				delete(c.last, i)
+				continue
+			}
+		}
 		if err != nil {
 			if previous, ok := c.last[i]; ok {
 				list = previous
@@ -88,12 +112,8 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 func (c *Combined) CoversKey(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	idx := 0
-	src := c.Wake
-	if strings.HasPrefix(key, "antigravity-acp:") {
-		idx = 1
-		src = c.ACP
-	}
+	idx := sourceIndex(key)
+	src := c.sources()[idx]
 	if !c.covered[idx] {
 		return false
 	}
@@ -111,10 +131,7 @@ func (c *Combined) Stale() error {
 }
 
 func (c *Combined) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]Message, bool, error) {
-	source := c.Wake
-	if strings.HasPrefix(key, "antigravity-acp:") {
-		source = c.ACP
-	}
+	source := c.sources()[sourceIndex(key)]
 	if source == nil {
 		return nil, false, ErrNotFound
 	}
@@ -137,16 +154,13 @@ func (c *Combined) isHiddenWakeDuplicate(key string) bool {
 	return false
 }
 
-// AroundStart routes --around index seeks by antigravity-acp: prefix while
+// AroundStart routes --around index seeks by key prefix while
 // rejecting Wake antigravity:<id> duplicates hidden by an ACP-native copy.
 func (c *Combined) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
 	if c.isHiddenWakeDuplicate(key) {
 		return 0, 0, false, ErrNotFound
 	}
-	source := c.Wake
-	if strings.HasPrefix(key, "antigravity-acp:") {
-		source = c.ACP
-	}
+	source := c.sources()[sourceIndex(key)]
 	if source == nil {
 		return 0, 0, false, ErrNotFound
 	}

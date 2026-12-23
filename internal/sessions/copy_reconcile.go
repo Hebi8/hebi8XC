@@ -8,7 +8,7 @@ import (
 )
 
 func msgHasStructure(m Message) bool {
-	return m.Kind != "" || len(m.Calls) > 0 || m.CallsDropped > 0 || m.Thinking != "" || m.Usage != nil || m.Model != ""
+	return m.Kind != "" || len(m.Calls) > 0 || len(m.Artifacts) > 0 || m.CallsDropped > 0 || m.Thinking != "" || m.Usage != nil || m.Model != ""
 }
 
 func msgHasLevel2(m Message) bool {
@@ -232,6 +232,9 @@ func (s *Service) maybeReconcileDegradedCopy(
 		prefixHash: prefixHash,
 	}
 	if !s.Archive || !cached || !have.Complete || copyEpoch == "" || have.Epoch != copyEpoch {
+		return passthru, nil
+	}
+	if strings.HasPrefix(key, "webchat:") && newFidelity >= have.Fidelity {
 		return passthru, nil
 	}
 

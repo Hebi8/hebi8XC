@@ -1131,6 +1131,9 @@ func (s *Store) applyArchiveSelf(ctx context.Context, tx *sql.Tx, self, archiveN
 // cached copies, emits a tombstone at next local rev in sessions, and marks
 // session_state.purged=1 so SetLocal never re-imports key.
 func purgeLocalInTx(ctx context.Context, tx *sql.Tx, self, key string) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM webchat_messages WHERE node = ? AND key = ?`, self, key); err != nil {
+		return err
+	}
 	for _, table := range []string{"archived_self", "content"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, self, key); err != nil {
 			return err

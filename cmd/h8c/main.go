@@ -39,7 +39,7 @@ const usage = `usage: h8c [--data-dir DIR] <command>
   login                  log in to GitHub and register this node's key there
   up [--listen ADDR] [--peer HOST[:PORT]]... [--discover LIST] [--user ID]
      [--wake-db PATH] [--wake-cli PATH] [--web ADDR|none]
-     [--archive] [--copy-cache-mb N]
+     [--archive] [--copy-cache-mb N] [--webchat]
                          run the node in the foreground
   peers [--json]         list the nodes the running node knows
   id                     show this node's id, name, public key and account
@@ -150,6 +150,7 @@ type upOptions struct {
 	wakeCLI     string
 	acpDir      string
 	web         string // "" and "none" leave the web interface off
+	webchat     bool
 	archive     bool
 	copyCacheMB int
 }
@@ -165,6 +166,7 @@ func up(dir string, args []string) error {
 	fs.StringVar(&o.wakeCLI, "wake-cli", "", "wake-cli, to keep the index current (default: the one on PATH)")
 	fs.StringVar(&o.web, "web", "127.0.0.1:"+strconv.Itoa(node.DefaultPort+1),
 		"address of the web interface: 127.0.0.1, localhost or [::1], and a port; none turns it off")
+	fs.BoolVar(&o.webchat, "webchat", true, "accept webchat sessions on the local control socket")
 	fs.BoolVar(&o.archive, "archive", false, "run this node as an archive (full mirror) node")
 	fs.IntVar(&o.copyCacheMB, "copy-cache-mb", 256, "maximum size in MiB of cached peer copies on a non-archive node (0 disables eviction)")
 	fs.Func("peer", "address of another node, HOST[:PORT]; may be repeated", func(v string) error {
