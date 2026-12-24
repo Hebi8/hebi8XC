@@ -10,7 +10,7 @@ Go may not be on PATH: `export PATH=$HOME/.local/go/bin:$PATH`.
 
 ```sh
 go build -o h8c ./cmd/h8c     # build
-go test ./...                 # test (add -race when touching node, link or peers)
+go test -race -count=1 ./...  # deterministic race test gate (enforced on PRs and master)
 go vet ./...                  # vet
 gofmt -l .                    # must print nothing; fix with gofmt -w .
 GOOS=darwin go build ./... && GOOS=windows go build ./...   # must keep building

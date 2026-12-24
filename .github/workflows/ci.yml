@@ -45,13 +45,5 @@ jobs:
             exit "$rc"
           fi
 
-      - name: Run tests
-        run: |
-          set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            mapfile -t non_race_pkgs < <(go list ./... | grep -Ev '/internal/(node|link|peers)(/|$)')
-            CGO_ENABLED=0 go test "${non_race_pkgs[@]}"
-            go test -race ./internal/node/... ./internal/link/... ./internal/peers/...
-          else
-            go test -race ./...
-          fi
+      - name: Run race tests
+        run: go test -race -count=1 ./...
