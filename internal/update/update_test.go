@@ -1072,7 +1072,7 @@ Signature=adhoc
 TeamIdentifier=not set
 `
 	gotAdHoc := ParseCodeSignOutput(adhoc)
-	if !gotAdHoc.AdHoc || gotAdHoc.Authority != "" || gotAdHoc.Identifier != "h8c" {
+	if !gotAdHoc.AdHoc || gotAdHoc.Authority != "" || gotAdHoc.Identifier != "h8c" || gotAdHoc.TeamIdentifier != "" {
 		t.Errorf("ParseCodeSignOutput(adhoc) = %+v", gotAdHoc)
 	}
 
@@ -1083,10 +1083,31 @@ Signature size=1688
 Authority=alice local signing
 Authority=Alice Intermediate CA
 Authority=Alice Root CA
+TeamIdentifier=Not Set
 `
 	gotChain := ParseCodeSignOutput(chain)
-	if gotChain.AdHoc || !gotChain.Signed || gotChain.Authority != "alice local signing" || gotChain.Identifier != "io.github.hebi8.h8c" {
+	if gotChain.AdHoc || !gotChain.Signed || gotChain.Authority != "alice local signing" || gotChain.Identifier != "io.github.hebi8.h8c" || gotChain.TeamIdentifier != "" {
 		t.Errorf("ParseCodeSignOutput(chain) = %+v", gotChain)
+	}
+
+	devID := `Executable=/Users/alice/.local/bin/h8c
+Identifier=io.github.hebi8.h8c
+Format=Mach-O thin (arm64)
+Signature size=9056
+Authority=Developer ID Application: Example Org (TEAM123456)
+Authority=Developer ID Certification Authority
+Authority=Apple Root CA
+TeamIdentifier=TEAM123456
+`
+	gotDevID := ParseCodeSignOutput(devID)
+	if gotDevID.AdHoc || !gotDevID.Signed || gotDevID.Authority != "Developer ID Application: Example Org (TEAM123456)" ||
+		gotDevID.Identifier != "io.github.hebi8.h8c" || gotDevID.TeamIdentifier != "TEAM123456" {
+		t.Errorf("ParseCodeSignOutput(devID) = %+v", gotDevID)
+	}
+
+	emptyTeam := ParseCodeSignOutput("Identifier=io.github.hebi8.h8c\nAuthority=alice local signing\nTeamIdentifier=\n")
+	if emptyTeam.TeamIdentifier != "" {
+		t.Errorf("ParseCodeSignOutput(emptyTeam).TeamIdentifier = %q, want empty", emptyTeam.TeamIdentifier)
 	}
 }
 
@@ -1280,12 +1301,12 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if !res.Updated || !res.CodeSigned || res.CodeSignIdentity != "alice local signing" {
 			t.Fatalf("unexpected result: %+v", res)
 		}
-		if len(*cmds) != 5 {
-			t.Fatalf("expected 5 codesign calls (-dvvv, -d -r-, --verify, --force, --verify), got %v", *cmds)
+		if len(*cmds) != 6 {
+			t.Fatalf("expected 6 codesign calls (-dvvv exec, -d -r-, --verify, -dvvv staged, --force, --verify), got %v", *cmds)
 		}
 		wantSignPrefix := []string{"--force", "--sign", "alice local signing", "--identifier", "io.github.hebi8.h8c"}
-		if !reflect.DeepEqual((*cmds)[3].args[:5], wantSignPrefix) {
-			t.Errorf("codesign args = %v, want prefix %v", (*cmds)[3].args, wantSignPrefix)
+		if !reflect.DeepEqual((*cmds)[4].args[:5], wantSignPrefix) {
+			t.Errorf("codesign args = %v, want prefix %v", (*cmds)[4].args, wantSignPrefix)
 		}
 		if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newBin) {
 			t.Errorf("execPath content = %q, want %q", got, newBin)
@@ -1344,8 +1365,8 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "no identity found") {
 			t.Fatalf("err = %v, want no identity found error", err)
 		}
-		if len(*cmds) != 4 {
-			t.Fatalf("expected 4 codesign calls, got %v", *cmds)
+		if len(*cmds) != 5 {
+			t.Fatalf("expected 5 codesign calls (-dvvv exec, -d -r-, --verify, -dvvv staged, --force), got %v", *cmds)
 		}
 		if got, _ := os.ReadFile(execPath); string(got) != "macho-original-tcc-granted" {
 			t.Errorf("original binary was clobbered after fallback signing failure: %q", string(got))
@@ -1369,15 +1390,15 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err != nil {
 			t.Fatal(err)
 		}
-		if len(*cmds) != 3 {
-			t.Fatalf("expected 3 codesign calls (-dvvv, -d -r-, --force), got %v", *cmds)
+		if len(*cmds) != 4 {
+			t.Fatalf("expected 4 codesign calls (-dvvv exec, -d -r-, -dvvv staged, --force), got %v", *cmds)
 		}
-		if (*cmds)[2].args[4] != DefaultCodeSignIdentifier {
-			t.Errorf("identifier = %q, want %q", (*cmds)[2].args[4], DefaultCodeSignIdentifier)
+		if (*cmds)[3].args[4] != DefaultCodeSignIdentifier {
+			t.Errorf("identifier = %q, want %q", (*cmds)[3].args[4], DefaultCodeSignIdentifier)
 		}
 	})
 
-	t.Run("ad-hoc signature skips re-signing", func(t *testing.T) {
+	t.Run("ad-hoc signature skips re-signing when staged is also ad-hoc", func(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
@@ -1392,8 +1413,222 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.CodeSigned || len(*cmds) != 1 {
-			t.Fatalf("expected only inspect call and CodeSigned=false, got res=%+v cmds=%v", res, *cmds)
+		if res.CodeSigned || len(*cmds) != 2 {
+			t.Fatalf("expected inspect calls for exec and staged with CodeSigned=false, got res=%+v cmds=%v", res, *cmds)
+		}
+	})
+
+	t.Run("developer id preservation and migration matrix", func(t *testing.T) {
+		const (
+			adhocSig   = "Identifier=h8c\nSignature=adhoc\nTeamIdentifier=not set\n"
+			selfSigned = "Identifier=io.github.hebi8.h8c\nSignature size=1688\nAuthority=hebi8xc local signing\nTeamIdentifier=not set\n"
+			selfCustom = "Identifier=com.alice.custom.h8c\nSignature size=1688\nAuthority=hebi8xc local signing\nTeamIdentifier=not set\n"
+			devIDTeamA = "Identifier=io.github.hebi8.h8c\nSignature size=9056\nAuthority=Developer ID Application: Example Org (TEAM123456)\nAuthority=Developer ID Certification Authority\nTeamIdentifier=TEAM123456\n"
+			devIDTeamB = "Identifier=io.github.hebi8.h8c\nSignature size=9056\nAuthority=Developer ID Application: Other Org (OTHER99999)\nAuthority=Developer ID Certification Authority\nTeamIdentifier=OTHER99999\n"
+			devIDBadID = "Identifier=com.other.tool\nSignature size=9056\nAuthority=Developer ID Application: Example Org (TEAM123456)\nTeamIdentifier=TEAM123456\n"
+			devIDReqA  = `anchor apple generic and identifier "io.github.hebi8.h8c" and certificate leaf[subject.OU] = "TEAM123456"`
+			selfReq    = `identifier "io.github.hebi8.h8c" and certificate leaf = H"0123456789abcdef0123456789abcdef01234567"`
+			devIDAuthA = "Developer ID Application: Example Org (TEAM123456)"
+		)
+
+		cases := []struct {
+			name            string
+			installedSig    string // empty means unsigned ("code object is not signed at all")
+			installedReq    string
+			stagedSig       string // empty means unsigned
+			strictVerifyErr error
+			reqVerifyPasses bool
+			signErr         error
+			wantErr         string
+			wantUpdated     bool
+			wantCodeSigned  bool
+			wantIdentity    string
+			wantSignCalled  bool
+			wantStrictCheck bool
+		}{
+			{
+				name:            "ad-hoc installed + valid Developer ID staged preserves signature",
+				installedSig:    adhocSig,
+				stagedSig:       devIDTeamA,
+				wantUpdated:     true,
+				wantCodeSigned:  true,
+				wantIdentity:    devIDAuthA,
+				wantStrictCheck: true,
+			},
+			{
+				name:            "unsigned installed + valid Developer ID staged preserves signature",
+				installedSig:    "",
+				stagedSig:       devIDTeamA,
+				wantUpdated:     true,
+				wantCodeSigned:  true,
+				wantIdentity:    devIDAuthA,
+				wantStrictCheck: true,
+			},
+			{
+				name:            "ad-hoc installed + corrupt Developer ID staged aborts without replacing",
+				installedSig:    adhocSig,
+				stagedSig:       devIDTeamA,
+				strictVerifyErr: errors.New("invalid signature"),
+				wantErr:         "verifying pre-signed release binary",
+				wantStrictCheck: true,
+			},
+			{
+				name:            "ad-hoc installed + Developer ID staged with unexpected identifier aborts",
+				installedSig:    adhocSig,
+				stagedSig:       devIDBadID,
+				wantErr:         "unexpected identifier",
+				wantStrictCheck: true,
+			},
+			{
+				name:            "legacy self-signed installed + valid Developer ID staged migrates without re-signing",
+				installedSig:    selfSigned,
+				installedReq:    selfReq,
+				stagedSig:       devIDTeamA,
+				wantUpdated:     true,
+				wantCodeSigned:  true,
+				wantIdentity:    devIDAuthA,
+				wantStrictCheck: true,
+			},
+			{
+				name:            "legacy self-signed with custom identifier + valid Developer ID staged migrates without re-signing",
+				installedSig:    selfCustom,
+				installedReq:    selfReq,
+				stagedSig:       devIDTeamA,
+				wantUpdated:     true,
+				wantCodeSigned:  true,
+				wantIdentity:    devIDAuthA,
+				wantStrictCheck: true,
+			},
+			{
+				name:            "legacy self-signed installed + corrupt Developer ID staged aborts without re-signing",
+				installedSig:    selfSigned,
+				installedReq:    selfReq,
+				stagedSig:       devIDTeamA,
+				strictVerifyErr: errors.New("modified code directory"),
+				wantErr:         "verifying pre-signed release binary",
+				wantStrictCheck: true,
+			},
+			{
+				name:            "Developer ID installed + same TeamIdentifier staged satisfies existing requirement",
+				installedSig:    devIDTeamA,
+				installedReq:    devIDReqA,
+				stagedSig:       devIDTeamA,
+				reqVerifyPasses: true,
+				wantUpdated:     true,
+				wantCodeSigned:  true,
+				wantIdentity:    devIDAuthA,
+			},
+			{
+				name:           "Developer ID installed + mismatched different TeamIdentifier staged does not bypass existingReq",
+				installedSig:   devIDTeamA,
+				installedReq:   devIDReqA,
+				stagedSig:      devIDTeamB,
+				signErr:        errors.New("no identity found"),
+				wantErr:        "no identity found",
+				wantSignCalled: true,
+			},
+			{
+				name:           "Developer ID installed + mismatched different TeamIdentifier staged fails post-sign verification",
+				installedSig:   devIDTeamA,
+				installedReq:   devIDReqA,
+				stagedSig:      devIDTeamB,
+				wantErr:        "verifying re-signed binary against existing designated requirement",
+				wantSignCalled: true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c", "macho-original")
+				resolvedExec := execPath
+				if r, err := filepath.EvalSymlinks(execPath); err == nil {
+					resolvedExec = r
+				}
+				u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+
+				var sawSign, sawStrict bool
+				u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+					*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+					if name != "codesign" || len(args) == 0 {
+						return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
+					}
+					switch args[0] {
+					case "-dvvv":
+						target := args[len(args)-1]
+						sig := tc.stagedSig
+						if target == execPath || target == resolvedExec {
+							sig = tc.installedSig
+						}
+						if sig == "" {
+							return "", target + ": code object is not signed at all\n", errors.New("exit status 1")
+						}
+						return "", sig, nil
+					case "-d":
+						return "designated => " + tc.installedReq + "\n", "Executable=" + resolvedExec + "\n", nil
+					case "--verify":
+						target := args[len(args)-1]
+						if target == execPath || target == resolvedExec {
+							t.Errorf("codesign --verify ran on execPath instead of staged binary")
+						}
+						if cur, _ := os.ReadFile(execPath); string(cur) != "macho-original" {
+							t.Errorf("execPath was modified before codesign --verify completed")
+						}
+						if len(args) == 3 && args[1] == "--strict" {
+							sawStrict = true
+							if tc.strictVerifyErr != nil {
+								return "", tc.strictVerifyErr.Error(), tc.strictVerifyErr
+							}
+							return "", "", nil
+						}
+						if len(args) == 3 && strings.HasPrefix(args[1], "-R=") {
+							if tc.reqVerifyPasses {
+								return "", "", nil
+							}
+							return "", "test-requirement: code failed to satisfy specified code requirement(s)\n", errors.New("exit status 3")
+						}
+						return "", "", fmt.Errorf("unexpected verify args: %v", args)
+					case "--force":
+						sawSign = true
+						if tc.signErr != nil {
+							return "", tc.signErr.Error(), tc.signErr
+						}
+						return "", "", nil
+					default:
+						return "", "", fmt.Errorf("unexpected codesign args: %v", args)
+					}
+				}
+
+				res, err := u.Run(context.Background(), Options{NoRestart: true})
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("err = %v, want substring %q (cmds=%v)", err, tc.wantErr, *cmds)
+					}
+					if got, _ := os.ReadFile(execPath); string(got) != "macho-original" {
+						t.Errorf("original binary was modified on error: %q", string(got))
+					}
+					if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "h8c" {
+						t.Errorf("staged file leaked after error: %v", entries)
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("unexpected error: %v (cmds=%v)", err, *cmds)
+					}
+					if res.Updated != tc.wantUpdated || res.CodeSigned != tc.wantCodeSigned || res.CodeSignIdentity != tc.wantIdentity {
+						t.Fatalf("res = %+v, want Updated=%v CodeSigned=%v CodeSignIdentity=%q",
+							res, tc.wantUpdated, tc.wantCodeSigned, tc.wantIdentity)
+					}
+					if got, _ := os.ReadFile(execPath); !bytes.Equal(got, newBin) {
+						t.Errorf("execPath content = %q, want %q", got, newBin)
+					}
+				}
+				if sawSign != tc.wantSignCalled {
+					t.Errorf("sawSign = %v, want %v (cmds=%v)", sawSign, tc.wantSignCalled, *cmds)
+				}
+				if sawStrict != tc.wantStrictCheck {
+					t.Errorf("sawStrict = %v, want %v (cmds=%v)", sawStrict, tc.wantStrictCheck, *cmds)
+				}
+			})
 		}
 	})
 
@@ -1641,7 +1876,7 @@ func TestServiceRestartMatrix(t *testing.T) {
 			t.Fatalf("unexpected res: %+v", res)
 		}
 		wantKick := recordedCmd{name: "launchctl", args: []string{"kickstart", "-k", "gui/501/io.github.hebi8.h8c"}}
-		if len(*cmds) != 3 || !reflect.DeepEqual((*cmds)[2], wantKick) {
+		if len(*cmds) != 4 || !reflect.DeepEqual((*cmds)[3], wantKick) {
 			t.Errorf("cmds = %v, want %v", *cmds, wantKick)
 		}
 	})
@@ -1662,7 +1897,7 @@ func TestServiceRestartMatrix(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.ServiceAction != "skipped" || len(*cmds) != 2 || len(res.Warnings) == 0 {
+		if res.ServiceAction != "skipped" || len(*cmds) != 3 || len(res.Warnings) == 0 {
 			t.Fatalf("expected skipped without kickstart; res=%+v cmds=%v", res, *cmds)
 		}
 	})
@@ -1818,7 +2053,7 @@ func TestInspectWindowsActionsAndSymlinkAndUnsignedDarwin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.Updated || res.CodeSigned || len(*cmds) != 1 {
+		if !res.Updated || res.CodeSigned || len(*cmds) != 2 {
 			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
 		}
 	})

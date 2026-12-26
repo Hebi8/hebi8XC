@@ -12,11 +12,12 @@ const DefaultCodeSignIdentifier = "io.github.hebi8.h8c"
 
 // CodeSignInfo is the parsed subset of `codesign -dvvv` stderr output.
 type CodeSignInfo struct {
-	Signed     bool
-	AdHoc      bool
-	Signature  string
-	Identifier string
-	Authority  string
+	Signed         bool
+	AdHoc          bool
+	Signature      string
+	Identifier     string
+	Authority      string
+	TeamIdentifier string
 }
 
 // ParseCodeSignOutput parses the stderr output of `codesign -dvvv <binary>`.
@@ -39,6 +40,11 @@ func ParseCodeSignOutput(output string) CodeSignInfo {
 			if val != "" && info.Authority == "" {
 				info.Authority = val
 				info.Signed = true
+			}
+		} else if val, ok := strings.CutPrefix(line, "TeamIdentifier="); ok {
+			val = strings.TrimSpace(val)
+			if val != "" && !strings.EqualFold(val, "not set") {
+				info.TeamIdentifier = val
 			}
 		}
 	}
@@ -77,14 +83,17 @@ func ParseDesignatedRequirement(stdout, stderr string) string {
 	return implicit
 }
 
-func (u *Updater) inspectCodeSign(ctx context.Context, execPath string) (CodeSignInfo, error) {
-	stdout, stderr, err := u.runCmd(ctx, "codesign", "-dvvv", execPath)
+func (u *Updater) inspectCodeSign(ctx context.Context, path string) (CodeSignInfo, error) {
+	stdout, stderr, err := u.runCmd(ctx, "codesign", "-dvvv", path)
 	if err != nil {
+		if ctx.Err() != nil {
+			return CodeSignInfo{}, ctx.Err()
+		}
 		combined := strings.ToLower(stderr + "\n" + stdout)
 		if strings.Contains(combined, "not signed") {
 			return CodeSignInfo{}, nil
 		}
-		return CodeSignInfo{}, formatCmdError("inspecting macOS code signature of existing binary", stderr, err)
+		return CodeSignInfo{}, formatCmdError("inspecting macOS code signature", stderr, err)
 	}
 
 	// codesign -dvvv writes signature details to stderr.
@@ -129,10 +138,22 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 	var signIdentity, existingReq string
 	if overrideIdentity != "" {
 		signIdentity = overrideIdentity
-	} else {
-		if info.AdHoc || info.Authority == "" {
-			return false, "", nil
+	} else if info.AdHoc || info.Authority == "" {
+		stagedInfo, err := u.inspectCodeSign(ctx, stagedPath)
+		if err != nil {
+			return false, "", err
 		}
+		if !stagedInfo.AdHoc && stagedInfo.Authority != "" {
+			if _, verifyStderr, verifyErr := u.runCmd(ctx, "codesign", "--verify", "--strict", stagedPath); verifyErr != nil {
+				return false, "", formatCmdError("verifying pre-signed release binary", verifyStderr, verifyErr)
+			}
+			if stagedInfo.Identifier != "" && stagedInfo.Identifier != DefaultCodeSignIdentifier {
+				return false, "", fmt.Errorf("verifying pre-signed release binary: unexpected identifier %q (want %q)", stagedInfo.Identifier, DefaultCodeSignIdentifier)
+			}
+			return true, stagedInfo.Authority, nil
+		}
+		return false, "", nil
+	} else {
 		// If the staged binary (for example, a pre-signed official CI archive)
 		// already satisfies the installed binary's designated code requirement,
 		// macOS TCC grants carry over with no local signing key required.
@@ -148,6 +169,24 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 			}
 			if ctx.Err() != nil {
 				return false, "", ctx.Err()
+			}
+		}
+		// Self-signed -> Developer ID migration: when the installed binary was
+		// signed without a TeamIdentifier (e.g., a legacy local self-signed
+		// certificate) and the staged release carries a valid Developer ID
+		// signature with a matching identifier, preserve the official signature
+		// instead of overwriting it with the legacy certificate.
+		if info.TeamIdentifier == "" {
+			stagedInfo, err := u.inspectCodeSign(ctx, stagedPath)
+			if err != nil {
+				return false, "", err
+			}
+			if !stagedInfo.AdHoc && stagedInfo.Authority != "" && stagedInfo.TeamIdentifier != "" &&
+				(stagedInfo.Identifier == identifier || stagedInfo.Identifier == DefaultCodeSignIdentifier) {
+				if _, verifyStderr, verifyErr := u.runCmd(ctx, "codesign", "--verify", "--strict", stagedPath); verifyErr != nil {
+					return false, "", formatCmdError("verifying pre-signed release binary", verifyStderr, verifyErr)
+				}
+				return true, stagedInfo.Authority, nil
 			}
 		}
 		signIdentity = info.Authority
