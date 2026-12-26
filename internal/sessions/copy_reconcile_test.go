@@ -275,7 +275,11 @@ func TestSameRevRecoveryAfterDegradedReconcileBackoff(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			net.now = net.now.Add(2*Interval + time.Second)
+			wait := Interval + time.Second
+			if mode == "mirror" {
+				wait = 2*Interval + time.Second
+			}
+			net.now = net.now.Add(wait)
 			syncRound()
 			if cpRec, ok, _ := arch.Store.Cached(ctx, "o1", key); !ok || cpRec.Rev != 2 || cpRec.Format != 1 || cpRec.StructureLevel == nil || *cpRec.StructureLevel != 2 {
 				t.Fatalf("same-rev recovery failed after backoff expired: %+v", cpRec)
