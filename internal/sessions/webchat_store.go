@@ -304,8 +304,8 @@ func (s *Store) ingestWebchat(ctx context.Context, req WebchatRequest) (WebchatR
 			tail := make([]encodedMessage, 0, len(preservedBoundary)+len(next)-divergeIdx)
 			tail = append(tail, preservedBoundary...)
 			tail = append(tail, encodedFromPrepared(next[divergeIdx:])...)
-			if len(tail) > 0 {
-				if err = addEncodedToCopyInTx(ctx, tx, req.NodeID, req.Key, webchatChunkGen, tail); err != nil {
+			for _, chunk := range splitEncodedChunks(tail) {
+				if _, err = insertEncodedChunkInTx(ctx, tx, req.NodeID, req.Key, webchatChunkGen, chunk); err != nil {
 					return resp, err
 				}
 			}

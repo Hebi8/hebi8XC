@@ -1442,7 +1442,10 @@ func clampMessageWith(m Message, callBytes, callsBudget int) Message {
 			a.Content, clipped = cutBytes(a.Content, maxArtifactBytes)
 			a.Truncated = a.Truncated || clipped
 			raw, _ := json.Marshal(a)
-			artSize += len(raw) + 1
+			if i > 0 {
+				artSize++
+			}
+			artSize += len(raw)
 			if artSize > maxArtifactsBudget {
 				m.ArtifactsDropped += len(artifacts) - i
 				artifacts = artifacts[:i]

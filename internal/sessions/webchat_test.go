@@ -376,6 +376,65 @@ func TestWebchatIncrementalChunks(t *testing.T) {
 	if !rEmpty.Changed || rEmpty.Count != 0 || len(chunkRows()) != 0 {
 		t.Fatalf("empty snapshot failed: %+v chunks=%v", rEmpty, chunkRows())
 	}
+
+	// Regression: editing msg 2 (with a 100 KiB artifact sealed in its own chunk)
+	// MUST NOT delete or rewrite the small unchanged prefix chunk (first_id = 1).
+	bigKey := "webchat:gemini:inc-big-prefix"
+	bigReq := WebchatRequest{
+		Key:   bigKey,
+		Title: "Big middle chunk",
+		Messages: []WebchatMessage{
+			{TurnKey: "t1", Seq: 1, Role: "user", Text: "short prefix turn", Time: flexTime(1700000001000)},
+			{
+				TurnKey: "t2", Seq: 2, Role: "assistant", Text: "large middle reply v1", Time: flexTime(1700000002000),
+				Artifacts: []WebArtifact{{ID: "a1", Kind: "doc", Title: "Large", Content: strings.Repeat("B", 100<<10)}},
+			},
+			{TurnKey: "t3", Seq: 3, Role: "user", Text: "short tail turn", Time: flexTime(1700000003000)},
+		},
+	}
+	postWebchat(t, desk.Service, bigReq, http.StatusOK)
+	var prefixChunkID int64
+	if err := desk.Store.db.QueryRowContext(ctx,
+		`SELECT chunk_id FROM message_chunks WHERE node=? AND key=? AND gen=0 AND first_id=1`,
+		desk.Self.ID, bigKey).Scan(&prefixChunkID); err != nil {
+		t.Fatalf("load prefix chunk id: %v", err)
+	}
+	if _, err := desk.Store.db.ExecContext(ctx, `
+		CREATE TEMP TABLE deleted_chunk_first_ids (first_id INTEGER NOT NULL);
+		CREATE TEMP TRIGGER track_deleted_chunks AFTER DELETE ON message_chunks BEGIN
+			INSERT INTO deleted_chunk_first_ids(first_id) VALUES (old.first_id);
+		END;`); err != nil {
+		t.Fatal(err)
+	}
+	bigReq.Messages[1].Text = "large middle reply v2"
+	postWebchat(t, desk.Service, bigReq, http.StatusOK)
+
+	var afterPrefixChunkID int64
+	if err := desk.Store.db.QueryRowContext(ctx,
+		`SELECT chunk_id FROM message_chunks WHERE node=? AND key=? AND gen=0 AND first_id=1`,
+		desk.Self.ID, bigKey).Scan(&afterPrefixChunkID); err != nil {
+		t.Fatalf("reload prefix chunk id: %v", err)
+	}
+	if afterPrefixChunkID != prefixChunkID {
+		t.Fatalf("small unchanged prefix chunk was rewritten: before=%d after=%d", prefixChunkID, afterPrefixChunkID)
+	}
+	drows, err := desk.Store.db.QueryContext(ctx, `SELECT first_id FROM deleted_chunk_first_ids ORDER BY rowid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deletedFirstIDs []int64
+	for drows.Next() {
+		var fid int64
+		if err := drows.Scan(&fid); err != nil {
+			drows.Close()
+			t.Fatal(err)
+		}
+		deletedFirstIDs = append(deletedFirstIDs, fid)
+	}
+	drows.Close()
+	if slices.Contains(deletedFirstIDs, int64(1)) {
+		t.Fatalf("mid-session edit deleted unchanged prefix chunk 1: deleted first_ids=%v", deletedFirstIDs)
+	}
 }
 
 func TestWebchatGen0Survival(t *testing.T) {
@@ -623,6 +682,24 @@ func TestWebchatSearchAndFileTools(t *testing.T) {
 	if res, err := desk.LocalSearch(ctx, fq); err != nil || res.Partial || len(res.Hits) != 1 {
 		t.Fatalf("failed file missing with Failed=true: %+v err=%v", res, err)
 	}
+
+	// Regression: Unicode case-insensitive project filtering matches ScanSearch (CAFÉ vs café).
+	uniKey := "webchat:gemini:unicode-proj"
+	postWebchat(t, desk.Service, WebchatRequest{
+		Key:         uniKey,
+		Project:     "CAFÉ",
+		ProjectPath: "/workspace/CAFÉ",
+		Messages: []WebchatMessage{
+			{TurnKey: "u1", Role: "user", Text: "ESPRESSO_TOKEN brewed", Time: flexTime(1700000020000)},
+		},
+	}, http.StatusOK)
+	uq := SearchQuery{Project: "café", Terms: []string{"ESPRESSO_TOKEN"}, Limit: 10}
+	if err := uq.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := desk.LocalSearch(ctx, uq); err != nil || res.Partial || len(res.Hits) != 1 || res.Hits[0].Key != uniKey {
+		t.Fatalf("unicode case-insensitive project search failed: %+v err=%v", res, err)
+	}
 }
 
 func TestWebchatLegacyMigration(t *testing.T) {
@@ -863,5 +940,33 @@ func TestArtifactsClampingIdempotency(t *testing.T) {
 	if !reflect.DeepEqual(cm, cm2) || nextPrefixHash("", cm) != nextPrefixHash("", cm2) {
 		t.Fatalf("budget clamp not idempotent: cm=%d/%d cm2=%d/%d",
 			len(cm.Artifacts), cm.ArtifactsDropped, len(cm2.Artifacts), cm2.ArtifactsDropped)
+	}
+
+	// 3. Exact 256 KiB JSON array boundary keeps all 4 artifacts; +1 byte drops the 4th.
+	emptyRaw, _ := json.Marshal(WebArtifact{Kind: "doc"})
+	// 4 elements in JSON array: "[" + 4*(len(emptyRaw)+contentLen) + 3 commas + "]" = maxArtifactsBudget.
+	// Adjust final element content length to hit maxArtifactsBudget exactly.
+	baseContentLen := (maxArtifactsBudget - 2 - 3 - 4*len(emptyRaw)) / 4
+	exactArts := make([]WebArtifact, 4)
+	for i := range 3 {
+		exactArts[i] = WebArtifact{Kind: "doc", Content: strings.Repeat("a", baseContentLen)}
+	}
+	prefixRaw, _ := json.Marshal(exactArts[:3])
+	// Remaining bytes for "," + elem4: maxArtifactsBudget - len(prefixRaw) - 1 (comma) = len(emptyRaw) + lastLen.
+	lastLen := maxArtifactsBudget - len(prefixRaw) - 1 - len(emptyRaw)
+	exactArts[3] = WebArtifact{Kind: "doc", Content: strings.Repeat("a", lastLen)}
+	exactJSON, _ := json.Marshal(exactArts)
+	if len(exactJSON) != maxArtifactsBudget {
+		t.Fatalf("test fixture setup error: exactJSON len=%d want=%d", len(exactJSON), maxArtifactsBudget)
+	}
+	cExact := clampMessage(Message{ID: 3, Seq: 3, Role: "assistant", Text: "exact", Kind: "text", Artifacts: exactArts})
+	if len(cExact.Artifacts) != 4 || cExact.ArtifactsDropped != 0 {
+		t.Fatalf("exact 256 KiB artifacts array dropped item: kept=%d dropped=%d", len(cExact.Artifacts), cExact.ArtifactsDropped)
+	}
+	overArts := slices.Clone(exactArts)
+	overArts[3].Content += "b"
+	cOver := clampMessage(Message{ID: 4, Seq: 4, Role: "assistant", Text: "over", Kind: "text", Artifacts: overArts})
+	if len(cOver.Artifacts) != 3 || cOver.ArtifactsDropped != 1 {
+		t.Fatalf("256 KiB + 1 byte artifacts array did not drop 4th item: kept=%d dropped=%d", len(cOver.Artifacts), cOver.ArtifactsDropped)
 	}
 }

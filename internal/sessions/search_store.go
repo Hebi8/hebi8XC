@@ -112,10 +112,6 @@ func (s *Store) SearchWebchat(ctx context.Context, self string, q SearchQuery) (
 		where = append(where, "s.agent = ?")
 		args = append(args, q.Agent)
 	}
-	if q.Project != "" {
-		where = append(where, `(s.project LIKE ? ESCAPE '\' OR s.project_path LIKE ? ESCAPE '\')`)
-		args = append(args, Like(q.Project), Like(q.Project))
-	}
 	if q.Since > 0 {
 		where = append(where, "s.updated_at >= ?")
 		args = append(args, q.Since)
@@ -145,10 +141,8 @@ func (s *Store) SearchWebchat(ctx context.Context, self string, q SearchQuery) (
 			srows.Close()
 			return out, err
 		}
-		if q.AllowedKeys != nil {
-			if _, ok := q.AllowedKeys[sc.sess.Key]; !ok {
-				continue
-			}
+		if !q.SessionMatch(sc.sess) {
+			continue
 		}
 		sessMap[sc.sess.Key] = sc
 	}
