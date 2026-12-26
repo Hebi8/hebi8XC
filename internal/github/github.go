@@ -190,12 +190,10 @@ func statusError(resp *http.Response, body []byte, now time.Time) error {
 	}
 	rem := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
 	isRateStatus := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
-	if rem == "0" || (isRateStatus && rem == "") || resp.StatusCode == http.StatusTooManyRequests {
+	if rem == "0" || isRateStatus {
 		if reset, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")), 10, 64); err == nil && reset > 0 {
 			e.Reset = time.Unix(reset, 0)
 		}
-	}
-	if isRateStatus || rem == "0" {
 		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), now); retryAfter.After(e.Reset) {
 			e.Reset = retryAfter
 		}

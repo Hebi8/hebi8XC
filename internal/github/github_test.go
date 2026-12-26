@@ -207,18 +207,27 @@ func TestRateLimitResetHeaders(t *testing.T) {
 			wantReset: now.Add(90 * time.Second),
 		},
 		{
-			name:   "403 secondary Retry-After ignores non-zero primary reset",
+			name:   "403 Retry-After later than X-RateLimit-Reset wins",
 			status: http.StatusForbidden,
 			headers: map[string]string{
 				"X-RateLimit-Remaining": "58",
 				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
-				"Retry-After":           "45",
+				"Retry-After":           "3600",
 			},
-			wantReset: now.Add(45 * time.Second),
+			wantReset: now.Add(time.Hour),
 		},
 		{
-			name:   "403 non-rate-limit keeps zero reset",
+			name:   "403 with X-RateLimit-Reset parses reset even when remaining is non-zero",
 			status: http.StatusForbidden,
+			headers: map[string]string{
+				"X-RateLimit-Remaining": "58",
+				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
+			},
+			wantReset: resetAt,
+		},
+		{
+			name:   "404 with non-zero remaining keeps zero reset",
+			status: http.StatusNotFound,
 			headers: map[string]string{
 				"X-RateLimit-Remaining": "58",
 				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),

@@ -335,6 +335,16 @@ func postTimeout(path string) time.Duration {
 	return sessionFetchTimeout
 }
 
+func (n *Node) checkPeerKey(p sessions.Peer, key ed25519.PublicKey) error {
+	want := sshkey.Marshal(key)
+	for _, known := range n.cfg.Table.List() {
+		if known.ID == p.ID && known.Key == want {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
+}
+
 // fetchFromPeer gets a page from a peer over the link. An address can pass
 // from one node to another; the answer only counts if it comes from the
 // key the peer is known by.
@@ -342,15 +352,18 @@ func (n *Node) fetchFromPeer(ctx context.Context, p sessions.Peer, path string, 
 	ctx, cancel := context.WithTimeout(ctx, sessionFetchTimeout)
 	defer cancel()
 	key, err := n.client.Get(ctx, p.Addr, path, out, sessions.MaxReply)
+	if len(key) > 0 {
+		if mismatch := n.checkPeerKey(p, key); mismatch != nil {
+			return mismatch
+		}
+	}
 	if err != nil {
 		return err
 	}
-	for _, known := range n.cfg.Table.List() {
-		if known.ID == p.ID && known.Key == sshkey.Marshal(key) {
-			return nil
-		}
+	if len(key) == 0 {
+		return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
 	}
-	return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
+	return nil
 }
 
 // postToPeer sends a POST JSON request to a peer over the link and verifies
@@ -359,15 +372,18 @@ func (n *Node) postToPeer(ctx context.Context, p sessions.Peer, path string, in,
 	ctx, cancel := context.WithTimeout(ctx, postTimeout(path))
 	defer cancel()
 	key, err := n.client.Call(ctx, p.Addr, http.MethodPost, path, in, out)
+	if len(key) > 0 {
+		if mismatch := n.checkPeerKey(p, key); mismatch != nil {
+			return mismatch
+		}
+	}
 	if err != nil {
 		return err
 	}
-	for _, known := range n.cfg.Table.List() {
-		if known.ID == p.ID && known.Key == sshkey.Marshal(key) {
-			return nil
-		}
+	if len(key) == 0 {
+		return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
 	}
-	return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
+	return nil
 }
 
 // noteReadable starts a round of the session module when a peer has become

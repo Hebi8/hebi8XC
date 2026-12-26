@@ -1768,7 +1768,11 @@ func TestPushArchiveHeadOfLineSkipAndConsecutiveAbort(t *testing.T) {
 		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); ok {
 			t.Fatal("failing claude:s2 unexpectedly marked cached")
 		}
-		if arch.isProbed(pushProvider("d1"), "d1", "claude:s2", 2) {
+		_, s2Rev, ok, err := desk.Store.Lookup(ctx, "d1", "claude:s2")
+		if err != nil || !ok {
+			t.Fatalf("lookup claude:s2 = ok:%v err:%v", ok, err)
+		}
+		if arch.isProbed(pushProvider("d1"), "d1", "claude:s2", s2Rev) {
 			t.Fatal("failing claude:s2 was wrongly marked probed")
 		}
 		if len(logs.warns()) == 0 {
@@ -1961,14 +1965,20 @@ func TestPushArchiveHeadOfLineSkipAndConsecutiveAbort(t *testing.T) {
 		}
 
 		// Round 4: unpaginated older archive returning only failing candidate -> (false, io.EOF).
-		feedEpoch, _ := desk.Store.FeedEpoch()
 		origFetch := desk.Fetch
 		desk.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
 			if strings.HasPrefix(path, "/v1/archive/push/state") {
-				raw, _ := json.Marshal(pushStateReply{
-					Epoch: feedEpoch, Cursor: 3, Synced: true, Paged: false, MoreCandidates: true,
-					Candidates: []pushCandidate{{Key: "claude:s3", Rev: 3}},
-				})
+				var st pushStateReply
+				if err := origFetch(ctx, p, path, &st); err != nil {
+					return err
+				}
+				if len(st.Candidates) != 1 || st.Candidates[0].Key != "claude:s3" {
+					t.Fatalf("unexpected real push/state candidates = %+v, want [claude:s3]", st.Candidates)
+				}
+				st.Paged = false
+				st.MoreCandidates = true
+				st.Next = nil
+				raw, _ := json.Marshal(st)
 				return json.Unmarshal(raw, out)
 			}
 			return origFetch(ctx, p, path, out)
