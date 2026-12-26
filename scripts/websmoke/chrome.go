@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -65,10 +66,14 @@ func startChrome(bin string) (*chrome, error) {
 	// --password-store=basic: without it Chrome asks the keyring of the
 	// desktop for the key of its cookie store, and where that does not
 	// answer every page that sets a cookie hangs.
-	c.cmd = exec.Command(bin, "--headless=new", "--remote-debugging-pipe", "--password-store=basic",
-		"--user-data-dir="+dir, "--no-first-run", "--no-default-browser-check", "--disable-gpu",
+	args := []string{"--headless=new", "--remote-debugging-pipe", "--password-store=basic",
+		"--user-data-dir=" + dir, "--no-first-run", "--no-default-browser-check", "--disable-gpu",
 		"--disable-background-networking", "--disable-component-update", "--disable-sync",
-		"--window-size=1280,900", "--lang=en-US")
+		"--window-size=1280,900", "--lang=en-US"}
+	if runtime.GOOS == "darwin" {
+		args = append(args, "-AppleShowScrollBars", "Always")
+	}
+	c.cmd = exec.Command(bin, args...)
 	c.cmd.ExtraFiles = []*os.File{toR, fromW}
 	if err := c.cmd.Start(); err != nil {
 		os.RemoveAll(dir)

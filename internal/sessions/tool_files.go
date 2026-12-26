@@ -6,10 +6,10 @@ import (
 	"strings"
 )
 
-// extractToolFiles maps explicit file-argument tools on webchat calls to File
-// records, resolving relative paths against cwd when cwd is absolute. Shell
-// commands and opaque MCP tools are never interpreted as file operations.
-func extractToolFiles(tool, input, cwd string) []File {
+// ExtractToolFiles maps explicit file-argument tools on calls to File records,
+// resolving relative paths against cwd when cwd is absolute. Shell commands and
+// opaque MCP tools are never interpreted as file operations.
+func ExtractToolFiles(tool, input, cwd string) []File {
 	var fields []string
 	op := "change"
 	switch tool {
@@ -66,7 +66,7 @@ func populateCallFiles(calls []Call, cwd string) ([]Call, bool) {
 		if len(out[i].Files) > 0 {
 			continue
 		}
-		if files := extractToolFiles(out[i].Tool, out[i].Input, cwd); len(files) > 0 {
+		if files := ExtractToolFiles(out[i].Tool, out[i].Input, cwd); len(files) > 0 {
 			out[i].Files = files
 			changed = true
 		}

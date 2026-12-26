@@ -293,41 +293,5 @@ func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, transcript
 // Only explicit file tools observed in ACP and CLI transcripts are mapped.
 // Shell commands and MCP calls remain opaque; their text is not a file manifest.
 func toolFiles(tool, input, cwd string) []sessions.File {
-	var fields []string
-	op := "change"
-	switch tool {
-	case "client_create_file", "client_edit_file":
-		fields = []string{"target_file"}
-	case "write_to_file", "replace_file_content":
-		fields = []string{"TargetFile"}
-	case "write_file", "edit_file":
-		fields = []string{"Path"}
-	case "client_view_file":
-		fields, op = []string{"absolute_path"}, "read"
-	case "view_file":
-		fields, op = []string{"AbsolutePath", "absolute_path"}, "read"
-	case "read_file":
-		fields, op = []string{"Path"}, "read"
-	default:
-		return nil
-	}
-	var args map[string]json.RawMessage
-	if json.Unmarshal([]byte(input), &args) != nil {
-		return nil
-	}
-	for _, field := range fields {
-		var path string
-		if json.Unmarshal(args[field], &path) != nil || strings.TrimSpace(path) == "" {
-			continue
-		}
-		var decoded string
-		if json.Unmarshal([]byte(path), &decoded) == nil {
-			path = decoded
-		}
-		if !filepath.IsAbs(path) && filepath.IsAbs(cwd) {
-			path = filepath.Join(cwd, path)
-		}
-		return []sessions.File{{Path: path, Op: op}}
-	}
-	return nil
+	return sessions.ExtractToolFiles(tool, input, cwd)
 }
