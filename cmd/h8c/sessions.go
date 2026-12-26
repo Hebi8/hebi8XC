@@ -322,7 +322,11 @@ func showSession(dir string, args []string, out io.Writer) error {
 	if *asJSON {
 		return printJSON(out, r)
 	}
+	formatReading(out, r)
+	return nil
+}
 
+func formatReading(out io.Writer, r sessions.Reading) {
 	fmt.Fprintf(out, "rev: %d\n", r.Rev)
 	if r.Moved {
 		fmt.Fprintln(out, "note: the anchor revision has moved")
@@ -425,7 +429,6 @@ func showSession(dir string, args []string, out io.Writer) error {
 	if r.Next > 0 {
 		fmt.Fprintf(out, "\nmore: h8c show %s --after %d\n", quoteArg(s.Ref), r.Next)
 	}
-	return nil
 }
 
 // quoteArg quotes a command line argument for a POSIX shell: in single

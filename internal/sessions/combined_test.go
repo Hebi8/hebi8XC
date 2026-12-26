@@ -372,145 +372,138 @@ func TestFreezeLegacyWakeAntigravityAndTotalOwnership(t *testing.T) {
 	n := newNetwork(t)
 	desk := n.machine("d1", "desk")
 
-	// Pre-upgrade state: Wake published antigravity:old1, a deleted tombstone
-	// antigravity:old-del, codex:c1, and ACP published antigravity-acp:a1.
-	// Also seed a remote node's antigravity:remote1 which must NOT be frozen for d1.
-	if _, err := desk.Store.SetLocal(ctx, "d1", []Session{
-		{Key: "antigravity:old1", Agent: "antigravity", Reader: "", Title: "Old Wake", Messages: 1, UpdatedAt: 1000},
-		{Key: "antigravity:old-del", Agent: "antigravity", Reader: "", Title: "Old Deleted", Messages: 1, UpdatedAt: 1000},
+	// Pre-upgrade state: live Wake old1, deleted tombstone old-del, ACP a1, codex c1, plus remote node's antigravity:remote1.
+	base := []Session{
+		{Key: "antigravity:old1", Agent: "antigravity", Title: "Old Wake", Messages: 1, UpdatedAt: 1000},
 		{Key: "antigravity-acp:a1", Agent: "antigravity-acp", Reader: "acp", Title: "ACP 1", Messages: 1, UpdatedAt: 1000},
-		{Key: "codex:c1", Agent: "codex", Reader: "", Title: "Codex 1", Messages: 1, UpdatedAt: 1000},
-	}); err != nil {
+		{Key: "codex:c1", Agent: "codex", Title: "Codex 1", Messages: 1, UpdatedAt: 1000},
+	}
+	if _, err := desk.Store.SetLocal(ctx, "d1", append(base, Session{Key: "antigravity:old-del", Agent: "antigravity", Title: "Old Deleted", Messages: 1, UpdatedAt: 1000})); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := desk.Store.SetLocal(ctx, "d1", []Session{
-		{Key: "antigravity:old1", Agent: "antigravity", Reader: "", Title: "Old Wake", Messages: 1, UpdatedAt: 1000},
-		{Key: "antigravity-acp:a1", Agent: "antigravity-acp", Reader: "acp", Title: "ACP 1", Messages: 1, UpdatedAt: 1000},
-		{Key: "codex:c1", Agent: "codex", Reader: "", Title: "Codex 1", Messages: 1, UpdatedAt: 1000},
-	}); err != nil {
+	if _, err := desk.Store.SetLocal(ctx, "d1", base); err != nil {
 		t.Fatal(err)
 	}
-	if err := desk.Store.ApplyRemote(ctx, "other", "other", "ep-other", []Change{{
-		Rev:     1,
-		Session: Session{Key: "antigravity:remote1", Agent: "antigravity", Title: "Remote", Messages: 1, UpdatedAt: 1000},
-	}}, 1, true); err != nil {
-		t.Fatal(err)
-	}
+	_ = desk.Store.ApplyRemote(ctx, "other", "other", "ep-other", []Change{{Rev: 1, Session: Session{Key: "antigravity:remote1", Agent: "antigravity", Messages: 1, UpdatedAt: 1000}}}, 1, true)
 
 	legacy, err := desk.Store.FreezeLegacyWakeAntigravity(ctx, "d1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(legacy) != 2 || !legacy["antigravity:old1"] || !legacy["antigravity:old-del"] {
-		t.Fatalf("frozen legacy set = %v, want {antigravity:old1, antigravity:old-del}", legacy)
+	if err != nil || len(legacy) != 2 || !legacy["antigravity:old1"] || !legacy["antigravity:old-del"] {
+		t.Fatalf("frozen legacy set = %v, %v", legacy, err)
 	}
 
-	// Wire Combined with Wake + ACP + CLI + frozen LegacyWake.
-	wake := &wakeLikeSearchSource{memSource: newSource()}
-	acp := newSource()
-	cli := newSource()
-
+	wake, acp, cli := &wakeLikeSearchSource{memSource: newSource()}, newSource(), newSource()
 	wake.put("antigravity:old1", "Old Wake", 1000, "sharedneedle wake-old-msg")
-	wake.put("antigravity:new1", "Wake Dup of CLI", 1500, "sharedneedle wake-stale-dup")
+	wake.put("antigravity:new1", "Wake Dup", 1500, "sharedneedle wake-stale-dup")
 	wake.put("codex:c1", "Codex 1", 1000, "codex-msg")
 	acp.put("antigravity-acp:a1", "ACP 1", 1000, "acp-msg")
-	// Even if a CLI mock contains old1, Combined total ownership routes old1 to Wake.
-	cli.put("antigravity:old1", "CLI Ignored Old", 2000, "cli-old-should-not-win")
-	cli.put("antigravity:new1", "CLI Native New", 2000, "sharedneedle cli-full-msg")
-	sNew := cli.sessions["antigravity:new1"]
-	sNew.Agent, sNew.Reader = "antigravity", "acp"
-	cli.sessions["antigravity:new1"] = sNew
-	cli.put("antigravity:new2", "CLI Native Keep", 2500, "cli-keep-msg")
-	sNew2 := cli.sessions["antigravity:new2"]
-	sNew2.Agent, sNew2.Reader = "antigravity", "acp"
-	cli.sessions["antigravity:new2"] = sNew2
+	cli.put("antigravity:old1", "CLI Ignored", 2000, "cli-old")
+	for _, k := range []struct{ key, title, body string }{
+		{"antigravity:new1", "CLI Native New", "sharedneedle cli-full-msg"},
+		{"antigravity:new2", "CLI Native Keep", "cli-keep-msg"},
+	} {
+		cli.put(k.key, k.title, 2000, k.body)
+		s := cli.sessions[k.key]
+		s.Agent, s.Reader = "antigravity", "acp"
+		cli.sessions[k.key] = s
+	}
 
 	comb := &Combined{Wake: wake, ACP: acp, CLI: cli, LegacyWake: legacy}
 	desk.Source = comb
 	desk.SyncLocal(ctx)
 
-	// Old key stays on Wake; new keys come from CLI.
 	if pg, err := desk.LocalMessages(ctx, "antigravity:old1", 0, 10); err != nil || len(pg.Messages) != 1 || pg.Messages[0].Text != "sharedneedle wake-old-msg" {
 		t.Fatalf("legacy key read = %+v, %v", pg, err)
 	}
 	if pg, err := desk.LocalMessages(ctx, "antigravity:new1", 0, 10); err != nil || len(pg.Messages) != 1 || pg.Messages[0].Text != "sharedneedle cli-full-msg" {
 		t.Fatalf("CLI key read = %+v, %v", pg, err)
 	}
-	if sess, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:new1"); err != nil || !ok || sess.Reader != "acp" || sess.Title != "CLI Native New" {
-		t.Fatalf("stored CLI session = %+v ok=%v err=%v", sess, ok, err)
+	if s, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:new1"); err != nil || !ok || s.Reader != "acp" || s.Title != "CLI Native New" {
+		t.Fatalf("stored CLI session = %+v ok=%v err=%v", s, ok, err)
 	}
 
-	// Combined.Search partitions AllowedKeys so Wake never sees or double-hits CLI-owned new1/new2.
+	// Combined.Search partitions AllowedKeys so Wake never sees or double-hits CLI keys.
 	res, err := desk.LocalSearch(ctx, SearchQuery{Terms: []string{"sharedneedle"}, Limit: 50})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if wake.lastAllowed["antigravity:new1"] != 0 || wake.lastAllowed["antigravity:new2"] != 0 || wake.lastAllowed["antigravity-acp:a1"] != 0 {
-		t.Fatalf("Wake AllowedKeys leaked non-Wake keys: %v", wake.lastAllowed)
-	}
-	if wake.lastAllowed["antigravity:old1"] == 0 || wake.lastAllowed["codex:c1"] == 0 {
-		t.Fatalf("Wake AllowedKeys missing Wake keys: %v", wake.lastAllowed)
-	}
-	if len(res.Hits) != 2 {
-		t.Fatalf("LocalSearch hits = %+v, want 2 (1 legacy Wake + 1 CLI, no Wake double-hit)", res.Hits)
-	}
-	gotSnippets := map[string]string{}
-	for _, h := range res.Hits {
-		gotSnippets[h.Key] = h.Snippet
-	}
-	if !strings.Contains(gotSnippets["antigravity:old1"], "wake-old-msg") || !strings.Contains(gotSnippets["antigravity:new1"], "cli-full-msg") {
-		t.Fatalf("LocalSearch hit snippets = %v", gotSnippets)
+	if err != nil || len(res.Hits) != 2 || wake.lastAllowed["antigravity:new1"] != 0 || wake.lastAllowed["antigravity:new2"] != 0 || wake.lastAllowed["antigravity-acp:a1"] != 0 || wake.lastAllowed["antigravity:old1"] == 0 || wake.lastAllowed["codex:c1"] == 0 {
+		t.Fatalf("LocalSearch hits=%+v wakeAllowed=%v err=%v", res.Hits, wake.lastAllowed, err)
 	}
 
-	// Deleting new1 from CLI marks it deleted in sessions.db and NEVER resurrects Wake's duplicate.
+	// Deleting new1 from CLI never resurrects Wake's duplicate or enters legacy_wake_antigravity.
 	cli.remove("antigravity:new1")
 	desk.SyncLocal(ctx)
 	if _, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:new1"); err != nil || ok {
-		t.Fatalf("deleted CLI session resurrected from Wake: ok=%v err=%v", ok, err)
+		t.Fatalf("deleted CLI session resurrected: ok=%v err=%v", ok, err)
 	}
 	if _, err := desk.LocalMessages(ctx, "antigravity:new1", 0, 10); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("deleted CLI LocalMessages err = %v, want ErrNotFound", err)
+		t.Fatalf("deleted CLI LocalMessages = %v", err)
 	}
 	if msgs, _, err := comb.Messages(ctx, "antigravity:new1", 0, 10, PageBudget); err != nil || len(msgs) != 0 {
-		t.Fatalf("deleted CLI Messages fell back to Wake: msgs=%+v err=%v", msgs, err)
+		t.Fatalf("deleted CLI fell back to Wake: %+v %v", msgs, err)
 	}
-
-	// Restarting after CLI tombstone does NOT retroactively add antigravity:new1 to legacy_wake_antigravity.
 	legacyAgain, err := desk.Store.FreezeLegacyWakeAntigravity(ctx, "d1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(legacyAgain) != 2 || legacyAgain["antigravity:new1"] {
-		t.Fatalf("re-freeze changed legacy set: %v", legacyAgain)
+	if err != nil || len(legacyAgain) != 2 || legacyAgain["antigravity:new1"] {
+		t.Fatalf("re-freeze changed legacy set: %v %v", legacyAgain, err)
 	}
 
-	// Restart with CLI unavailable (ErrNoIndex): persisted new2 stays alive and Wake does not overwrite it.
-	if err := desk.Store.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Restart with CLI unavailable keeps persisted CLI new2 and blocks Wake overwrite.
+	desk.Store.Close()
 	desk.open("d1", "desk")
 	wake.put("antigravity:new2", "Wake Bad Overwrite", 9999, "wrong")
 	cli.err = ErrNoIndex
 	desk.Source = &Combined{Wake: wake, ACP: acp, CLI: cli, LegacyWake: legacyAgain}
 	desk.SyncLocal(ctx)
-	if sess, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:new2"); err != nil || !ok || sess.Title != "CLI Native Keep" {
-		t.Fatalf("CLI session during ErrNoIndex = %+v ok=%v err=%v", sess, ok, err)
+	if s, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:new2"); err != nil || !ok || s.Title != "CLI Native Keep" {
+		t.Fatalf("CLI session during ErrNoIndex = %+v ok=%v err=%v", s, ok, err)
 	}
 
-	// Freezing on a brand-new empty store persists empty meta so future CLI tombstones are never frozen.
-	freshNode := n.machine("d2", "fresh")
-	emptyLegacy, err := freshNode.Store.FreezeLegacyWakeAntigravity(ctx, "d2")
-	if err != nil || len(emptyLegacy) != 0 {
-		t.Fatalf("empty store freeze = %v, %v", emptyLegacy, err)
+	// Empty store freeze persists empty meta so future CLI tombstones are never frozen.
+	fresh := n.machine("d2", "fresh")
+	if empty, err := fresh.Store.FreezeLegacyWakeAntigravity(ctx, "d2"); err != nil || len(empty) != 0 {
+		t.Fatalf("empty freeze = %v, %v", empty, err)
 	}
-	if _, err := freshNode.Store.SetLocal(ctx, "d2", []Session{{Key: "antigravity:brandnew", Agent: "antigravity", Reader: "acp", Messages: 1, UpdatedAt: 1000}}); err != nil {
+	_, _ = fresh.Store.SetLocal(ctx, "d2", []Session{{Key: "antigravity:brandnew", Agent: "antigravity", Reader: "acp", Messages: 1, UpdatedAt: 1000}})
+	_, _ = fresh.Store.SetLocal(ctx, "d2", nil)
+	if empty2, err := fresh.Store.FreezeLegacyWakeAntigravity(ctx, "d2"); err != nil || len(empty2) != 0 {
+		t.Fatalf("subsequent freeze after CLI tombstone = %v, %v", empty2, err)
+	}
+}
+
+func TestSetLocalScopedUncoveredCLIVsLegacyWakeWithActiveACP(t *testing.T) {
+	n := newNetwork(t)
+	desk := n.machine("d1", "desk")
+
+	// Publish CLI-native antigravity:same (Reader="acp") and legacy Wake antigravity:legacy (Reader="").
+	if _, err := desk.Store.SetLocal(ctx, "d1", []Session{
+		{Key: "antigravity:same", Agent: "antigravity", Reader: "acp", Title: "CLI Same", Messages: 1, UpdatedAt: 1000},
+		{Key: "antigravity:legacy", Agent: "antigravity", Reader: "", Title: "Legacy Wake", Messages: 1, UpdatedAt: 1000},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := freshNode.Store.SetLocal(ctx, "d2", nil); err != nil {
+
+	// When both antigravity:* keys are uncovered (e.g. CLI unreadable/offline & Wake offline)
+	// and same-ID ACP sessions appear, legacy Wake is superseded while CLI-native stays alive.
+	acpOnly := []Session{
+		{Key: "antigravity-acp:same", Agent: "antigravity-acp", Reader: "acp", Title: "ACP Same", Messages: 1, UpdatedAt: 2000},
+		{Key: "antigravity-acp:legacy", Agent: "antigravity-acp", Reader: "acp", Title: "ACP Legacy", Messages: 1, UpdatedAt: 2000},
+	}
+	uncoveredCLI := func(key string) bool { return strings.HasPrefix(key, "antigravity-acp:") }
+	if _, err := desk.Store.SetLocalScoped(ctx, "d1", acpOnly, uncoveredCLI); err != nil {
 		t.Fatal(err)
 	}
-	emptyLegacy2, err := freshNode.Store.FreezeLegacyWakeAntigravity(ctx, "d2")
-	if err != nil || len(emptyLegacy2) != 0 {
-		t.Fatalf("subsequent freeze after CLI tombstone = %v, %v", emptyLegacy2, err)
+	if s, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:same"); err != nil || !ok || s.Reader != "acp" {
+		t.Fatalf("uncovered CLI row force-deleted: %+v ok=%v err=%v", s, ok, err)
+	}
+	if _, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:legacy"); err != nil || ok {
+		t.Fatalf("uncovered legacy Wake row should be superseded by ACP: ok=%v err=%v", ok, err)
+	}
+
+	// Once covered (both CLI and ACP readable), ACP wins and antigravity:same deduplicates.
+	if _, err := desk.Store.SetLocalScoped(ctx, "d1", acpOnly, func(string) bool { return true }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity:same"); err != nil || ok {
+		t.Fatalf("covered CLI row should deduplicate when ACP is active: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := desk.Store.Lookup(ctx, "d1", "antigravity-acp:same"); err != nil || !ok {
+		t.Fatalf("antigravity-acp:same missing after dedup: ok=%v err=%v", ok, err)
 	}
 }

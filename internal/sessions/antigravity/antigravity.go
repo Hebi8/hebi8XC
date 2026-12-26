@@ -49,20 +49,6 @@ func OpenCLI(dir string, skipID func(id string) bool) *Index {
 	return &Index{dir: dir, agent: CLIAgent, reader: "acp", skipID: skipID}
 }
 
-func (x *Index) agentName() string {
-	if x.agent != "" {
-		return x.agent
-	}
-	return Agent
-}
-
-func (x *Index) readerName() string {
-	if x.reader != "" {
-		return x.reader
-	}
-	return "acp"
-}
-
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -151,15 +137,15 @@ func messageText(payload proto, typ int) (proto, string, error) {
 func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	agent := x.agentName()
 	files, err := os.ReadDir(x.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		x.listed = false
 		x.unreadable = nil
-		if agent == CLIAgent {
-			return nil, fmt.Errorf("%w: no Antigravity CLI directory", sessions.ErrNoIndex)
+		label := "ACP"
+		if x.agent == CLIAgent {
+			label = "CLI"
 		}
-		return nil, fmt.Errorf("%w: no Antigravity ACP directory", sessions.ErrNoIndex)
+		return nil, fmt.Errorf("%w: no Antigravity %s directory", sessions.ErrNoIndex, label)
 	}
 	if err != nil {
 		x.listed = false
@@ -201,7 +187,7 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 			if unreadable == nil {
 				unreadable = make(map[string]bool)
 			}
-			unreadable[agent+":"+id] = true
+			unreadable[x.agent+":"+id] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -220,7 +206,7 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 func (x *Index) CoversKey(key string) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	id, ok := strings.CutPrefix(key, x.agentName()+":")
+	id, ok := strings.CutPrefix(key, x.agent+":")
 	if !ok || !x.listed {
 		return false
 	}
@@ -328,56 +314,41 @@ func decodeFileURI(raw string) string {
 	return filepath.FromSlash(p)
 }
 
+func childText(p proto, num uint64, limit int) (string, error) {
+	c, err := p.child(num)
+	if err != nil || c.size == 0 {
+		return "", err
+	}
+	s, _, err := c.text(limit)
+	return s, err
+}
+
 func readWorkspaceMeta(meta proto) (path, branch string, err error) {
 	var gitPath, gitBranch, firstWSPath, firstField7 string
 	if err := meta.each(1, func(f field) (bool, error) {
 		if f.wire != 2 {
 			return false, errProto
 		}
-		ws := f.data
-		rawWS, err := ws.child(1)
+		wsStr, err := childText(f.data, 1, 4096)
 		if err != nil {
 			return false, err
 		}
-		var wsStr string
-		if rawWS.size > 0 {
-			wsStr, _, err = rawWS.text(4096)
-			if err != nil {
-				return false, err
-			}
-		}
-		rawGit, err := ws.child(2)
+		gitStr, err := childText(f.data, 2, 4096)
 		if err != nil {
 			return false, err
 		}
-		var gitStr string
-		if rawGit.size > 0 {
-			gitStr, _, err = rawGit.text(4096)
-			if err != nil {
-				return false, err
-			}
-		}
-		wsDecoded := decodeFileURI(wsStr)
-		gitDecoded := decodeFileURI(gitStr)
-		if gitPath == "" && !isRootPath(gitDecoded) {
+		if gitDecoded := decodeFileURI(gitStr); gitPath == "" && !isRootPath(gitDecoded) {
 			gitPath = gitDecoded
 			// Field 1.4 holds the branch name (verified against live Antigravity CLI blobs).
-			rawBranch, err := ws.child(4)
+			b, err := childText(f.data, 4, 256)
 			if err != nil {
 				return false, err
 			}
-			if rawBranch.size > 0 {
-				b, _, err := rawBranch.text(256)
-				if err != nil {
-					return false, err
-				}
-				b = strings.TrimSpace(b)
-				if b != "" && b != "HEAD" {
-					gitBranch = b
-				}
+			if b = strings.TrimSpace(b); b != "" && b != "HEAD" {
+				gitBranch = b
 			}
 		}
-		if firstWSPath == "" && !isRootPath(wsDecoded) {
+		if wsDecoded := decodeFileURI(wsStr); firstWSPath == "" && !isRootPath(wsDecoded) {
 			firstWSPath = wsDecoded
 		}
 		return false, nil
@@ -442,8 +413,7 @@ func resolveCWD(ctx context.Context, tx *sql.Tx, path string) string {
 
 func (x *Index) session(ctx context.Context, name string) (sessions.Session, error) {
 	path := filepath.Join(x.dir, name)
-	agent := x.agentName()
-	s := sessions.Session{Key: agent + ":" + strings.TrimSuffix(name, ".db"), Agent: agent, Reader: x.readerName()}
+	s := sessions.Session{Key: x.agent + ":" + strings.TrimSuffix(name, ".db"), Agent: x.agent, Reader: x.reader}
 	db, tx, err := open(ctx, path)
 	if err != nil {
 		return s, err
@@ -561,20 +531,25 @@ func projectPath(path string) string {
 	return ""
 }
 
-func (x *Index) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]sessions.Message, bool, error) {
-	id, ok := strings.CutPrefix(key, x.agentName()+":")
+func (x *Index) openSession(ctx context.Context, key string) (path string, db *sql.DB, tx *sql.Tx, err error) {
+	id, ok := strings.CutPrefix(key, x.agent+":")
 	// Keys come from peers as well as our feed: never allow a path as an id.
 	if !ok || id == "" || strings.ContainsAny(id, "/\\:") || id == "." || id == ".." {
-		return nil, false, sessions.ErrNotFound
+		return "", nil, nil, sessions.ErrNotFound
 	}
 	if x.skipID != nil && x.skipID(id) {
-		return nil, false, sessions.ErrNotFound
+		return "", nil, nil, sessions.ErrNotFound
 	}
-	path := filepath.Join(x.dir, id+".db")
+	path = filepath.Join(x.dir, id+".db")
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return nil, false, sessions.ErrNotFound
+		return "", nil, nil, sessions.ErrNotFound
 	}
-	db, tx, err := open(ctx, path)
+	db, tx, err = open(ctx, path)
+	return path, db, tx, err
+}
+
+func (x *Index) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]sessions.Message, bool, error) {
+	path, db, tx, err := x.openSession(ctx, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -647,18 +622,7 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 // reusing the parsed transcript cache and performing bounded forward/reverse
 // scans over steps without materializing intermediate messages.
 func (x *Index) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
-	sid, validKey := strings.CutPrefix(key, x.agentName()+":")
-	if !validKey || sid == "" || strings.ContainsAny(sid, "/\\:") || sid == "." || sid == ".." {
-		return 0, 0, false, sessions.ErrNotFound
-	}
-	if x.skipID != nil && x.skipID(sid) {
-		return 0, 0, false, sessions.ErrNotFound
-	}
-	path := filepath.Join(x.dir, sid+".db")
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return 0, 0, false, sessions.ErrNotFound
-	}
-	db, tx, err := open(ctx, path)
+	path, db, tx, err := x.openSession(ctx, key)
 	if err != nil {
 		return 0, 0, false, err
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -183,91 +184,39 @@ func TestRateLimitIsNamedInTheError(t *testing.T) {
 func TestRateLimitResetHeaders(t *testing.T) {
 	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 	resetAt := now.Add(45 * time.Minute)
+	resetStr := strconv.FormatInt(resetAt.Unix(), 10)
 	cases := []struct {
 		name      string
 		status    int
 		headers   map[string]string
 		wantReset time.Time
 	}{
-		{
-			name:   "403 primary rate limit",
-			status: http.StatusForbidden,
-			headers: map[string]string{
-				"X-RateLimit-Remaining": "0",
-				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
-			},
-			wantReset: resetAt,
-		},
-		{
-			name:   "429 Retry-After seconds",
-			status: http.StatusTooManyRequests,
-			headers: map[string]string{
-				"Retry-After": "90",
-			},
-			wantReset: now.Add(90 * time.Second),
-		},
-		{
-			name:   "403 Retry-After later than X-RateLimit-Reset wins",
-			status: http.StatusForbidden,
-			headers: map[string]string{
-				"X-RateLimit-Remaining": "58",
-				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
-				"Retry-After":           "3600",
-			},
-			wantReset: now.Add(time.Hour),
-		},
-		{
-			name:   "403 with X-RateLimit-Reset parses reset even when remaining is non-zero",
-			status: http.StatusForbidden,
-			headers: map[string]string{
-				"X-RateLimit-Remaining": "58",
-				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
-			},
-			wantReset: resetAt,
-		},
-		{
-			name:   "404 with non-zero remaining keeps zero reset",
-			status: http.StatusNotFound,
-			headers: map[string]string{
-				"X-RateLimit-Remaining": "58",
-				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
-			},
-			wantReset: time.Time{},
-		},
-		{
-			name:   "429 with X-RateLimit-Reset only",
-			status: http.StatusTooManyRequests,
-			headers: map[string]string{
-				"X-RateLimit-Reset": strconv.FormatInt(resetAt.Unix(), 10),
-			},
-			wantReset: resetAt,
-		},
+		{"403 primary", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": resetStr}, resetAt},
+		{"429 Retry-After", http.StatusTooManyRequests, map[string]string{"Retry-After": "90"}, now.Add(90 * time.Second)},
+		{"403 later Retry-After wins", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "58", "X-RateLimit-Reset": resetStr, "Retry-After": "3600"}, now.Add(time.Hour)},
+		{"403 Reset with nonzero remaining", http.StatusForbidden, map[string]string{"X-RateLimit-Remaining": "58", "X-RateLimit-Reset": resetStr}, resetAt},
+		{"404 nonzero remaining ignores Reset", http.StatusNotFound, map[string]string{"X-RateLimit-Remaining": "58", "X-RateLimit-Reset": resetStr}, time.Time{}},
+		{"429 Reset only", http.StatusTooManyRequests, map[string]string{"X-RateLimit-Reset": resetStr}, resetAt},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				for k, v := range tc.headers {
-					w.Header().Set(k, v)
-				}
-				w.WriteHeader(tc.status)
-				w.Write([]byte(`{"message":"rate limited"}`))
-			}))
-			defer srv.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx, _ := strconv.Atoi(strings.Split(r.URL.Path, "/")[2])
+		tc := cases[idx]
+		for k, v := range tc.headers {
+			w.Header().Set(k, v)
+		}
+		w.WriteHeader(tc.status)
+		w.Write([]byte(`{"message":"rate limited"}`))
+	}))
+	defer srv.Close()
+	c := &github.Client{API: srv.URL, Web: srv.URL, HTTP: srv.Client(), Now: func() time.Time { return now }}
 
-			c := &github.Client{
-				API:  srv.URL,
-				Web:  srv.URL,
-				HTTP: srv.Client(),
-				Now:  func() time.Time { return now },
-			}
-			_, err := c.SigningKeys(context.Background(), "alice")
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.SigningKeys(context.Background(), strconv.Itoa(i))
 			var se *github.StatusError
-			if !errors.As(err, &se) || se.Status != tc.status {
-				t.Fatalf("err = %v, want StatusError(%d)", err, tc.status)
-			}
-			if !se.Reset.Equal(tc.wantReset) {
-				t.Fatalf("Reset = %v, want %v", se.Reset, tc.wantReset)
+			if !errors.As(err, &se) || se.Status != tc.status || !se.Reset.Equal(tc.wantReset) {
+				t.Fatalf("err = %v, want StatusError(%d, reset=%v)", err, tc.status, tc.wantReset)
 			}
 		})
 	}

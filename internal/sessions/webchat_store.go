@@ -234,8 +234,9 @@ func (s *Store) ingestWebchat(ctx context.Context, req WebchatRequest) (WebchatR
 			}
 		default:
 			// Mid-session edit or shrink: keep all chunks strictly before divergeID,
-			// preserve the prefix of the boundary chunk if divergeID falls inside one,
-			// delete chunks with last_id >= divergeID, and write the rebuilt suffix.
+			// delete chunks with last_id >= divergeID, and rebuild from the boundary
+			// chunk's first_id directly out of next (whose unchanged prefix matches
+			// existing byte-for-byte).
 			divergeID := existing[divergeIdx].id
 			rows, qErr := tx.QueryContext(ctx, `
 				SELECT chunk_id, first_id FROM message_chunks
@@ -263,31 +264,6 @@ func (s *Store) ingestWebchat(ctx context.Context, req WebchatRequest) (WebchatR
 			}
 			rows.Close()
 
-			var preservedBoundary []encodedMessage
-			if len(chunkIDs) > 0 && firstChunkFirstID < divergeID {
-				var codec int
-				var data []byte
-				if err = tx.QueryRowContext(ctx,
-					`SELECT codec, data FROM message_chunks WHERE chunk_id = ?`, chunkIDs[0]).Scan(&codec, &data); err != nil {
-					return resp, err
-				}
-				bMsgs, err := decodeChunk(codec, data)
-				if err != nil {
-					return resp, err
-				}
-				var keep []Message
-				for _, m := range bMsgs {
-					if m.ID < divergeID {
-						keep = append(keep, m)
-					}
-				}
-				if len(keep) > 0 {
-					preservedBoundary, err = encodeMessages(keep)
-					if err != nil {
-						return resp, err
-					}
-				}
-			}
 			for _, cid := range chunkIDs {
 				if err = deleteChunkByIDInTx(ctx, tx, cid); err != nil {
 					return resp, err
@@ -301,10 +277,13 @@ func (s *Store) ingestWebchat(ctx context.Context, req WebchatRequest) (WebchatR
 			if err = insertWebTurnsInTx(ctx, tx, req.NodeID, req.Key, next[divergeIdx:]); err != nil {
 				return resp, err
 			}
-			tail := make([]encodedMessage, 0, len(preservedBoundary)+len(next)-divergeIdx)
-			tail = append(tail, preservedBoundary...)
-			tail = append(tail, encodedFromPrepared(next[divergeIdx:])...)
-			for _, chunk := range splitEncodedChunks(tail) {
+			tailStart := divergeIdx
+			if len(chunkIDs) > 0 && firstChunkFirstID < divergeID {
+				for tailStart > 0 && next[tailStart-1].turn.id >= firstChunkFirstID {
+					tailStart--
+				}
+			}
+			for _, chunk := range splitEncodedChunks(encodedFromPrepared(next[tailStart:])) {
 				if _, err = insertEncodedChunkInTx(ctx, tx, req.NodeID, req.Key, webchatChunkGen, chunk); err != nil {
 					return resp, err
 				}
@@ -340,19 +319,37 @@ func (s *Store) migrateWebchatToChunks(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 
-	type nodeKey struct{ node, key string }
-	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT node, key FROM webchat_messages ORDER BY node, key`)
+	type candidate struct {
+		node string
+		sess Session
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+sessionColumnsPrefixed+`, s.node
+		FROM sessions s
+		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
+		WHERE s.key GLOB 'webchat:*' AND s.deleted = 0 AND COALESCE(ss.purged, 0) = 0
+		  AND (
+		    EXISTS (SELECT 1 FROM webchat_messages wm WHERE wm.node = s.node AND wm.key = s.key)
+		    OR (
+		      COALESCE(ss.gone, 0) = 0
+		      AND COALESCE(ss.archive_rev, 0) = 0 AND COALESCE(ss.live_rev, 0) = 0
+		      AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node = s.node)
+		      AND s.messages = 0 AND s.structure < 2
+		    )
+		  )
+		ORDER BY s.node, s.key`)
 	if err != nil {
 		return err
 	}
-	var pairs []nodeKey
+	var cands []candidate
 	for rows.Next() {
-		var nk nodeKey
-		if err := rows.Scan(&nk.node, &nk.key); err != nil {
+		var c candidate
+		c.sess, err = scanSession(rows.Scan, &c.node)
+		if err != nil {
 			rows.Close()
 			return err
 		}
-		pairs = append(pairs, nk)
+		cands = append(cands, c)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -361,50 +358,48 @@ func (s *Store) migrateWebchatToChunks(ctx context.Context) error {
 	rows.Close()
 
 	migratedRows := 0
-	for _, nk := range pairs {
-		var deleted int
-		var rev int64
-		row := tx.QueryRowContext(ctx, "SELECT "+sessionColumns+",rev,deleted FROM sessions WHERE node=? AND key=?", nk.node, nk.key)
-		sess, err := scanSession(row.Scan, &rev, &deleted)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if deleted != 0 {
-			continue
-		}
-		var purged bool
-		if err := tx.QueryRowContext(ctx,
-			`SELECT EXISTS(SELECT 1 FROM session_state WHERE node=? AND key=? AND purged=1)`,
-			nk.node, nk.key).Scan(&purged); err != nil {
-			return err
-		}
-		if purged {
-			continue
-		}
-
-		type rawRow struct {
-			id      int64
-			seq     int64
-			turnKey string
-			payload []byte
-		}
+	for _, c := range cands {
 		mrows, err := tx.QueryContext(ctx,
 			`SELECT id, seq, turn_key, payload FROM webchat_messages WHERE node=? AND key=? ORDER BY id`,
-			nk.node, nk.key)
+			c.node, c.sess.Key)
 		if err != nil {
 			return err
 		}
-		var rawRows []rawRow
+		newSess := c.sess
+		newSess.Structure = 2
+		var items []preparedWebMsg
+		callFilesChanged := false
 		for mrows.Next() {
-			var rr rawRow
-			if err := mrows.Scan(&rr.id, &rr.seq, &rr.turnKey, &rr.payload); err != nil {
+			var id, seq int64
+			var turnKey string
+			var payload []byte
+			if err := mrows.Scan(&id, &seq, &turnKey, &payload); err != nil {
 				mrows.Close()
 				return err
 			}
-			rawRows = append(rawRows, rr)
+			var m Message
+			if err := json.Unmarshal(payload, &m); err != nil {
+				mrows.Close()
+				return fmt.Errorf("migrate webchat %s/%s id=%d: %w", c.node, c.sess.Key, id, err)
+			}
+			m.ID, m.Seq, m.Structure = id, seq, 2
+			if m.Kind == "" {
+				m.Kind = "text"
+			}
+			if len(m.Calls) > 0 {
+				var added bool
+				m.Calls, added = populateCallFiles(m.Calls, c.sess.ProjectPath)
+				callFilesChanged = callFilesChanged || added
+			}
+			em, err := encodeMessage(m)
+			if err != nil {
+				mrows.Close()
+				return err
+			}
+			items = append(items, preparedWebMsg{
+				turn: storedWebTurn{id: m.ID, seq: m.Seq, turnKey: turnKey, msgHash: webMsgHash(em.raw)},
+				em:   em,
+			})
 		}
 		if err := mrows.Err(); err != nil {
 			mrows.Close()
@@ -412,120 +407,38 @@ func (s *Store) migrateWebchatToChunks(ctx context.Context) error {
 		}
 		mrows.Close()
 
-		turns := make([]storedWebTurn, 0, len(rawRows))
-		encoded := make([]encodedMessage, 0, len(rawRows))
-		newSess := sess
-		newSess.Files = nil
-		newSess.Structure = 2
-		callFilesChanged := false
-		for _, rr := range rawRows {
-			var m Message
-			if err := json.Unmarshal(rr.payload, &m); err != nil {
-				return fmt.Errorf("migrate webchat %s/%s id=%d: %w", nk.node, nk.key, rr.id, err)
-			}
-			m.ID = rr.id
-			m.Seq = rr.seq
-			if m.Kind == "" {
-				m.Kind = "text"
-			}
-			if len(m.Calls) > 0 {
-				var added bool
-				m.Calls, added = populateCallFiles(m.Calls, sess.ProjectPath)
-				if added {
-					callFilesChanged = true
-				}
-				for _, c := range m.Calls {
-					newSess.AddFiles(c.Files, !c.Error)
+		if len(items) > 0 {
+			newSess.Files = nil
+			for _, it := range items {
+				for _, call := range it.em.msg.Calls {
+					newSess.AddFiles(call.Files, !call.Error)
 				}
 			}
-			m.Structure = 2
-			em, err := encodeMessage(m)
-			if err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM webchat_turns WHERE node=? AND key=?`, c.node, c.sess.Key); err != nil {
 				return err
 			}
-			turns = append(turns, storedWebTurn{
-				id:      m.ID,
-				seq:     m.Seq,
-				turnKey: rr.turnKey,
-				msgHash: webMsgHash(em.raw),
-			})
-			encoded = append(encoded, em)
+			if err := deleteCopyGenInTx(ctx, tx, c.node, c.sess.Key, webchatChunkGen); err != nil {
+				return err
+			}
+			if err := insertWebTurnsInTx(ctx, tx, c.node, c.sess.Key, items); err != nil {
+				return err
+			}
+			for _, chunk := range splitEncodedChunks(encodedFromPrepared(items)) {
+				if _, err := insertEncodedChunkInTx(ctx, tx, c.node, c.sess.Key, webchatChunkGen, chunk); err != nil {
+					return err
+				}
+			}
+			migratedRows += len(items)
 		}
 
-		if _, err := tx.ExecContext(ctx, `DELETE FROM webchat_turns WHERE node=? AND key=?`, nk.node, nk.key); err != nil {
-			return err
-		}
-		if err := deleteCopyGenInTx(ctx, tx, nk.node, nk.key, webchatChunkGen); err != nil {
-			return err
-		}
-		for _, t := range turns {
-			if _, err := tx.ExecContext(ctx,
-				`INSERT INTO webchat_turns(node, key, id, seq, turn_key, msg_hash) VALUES (?, ?, ?, ?, ?, ?)`,
-				nk.node, nk.key, t.id, t.seq, t.turnKey, t.msgHash); err != nil {
-				return err
-			}
-		}
-		for _, chunk := range splitEncodedChunks(encoded) {
-			if _, err := insertEncodedChunkInTx(ctx, tx, nk.node, nk.key, webchatChunkGen, chunk); err != nil {
-				return err
-			}
-		}
-		migratedRows += len(turns)
-
-		if sess.Structure != newSess.Structure || !slices.Equal(sess.Files, newSess.Files) || callFilesChanged {
+		if c.sess.Structure != newSess.Structure || !slices.Equal(c.sess.Files, newSess.Files) || callFilesChanged {
 			var nextRev int64
-			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev), 0) + 1 FROM sessions WHERE node = ?`, nk.node).Scan(&nextRev); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev), 0) + 1 FROM sessions WHERE node = ?`, c.node).Scan(&nextRev); err != nil {
 				return err
 			}
-			if err := upsert(ctx, tx, nk.node, newSess, nextRev, fingerprint(newSess)); err != nil {
+			if err := upsert(ctx, tx, c.node, newSess, nextRev, fingerprint(newSess)); err != nil {
 				return err
 			}
-		}
-	}
-
-	// Also upgrade any live empty local webchat:* session row (messages = 0)
-	// whose structure is still below 2, bumping rev so peers/archives/export learn it.
-	erows, err := tx.QueryContext(ctx, `
-		SELECT `+sessionColumnsPrefixed+`, s.node
-		FROM sessions s
-		LEFT JOIN session_state ss ON ss.node = s.node AND ss.key = s.key
-		WHERE s.key GLOB 'webchat:*' AND s.deleted = 0
-		  AND COALESCE(ss.purged, 0) = 0 AND COALESCE(ss.gone, 0) = 0
-		  AND COALESCE(ss.archive_rev, 0) = 0 AND COALESCE(ss.live_rev, 0) = 0
-		  AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node = s.node)
-		  AND s.messages = 0 AND s.structure < 2
-		ORDER BY s.node, s.key`)
-	if err != nil {
-		return err
-	}
-	type emptySess struct {
-		node string
-		sess Session
-	}
-	var empties []emptySess
-	for erows.Next() {
-		var es emptySess
-		es.sess, err = scanSession(erows.Scan, &es.node)
-		if err != nil {
-			erows.Close()
-			return err
-		}
-		empties = append(empties, es)
-	}
-	if err := erows.Err(); err != nil {
-		erows.Close()
-		return err
-	}
-	erows.Close()
-
-	for _, es := range empties {
-		es.sess.Structure = 2
-		var nextRev int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(rev), 0) + 1 FROM sessions WHERE node = ?`, es.node).Scan(&nextRev); err != nil {
-			return err
-		}
-		if err := upsert(ctx, tx, es.node, es.sess, nextRev, fingerprint(es.sess)); err != nil {
-			return err
 		}
 	}
 

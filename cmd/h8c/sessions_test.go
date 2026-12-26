@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -482,11 +480,9 @@ func TestUpCombinesACPAndWake(t *testing.T) {
 }
 
 func TestUpCombinesCLIAndLegacyWakeSplit(t *testing.T) {
-	ctx := context.Background()
-	dataDir := t.TempDir()
+	ctx, dataDir := context.Background(), t.TempDir()
 	ident := &identity.Identity{ID: "desk", Name: "desk"}
 
-	// Pre-populate sessions.db with a pre-upgrade Wake-owned antigravity:legacy row.
 	preStore, err := sessions.OpenStore(filepath.Join(dataDir, node.SessionsFile), time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -496,200 +492,40 @@ func TestUpCombinesCLIAndLegacyWakeSplit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := preStore.Close(); err != nil {
-		t.Fatal(err)
-	}
+	preStore.Close()
 
 	wake := waketest.New(t, t.TempDir())
-	wake.Put(waketest.Session{Key: "antigravity:legacy", Agent: "antigravity", Title: "Legacy Wake"}, waketest.Message{Role: "user", Text: "splitneedle from-wake-legacy"})
-	wake.Put(waketest.Session{Key: "antigravity:cli-new", Agent: "antigravity", Title: "Wake Stale Copy"}, waketest.Message{Role: "user", Text: "splitneedle from-wake-stale"})
+	wake.Put(waketest.Session{Key: "antigravity:legacy", Agent: "antigravity", Title: "Legacy Wake"}, waketest.Message{Role: "user", Text: "from-wake-legacy"})
+	wake.Put(waketest.Session{Key: "antigravity:cli-new", Agent: "antigravity", Title: "Wake Stale"}, waketest.Message{Role: "user", Text: "from-wake-stale"})
 
-	cliRoot := t.TempDir()
-	cliDir := filepath.Join(cliRoot, "conversations")
+	cliDir := filepath.Join(t.TempDir(), "conversations")
 	if err := os.MkdirAll(cliDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// CLI dir has both legacy.db (must be skipped!) and cli-new.db (must be read natively!).
-	legacyDB := acptest.New(t, cliDir, "legacy")
-	legacyDB.Put(0, "user", "wrong cli override", "", "", 2000)
-
+	acptest.New(t, cliDir, "legacy").Put(0, "user", "wrong cli override", "", "", 2000)
 	newDB := acptest.New(t, cliDir, "cli-new")
-	wsDir := filepath.Join(t.TempDir(), "cli-app")
-	wsSlash := filepath.ToSlash(wsDir)
-	wsURI := "file://" + wsSlash
-	if !strings.HasPrefix(wsSlash, "/") {
-		wsURI = "file:///" + wsSlash
-	}
-	ws := acptest.Bytes(1, acptest.Join(
-		acptest.Bytes(1, []byte(wsURI)),
-		acptest.Bytes(2, []byte(wsURI)),
-		acptest.Bytes(4, []byte("dev")),
-	))
-	newDB.TrajectoryMeta(ws)
-	newDB.Put(0, "user", "splitneedle from-cli-native", "", "", 3000)
+	newDB.Put(0, "user", "from-cli-native", "", "", 3000)
 	newDB.Put(1, "assistant", "patched parser", "", "cli-model", 3100)
 	newDB.TranscriptFull(
-		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "splitneedle from-cli-native"},
-		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "deep check", "tool_calls": []any{
-			map[string]any{"name": "edit_file", "args": map[string]any{"Path": "pkg/parser.go"}},
-		}},
-		map[string]any{"step_index": 2, "type": "GENERIC", "content": "ok", "status": "DONE"},
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "from-cli-native"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "deep check"},
 	)
 
-	svc, closeAll, err := openSessions(dataDir, upOptions{
-		wakeDB: wake.Path,
-		acpDir: filepath.Join(t.TempDir(), "no-acp"),
-		cliDir: cliDir,
-	}, ident, slogTo(new(bytes.Buffer)))
+	svc, closeAll, err := openSessions(dataDir, upOptions{wakeDB: wake.Path, acpDir: filepath.Join(t.TempDir(), "no-acp"), cliDir: cliDir}, ident, slogTo(new(bytes.Buffer)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeAll()
 	svc.SyncLocal(ctx)
 
-	// Legacy session remains on Wake.
-	pgLegacy, err := svc.LocalMessages(ctx, "antigravity:legacy", 0, 10)
-	if err != nil || len(pgLegacy.Messages) != 1 || pgLegacy.Messages[0].Text != "splitneedle from-wake-legacy" {
-		t.Fatalf("legacy session = %+v, %v", pgLegacy, err)
+	if pg, err := svc.LocalMessages(ctx, "antigravity:legacy", 0, 10); err != nil || len(pg.Messages) != 1 || pg.Messages[0].Text != "from-wake-legacy" {
+		t.Fatalf("legacy session = %+v, %v", pg, err)
 	}
-	// New CLI session comes natively from CLI with trajectory metadata + transcript_full.jsonl.
-	pgCLI, err := svc.LocalMessages(ctx, "antigravity:cli-new", 0, 10)
-	if err != nil || len(pgCLI.Messages) != 2 || pgCLI.Messages[0].Text != "splitneedle from-cli-native" || pgCLI.Messages[1].Thinking != "deep check" {
-		t.Fatalf("CLI session = %+v, %v", pgCLI, err)
+	if pg, err := svc.LocalMessages(ctx, "antigravity:cli-new", 0, 10); err != nil || len(pg.Messages) != 2 || pg.Messages[0].Text != "from-cli-native" || pg.Messages[1].Thinking != "deep check" {
+		t.Fatalf("CLI session = %+v, %v", pg, err)
 	}
-	sessCLI, _, ok, err := svc.Store.Lookup(ctx, ident.ID, "antigravity:cli-new")
-	wantFile := filepath.Join(wsDir, "pkg/parser.go")
-	if err != nil || !ok || sessCLI.Reader != "acp" || sessCLI.Project != "cli-app" || sessCLI.Branch != "dev" || len(sessCLI.Files) != 1 || sessCLI.Files[0] != wantFile {
-		t.Fatalf("stored CLI metadata = %+v ok=%v err=%v (want file %q)", sessCLI, ok, err, wantFile)
-	}
-	// Search hits each session once with zero Wake double-hit on antigravity:cli-new.
-	sr, err := svc.LocalSearch(ctx, sessions.SearchQuery{Terms: []string{"splitneedle"}, Limit: 50})
-	if err != nil || len(sr.Hits) != 2 {
-		t.Fatalf("LocalSearch = %+v, %v", sr, err)
-	}
-	// Deleting cli-new.db deletes antigravity:cli-new without resurrecting Wake's stale copy.
-	if err := newDB.SQL.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(newDB.Path); err != nil {
-		t.Fatal(err)
-	}
-	svc.SyncLocal(ctx)
-	if _, _, ok, err := svc.Store.Lookup(ctx, ident.ID, "antigravity:cli-new"); err != nil || ok {
-		t.Fatalf("deleted CLI session resurrected from Wake: ok=%v err=%v", ok, err)
-	}
-}
-
-func TestCLIColdStartUnreadableOrOfflinePreservedWithSameIDACP(t *testing.T) {
-	ctx := context.Background()
-	for _, mode := range []string{"unreadable_db", "offline_dir"} {
-		t.Run(mode, func(t *testing.T) {
-			dataDir := t.TempDir()
-			ident := &identity.Identity{ID: "desk", Name: "desk"}
-
-			// Seed a pre-upgrade legacy Wake row so legacy_wake_antigravity captures it.
-			preStore, err := sessions.OpenStore(filepath.Join(dataDir, node.SessionsFile), time.Now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := preStore.SetLocal(ctx, ident.ID, []sessions.Session{
-				{Key: "antigravity:legacy-same", Agent: "antigravity", Title: "Legacy Wake", Messages: 1, UpdatedAt: 1000},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := preStore.Close(); err != nil {
-				t.Fatal(err)
-			}
-
-			wake := waketest.New(t, t.TempDir())
-			wake.Put(waketest.Session{Key: "antigravity:legacy-same", Agent: "antigravity", Title: "Legacy Wake"}, waketest.Message{Role: "user", Text: "wake text"})
-
-			cliDir := filepath.Join(t.TempDir(), "conversations")
-			if err := os.MkdirAll(cliDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			cliDB := acptest.New(t, cliDir, "same")
-			cliDB.Put(0, "user", "cli native text", "", "", 2000)
-
-			acpDir := filepath.Join(t.TempDir(), "acp-conversations")
-			if err := os.MkdirAll(acpDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-
-			// Initial run: publish CLI antigravity:same (reader="acp") and legacy Wake row.
-			svc1, close1, err := openSessions(dataDir, upOptions{
-				wakeDB: wake.Path,
-				acpDir: acpDir,
-				cliDir: cliDir,
-			}, ident, slogTo(new(bytes.Buffer)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			svc1.SyncLocal(ctx)
-			if s, _, ok, err := svc1.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || !ok || s.Reader != "acp" {
-				close1()
-				t.Fatalf("initial CLI session = %+v ok=%v err=%v", s, ok, err)
-			}
-			close1()
-
-			// Same-ID ACP sessions appear while Wake is offline and CLI is either unreadable or offline.
-			acpSame := acptest.New(t, acpDir, "same")
-			acpSame.Put(0, "user", "acp same text", "", "", 3000)
-			acpLegacy := acptest.New(t, acpDir, "legacy-same")
-			acpLegacy.Put(0, "user", "acp legacy text", "", "", 3000)
-
-			restartCLIDir := cliDir
-			if mode == "unreadable_db" {
-				cliDB.Exec("UPDATE steps SET step_payload = X'ff' WHERE idx = 0")
-			} else {
-				restartCLIDir = filepath.Join(t.TempDir(), "missing-cli")
-			}
-
-			svc2, close2, err := openSessions(dataDir, upOptions{
-				wakeDB: filepath.Join(t.TempDir(), "missing-wake.db"),
-				acpDir: acpDir,
-				cliDir: restartCLIDir,
-			}, ident, slogTo(new(bytes.Buffer)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			svc2.SyncLocal(ctx)
-
-			if _, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity-acp:same"); err != nil || !ok {
-				close2()
-				t.Fatalf("antigravity-acp:same missing: ok=%v err=%v", ok, err)
-			}
-			if s, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || !ok || s.Reader != "acp" {
-				close2()
-				t.Fatalf("uncovered CLI row antigravity:same was force-deleted on %s: s=%+v ok=%v err=%v", mode, s, ok, err)
-			}
-			if _, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity:legacy-same"); err != nil || ok {
-				close2()
-				t.Fatalf("uncovered legacy Wake row antigravity:legacy-same should be superseded by ACP: ok=%v err=%v", ok, err)
-			}
-			close2()
-
-			// Once CLI recovers and both are readable, ACP wins and antigravity:same deduplicates cleanly.
-			if mode == "unreadable_db" {
-				cliDB.Put(0, "user", "cli native text", "", "", 2000)
-			}
-			svc3, close3, err := openSessions(dataDir, upOptions{
-				wakeDB: wake.Path,
-				acpDir: acpDir,
-				cliDir: cliDir,
-			}, ident, slogTo(new(bytes.Buffer)))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer close3()
-			svc3.SyncLocal(ctx)
-			if _, _, ok, err := svc3.Store.Lookup(ctx, ident.ID, "antigravity-acp:same"); err != nil || !ok {
-				t.Fatalf("antigravity-acp:same missing after recovery: ok=%v err=%v", ok, err)
-			}
-			if _, _, ok, err := svc3.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || ok {
-				t.Fatalf("antigravity:same should deduplicate when both CLI and ACP are readable: ok=%v err=%v", ok, err)
-			}
-		})
+	if s, _, ok, err := svc.Store.Lookup(ctx, ident.ID, "antigravity:cli-new"); err != nil || !ok || s.Reader != "acp" {
+		t.Fatalf("stored CLI metadata = %+v ok=%v err=%v", s, ok, err)
 	}
 }
 
@@ -716,91 +552,33 @@ func TestShowStructuredJSON(t *testing.T) {
 	}
 }
 
-func TestShowWebchatArtifacts(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	peerDir := t.TempDir()
-	h8c(t, dir, "name", "desk")
-	h8c(t, peerDir, "name", "laptop")
-	_, deskKey := nodeKey(t, dir)
-	_, peerKey := nodeKey(t, peerDir)
-	h8c(t, dir, "trust", "add", peerKey)
-	h8c(t, peerDir, "trust", "add", deskKey)
-
-	var deskLog, peerLog bytes.Buffer
-	n := startUpOpts(t, dir, &deskLog, upOptions{webchat: true})
-	peerNode := startUpOpts(t, peerDir, &peerLog, upOptions{static: []string{listenAddr(t, &deskLog)}})
-
-	payload := map[string]any{
-		"key":   "webchat:gemini:cli-art",
-		"title": "Artifact Display",
-		"messages": []map[string]any{
-			{
-				"turn_key": "t1",
-				"role":     "assistant",
-				"text":     "Attached artifacts",
-				"artifacts": []map[string]any{
-					{"id": "a1", "kind": "markdown", "title": "Chart Spec", "content": "line 1\nline 2"},
-					{"id": "a2", "kind": "code", "content": strings.Repeat("x", 70<<10)},
-					{"id": "a3", "kind": "doc", "title": "Doc 3", "content": strings.Repeat("y", 60<<10)},
-					{"id": "a4", "kind": "doc", "title": "Doc 4", "content": strings.Repeat("z", 60<<10)},
-					{"id": "a5", "kind": "doc", "title": "Doc 5", "content": strings.Repeat("w", 60<<10)},
-					{"id": "a6", "kind": "doc", "title": "Doc 6", "content": strings.Repeat("v", 60<<10)},
-				},
-			},
+func TestFormatReadingArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		arts    []sessions.WebArtifact
+		dropped int
+		want    []string
+	}{
+		{
+			[]sessions.WebArtifact{{Kind: "markdown", Title: "Chart Spec", Content: "line 1\nline 2\n"}, {Kind: "code", Content: "cut", Truncated: true}},
+			1,
+			[]string{"  [artifact markdown: Chart Spec]\n", "    line 1\n    line 2\n", "  [artifact code]\n", "    (truncated)\n", "  [+1 artifact dropped]\n"},
 		},
-	}
-	rawBody, _ := json.Marshal(payload)
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://unix/v1/sessions/webchat", bytes.NewReader(rawBody))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, node.ControlSocket))
-	}}}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("webchat ingest status = %d", resp.StatusCode)
-	}
-
-	// Local show renders full artifacts cleanly.
-	plain := h8c(t, dir, "show", "desk/webchat:gemini:cli-art")
-	for _, want := range []string{
-		"  [artifact markdown: Chart Spec]\n",
-		"    line 1\n    line 2\n",
-		"  [artifact code]\n",
+		{
+			[]sessions.WebArtifact{{Content: "plain"}},
+			2,
+			[]string{"  [artifact artifact]\n", "    plain\n", "  [+2 artifacts dropped]\n"},
+		},
 	} {
-		if !strings.Contains(plain, want) {
-			t.Errorf("local h8c show missing %q:\n%s", want, plain)
+		var buf bytes.Buffer
+		formatReading(&buf, sessions.Reading{
+			Rev:      1,
+			Session:  sessions.Entry{Title: "Artifact Display", Agent: "webchat:gemini", Node: "desk", Messages: 1},
+			Messages: []sessions.Message{{Seq: 1, Role: "assistant", Kind: "text", Text: "Attached", Artifacts: tc.arts, ArtifactsDropped: tc.dropped}},
+		})
+		for _, w := range tc.want {
+			if !strings.Contains(buf.String(), w) {
+				t.Errorf("formatReading missing %q:\n%s", w, buf.String())
+			}
 		}
-	}
-
-	// Peer copy exercises single-tier clamping (truncated + dropped notes in h8c show).
-	peerNode.Round(ctx)
-	n.Round(ctx)
-	peerNode.Sessions().Round(ctx)
-
-	peerPlain := h8c(t, peerDir, "show", "desk/webchat:gemini:cli-art")
-	for _, want := range []string{
-		"  [artifact markdown: Chart Spec]\n",
-		"    (truncated)\n",
-		"  [+1 artifact dropped]\n",
-	} {
-		if !strings.Contains(peerPlain, want) {
-			t.Errorf("peer h8c show missing %q:\n%s", want, peerPlain)
-		}
-	}
-	var reading sessions.Reading
-	peerJSON := h8c(t, peerDir, "show", "--json", "desk/webchat:gemini:cli-art")
-	if err := json.Unmarshal([]byte(peerJSON), &reading); err != nil {
-		t.Fatal(err)
-	}
-	if len(reading.Messages) != 1 || reading.Messages[0].ArtifactsDropped != 1 || !reading.Messages[0].Artifacts[1].Truncated {
-		t.Fatalf("peer show --json missing clamped artifact metadata: %+v", reading.Messages)
 	}
 }

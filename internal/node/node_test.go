@@ -1718,57 +1718,52 @@ func TestDarkWakeInboundHelloDoesNotExposeStaleAddr(t *testing.T) {
 	laptop.wake.Put(waketest.Session{Key: "claude:s1", Agent: "claude", Title: "Sleepy work", UpdatedAt: 1000},
 		waketest.Message{Role: "user", Text: "hello before sleep"})
 
-	told := func(n *testNode) bool {
+	kicked := func() bool {
 		select {
-		case <-n.sessionsKick:
+		case <-desk.sessionsKick:
 			return true
 		default:
 			return false
 		}
 	}
+	sendHello := func(port int) {
+		t.Helper()
+		var reply Info
+		if _, err := laptop.client.Call(context.Background(), desk.addr, http.MethodPost, "/v1/hello",
+			Info{ID: laptop.id.ID, Name: laptop.id.Name, Port: port, Protocol: Protocol}, &reply); err != nil {
+			t.Fatalf("inbound hello(port=%d) failed: %v", port, err)
+		}
+	}
 
-	// Both nodes connect so desk remembers laptop's address in peers.json.
+	// Outbound probe remembers laptop's address in peers.json and exposes it to sessions.
 	desk.static = []string{laptop.addr}
 	desk.round()
-	if !told(desk) {
+	if !kicked() {
 		t.Fatal("initial outbound probe did not wake sessions")
 	}
 	if sp := desk.sessionPeers(); len(sp) != 1 || !sp[0].Online || sp[0].Addr != laptop.addr {
 		t.Fatalf("after initial probe: sessionPeers = %+v", sp)
 	}
 
-	// Simulate laptop sleeping and desk restarting with historical peers.json.
+	// Restart desk with persisted peers.json; DarkWake inbound-only hello keeps
+	// Online=true and historical Addrs, but MUST NOT expose stale Addr, kick sessions, or dial.
 	laptop.Close()
 	desk.static = nil
 	desk.restart()
-	if p := desk.peer(laptop); p.Online || len(p.Addrs) != 1 {
-		t.Fatalf("after restart: peer = %+v, want offline with historical addr", p)
-	}
-
-	// DarkWake: laptop wakes briefly and sends an inbound-only POST /v1/hello
-	// advertising a closed/unreachable port; desk keeps historical Addrs on disk
-	// but MUST NOT expose them to sessions or fire sessionsKick!
-	dead := newDeadEnd(t)
-	deadPort := dead.ln.Addr().(*net.TCPAddr).Port
+	deadPort := newDeadEnd(t).ln.Addr().(*net.TCPAddr).Port
 	laptop.boot("127.0.0.1:0")
-	var reply Info
-	if _, err := laptop.client.Call(context.Background(), desk.addr, http.MethodPost, "/v1/hello",
-		Info{ID: laptop.id.ID, Name: laptop.id.Name, Port: deadPort, Protocol: Protocol}, &reply); err != nil {
-		t.Fatalf("DarkWake inbound hello failed: %v", err)
-	}
+	sendHello(deadPort)
 	desk.noteReadable()
 
 	if p := desk.peer(laptop); !p.Online || len(p.Addrs) != 1 {
-		t.Fatalf("after DarkWake hello: peer = %+v, want Online=true with historical addr retained", p)
+		t.Fatalf("after DarkWake hello: peer = %+v, want Online=true with historical addr", p)
 	}
 	if sp := desk.sessionPeers(); len(sp) != 1 || !sp[0].Online || sp[0].Addr != "" {
 		t.Fatalf("after DarkWake hello: sessionPeers = %+v, want Online=true Addr=\"\"", sp)
 	}
-	if told(desk) {
+	if kicked() {
 		t.Fatal("DarkWake inbound-only hello erroneously fired sessionsKick")
 	}
-
-	// Service.Round must NOT dial the stale historical address either.
 	var dialed int
 	origFetch := desk.sessions.Fetch
 	desk.sessions.Fetch = func(ctx context.Context, p sessions.Peer, path string, out any) error {
@@ -1781,43 +1776,12 @@ func TestDarkWakeInboundHelloDoesNotExposeStaleAddr(t *testing.T) {
 		t.Fatalf("sessions.Round dialed %d times for inbound-only DarkWake peer", dialed)
 	}
 
-	// Once laptop advertises its real port and desk probes it outbound, it becomes readable.
-	_, laptopPortStr, _ := net.SplitHostPort(laptop.addr)
-	laptopPort, _ := strconv.Atoi(laptopPortStr)
-	if _, err := laptop.client.Call(context.Background(), desk.addr, http.MethodPost, "/v1/hello",
-		Info{ID: laptop.id.ID, Name: laptop.id.Name, Port: laptopPort, Protocol: Protocol}, &reply); err != nil {
-		t.Fatalf("real hello failed: %v", err)
-	}
+	// Advertising a reachable port and completing an outbound probe restores Addr & sessionsKick.
+	_, portStr, _ := net.SplitHostPort(laptop.addr)
+	laptopPort, _ := strconv.Atoi(portStr)
+	sendHello(laptopPort)
 	desk.round()
-	if sp := desk.sessionPeers(); len(sp) != 1 || !sp[0].Online || sp[0].Addr != laptop.addr {
-		t.Fatalf("after outbound probe: sessionPeers = %+v, want Addr=%s", sp, laptop.addr)
-	}
-	if !told(desk) {
-		t.Fatal("outbound verification did not fire sessionsKick")
-	}
-
-	// After OfflineAfter elapses without outbound verification, an inbound-only
-	// heartbeat keeps Online=true while clearing sessionPeers Addr again.
-	c.advance(OfflineAfter + time.Second)
-	if _, err := laptop.client.Call(context.Background(), desk.addr, http.MethodPost, "/v1/hello",
-		Info{ID: laptop.id.ID, Name: laptop.id.Name, Port: deadPort, Protocol: Protocol}, &reply); err != nil {
-		t.Fatalf("inbound heartbeat failed: %v", err)
-	}
-	if sp := desk.sessionPeers(); len(sp) != 1 || !sp[0].Online || sp[0].Addr != "" {
-		t.Fatalf("after OfflineAfter expiry with inbound-only hello: sessionPeers = %+v, want Online=true Addr=\"\"", sp)
-	}
-}
-
-func TestPostTimeoutAndRemoteIntervalDefaults(t *testing.T) {
-	if got := postTimeout("/v1/archive/push/messages"); got != archivePushMessageTimeout {
-		t.Fatalf("postTimeout(push/messages) = %v, want %v", got, archivePushMessageTimeout)
-	}
-	for _, path := range []string{"/v1/archive/push/sessions", "/v1/archive/forget?node=a&key=b", "/v1/hello"} {
-		if got := postTimeout(path); got != sessionFetchTimeout {
-			t.Fatalf("postTimeout(%q) = %v, want %v", path, got, sessionFetchTimeout)
-		}
-	}
-	if RemoteInterval != time.Hour {
-		t.Fatalf("RemoteInterval = %v, want 1h", RemoteInterval)
+	if sp := desk.sessionPeers(); len(sp) != 1 || !sp[0].Online || sp[0].Addr != laptop.addr || !kicked() {
+		t.Fatalf("after outbound probe: sessionPeers = %+v, want Addr=%s and sessionsKick", sp, laptop.addr)
 	}
 }

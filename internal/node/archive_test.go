@@ -434,57 +434,38 @@ func TestSessionsLoopContinuationDelayOnPushMore(t *testing.T) {
 // If an archive's address passes to another trusted archive node that has not
 // received hello yet, the new peer answers 409 "say hello first" after TLS
 // authentication. fetchFromPeer and postToPeer must report ErrWrongPeer rather
-// than letting HTTP 409 mask the identity mismatch and causing PushArchive to
-// keep pushing and return (false, nil).
+// than letting HTTP 409 mask the identity mismatch.
 func TestArchivePushAddressTakeoverReturnsWrongPeer(t *testing.T) {
-	c := newClock()
-	ctx := context.Background()
-
+	c, ctx := newClock(), context.Background()
 	desk := sessionNode(t, c, "desk")
-	arch1 := startPureArchiveNode(t, c, "archive-1")
-	arch2 := startPureArchiveNode(t, c, "archive-2")
-
-	// Mutual trust between desk and both archive nodes (same user roster).
+	arch1, arch2 := startPureArchiveNode(t, c, "archive-1"), startPureArchiveNode(t, c, "archive-2")
 	for _, arch := range []*testNode{arch1, arch2} {
 		desk.trust(arch)
 		arch.trust(desk)
 	}
-
-	desk.wake.Put(waketest.Session{Key: "claude:s1", Agent: "claude", Title: "First", Project: "p",
-		Path: "/home/alice/p", UpdatedAt: 1791803600000},
-		waketest.Message{Role: "user", Text: "first body", Time: 1791803600000})
-	desk.wake.Put(waketest.Session{Key: "claude:s2", Agent: "claude", Title: "Second", Project: "p",
-		Path: "/home/alice/p", UpdatedAt: 1791803700000},
-		waketest.Message{Role: "user", Text: "second body", Time: 1791803700000})
+	for i, key := range []string{"claude:s1", "claude:s2"} {
+		ts := int64(1791803600000 + i*100_000)
+		desk.wake.Put(waketest.Session{Key: key, Agent: "claude", Title: key, Project: "p", Path: "/home/alice/p", UpdatedAt: ts},
+			waketest.Message{Role: "user", Text: key + " body", Time: ts})
+	}
 	desk.sessions.SyncLocal(ctx)
 
-	// Desk only exchanges hello with arch1; arch2 has never seen desk's hello
-	// and therefore replies 409 "say hello first" to /v1/archive/push/*.
+	// Desk exchanges hello only with arch1; arch2 replies 409 "say hello first".
 	desk.static = []string{arch1.addr}
 	desk.round()
 
-	moved := sessions.Peer{
-		ID:       arch1.id.ID,
-		Name:     arch1.id.Name,
-		Online:   true,
-		Addr:     arch2.addr,
-		Protocol: Protocol,
-		Archive:  true,
-	}
-
-	// Direct GET and POST to the taken-over address must both surface ErrWrongPeer
-	// even though arch2 answers HTTP 409 after the mTLS handshake.
-	var stateOut map[string]any
-	if err := desk.fetchFromPeer(ctx, moved, "/v1/archive/push/state", &stateOut); !errors.Is(err, link.ErrWrongPeer) {
+	arch1Peer := sessions.Peer{ID: arch1.id.ID, Name: arch1.id.Name, Online: true, Addr: arch1.addr, Protocol: Protocol, Archive: true}
+	moved := arch1Peer
+	moved.Addr = arch2.addr
+	var out map[string]any
+	if err := desk.fetchFromPeer(ctx, moved, "/v1/archive/push/state", &out); !errors.Is(err, link.ErrWrongPeer) {
 		t.Fatalf("fetchFromPeer on moved archive = %v, want ErrWrongPeer", err)
 	}
-	var msgOut map[string]any
-	if err := desk.postToPeer(ctx, moved, "/v1/archive/push/messages", map[string]any{}, &msgOut); !errors.Is(err, link.ErrWrongPeer) {
+	if err := desk.postToPeer(ctx, moved, "/v1/archive/push/messages", map[string]any{}, &out); !errors.Is(err, link.ErrWrongPeer) {
 		t.Fatalf("postToPeer on moved archive = %v, want ErrWrongPeer", err)
 	}
 
-	// Simulate takeover happening mid-PushArchive right after arch1 accepted the
-	// feed: /v1/archive/push/messages hits arch2 over real loopback mTLS!
+	// Mid-PushArchive takeover after arch1 accepted the feed hits arch2 over loopback mTLS.
 	origPost := desk.sessions.Post
 	var msgPosts int
 	desk.sessions.Post = func(ctx context.Context, p sessions.Peer, path string, in, out any) error {
@@ -496,27 +477,14 @@ func TestArchivePushAddressTakeoverReturnsWrongPeer(t *testing.T) {
 	}
 	t.Cleanup(func() { desk.sessions.Post = origPost })
 
-	arch1Peer := sessions.Peer{
-		ID:       arch1.id.ID,
-		Name:     arch1.id.Name,
-		Online:   true,
-		Addr:     arch1.addr,
-		Protocol: Protocol,
-		Archive:  true,
-	}
-	more, err := desk.sessions.PushArchive(ctx, arch1Peer)
-	if more || !errors.Is(err, link.ErrWrongPeer) {
-		t.Fatalf("PushArchive after address takeover = (more=%v, err=%v), want (false, ErrWrongPeer)", more, err)
-	}
-	if msgPosts != 1 {
-		t.Fatalf("message POST attempts after takeover = %d, want immediate abort on 1st attempt", msgPosts)
+	if more, err := desk.sessions.PushArchive(ctx, arch1Peer); more || !errors.Is(err, link.ErrWrongPeer) || msgPosts != 1 {
+		t.Fatalf("PushArchive takeover = (more=%v, err=%v, posts=%d), want (false, ErrWrongPeer, 1)", more, err, msgPosts)
 	}
 
-	// Pre-handshake dial errors (no peer key) must remain transport errors, not ErrWrongPeer.
-	dead := newDeadEnd(t)
+	// Pre-handshake dial errors (no peer key) stay transport errors, not ErrWrongPeer.
 	unreachable := arch1Peer
-	unreachable.Addr = dead.ln.Addr().String()
-	if err := desk.fetchFromPeer(ctx, unreachable, "/v1/archive/push/state", &stateOut); err == nil || errors.Is(err, link.ErrWrongPeer) {
-		t.Fatalf("fetchFromPeer on dead listener = %v, want transport error (not ErrWrongPeer)", err)
+	unreachable.Addr = newDeadEnd(t).ln.Addr().String()
+	if err := desk.fetchFromPeer(ctx, unreachable, "/v1/archive/push/state", &out); err == nil || errors.Is(err, link.ErrWrongPeer) {
+		t.Fatalf("fetchFromPeer on dead listener = %v, want transport error", err)
 	}
 }

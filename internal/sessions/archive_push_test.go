@@ -1733,260 +1733,136 @@ func TestPushStateBoundedScanAndEmptySessionSkip(t *testing.T) {
 }
 
 func TestPushArchiveHeadOfLineSkipAndConsecutiveAbort(t *testing.T) {
-	t.Run("isolated transport timeout skips failing head past budget and pushes healthy sibling", func(t *testing.T) {
+	setup := func(t *testing.T, n int) (*network, *machine, *machine, Peer) {
+		t.Helper()
 		net := newNetwork(t)
-		desk := net.machine("d1", "desk")
-		arch := net.machine("a1", "archive")
+		desk, arch := net.machine("d1", "desk"), net.machine("a1", "archive")
 		setOneWayArchive(net, arch)
-		logs := &logCollector{}
-		desk.Log = slog.New(logs)
-
-		desk.src.put("claude:s1", "Healthy older", 1000, "healthy older body")
-		desk.src.messages["claude:s1"][0].Kind = "text"
-		desk.src.put("claude:s2", "Failing huge head", 2000, "huge head body")
-		desk.src.messages["claude:s2"][0].Kind = "text"
-
-		failHead := true
-		origPost := desk.Post
-		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
-			if path == "/v1/archive/push/messages" && failHead {
-				if req, ok := in.(pushMessagesRequest); ok && req.Key == "claude:s2" {
-					// Simulate a per-request timeout exceeding the 20s pushRoundBudget!
-					net.now = net.now.Add(pushRoundBudget + 15*time.Second)
-					return context.DeadlineExceeded
+		for i := 1; i <= n; i++ {
+			key := "claude:s" + strconv.Itoa(i)
+			desk.src.put(key, key, int64(i*1000), key+" body")
+			desk.src.messages[key][0].Kind = "text"
+		}
+		return net, desk, arch, Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
+	}
+	onMsgPost := func(desk *machine, fn func(key string) error) {
+		orig := desk.Post
+		desk.Post = func(c context.Context, p Peer, path string, in, out any) error {
+			if req, ok := in.(pushMessagesRequest); ok && path == "/v1/archive/push/messages" {
+				if err := fn(req.Key); err != nil {
+					return err
 				}
 			}
-			return origPost(ctx, p, path, in, out)
+			return orig(c, p, path, in, out)
 		}
+	}
+	cached := func(arch *machine, key string) bool { _, ok, _ := arch.Store.Cached(ctx, "d1", key); return ok }
 
-		// Round 1: claude:s2 fails past pushRoundBudget, is skipped (not marked
-		// fresh/probed), and healthy sibling claude:s1 still gets pushed!
+	t.Run("isolated timeout skips failing head past budget, avoids spin, and heals", func(t *testing.T) {
+		net, desk, arch, archPeer := setup(t, 2)
+		logs := &logCollector{}
+		desk.Log = slog.New(logs)
+		failHead := true
+		onMsgPost(desk, func(key string) error {
+			if failHead && key == "claude:s2" {
+				net.now = net.now.Add(pushRoundBudget + 15*time.Second)
+				return context.DeadlineExceeded
+			}
+			return nil
+		})
 		desk.Round(ctx)
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); !ok {
-			t.Fatal("healthy sibling claude:s1 was blocked behind failing claude:s2")
+		_, s2Rev, _, _ := desk.Store.Lookup(ctx, "d1", "claude:s2")
+		if !cached(arch, "claude:s1") || cached(arch, "claude:s2") || arch.isProbed(pushProvider("d1"), "d1", "claude:s2", s2Rev) || len(logs.warns()) == 0 {
+			t.Fatalf("round 1 skip failed: s1=%v s2=%v warns=%d", cached(arch, "claude:s1"), cached(arch, "claude:s2"), len(logs.warns()))
 		}
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); ok {
-			t.Fatal("failing claude:s2 unexpectedly marked cached")
-		}
-		_, s2Rev, ok, err := desk.Store.Lookup(ctx, "d1", "claude:s2")
-		if err != nil || !ok {
-			t.Fatalf("lookup claude:s2 = ok:%v err:%v", ok, err)
-		}
-		if arch.isProbed(pushProvider("d1"), "d1", "claude:s2", s2Rev) {
-			t.Fatal("failing claude:s2 was wrongly marked probed")
-		}
-		if len(logs.warns()) == 0 {
-			t.Fatal("expected warning logged for skipped claude:s2")
-		}
-
-		// Round 2: only claude:s2 remains failing (0 pushed) -> MUST NOT set PushMore
-		// (no 500ms busy loop) and must clear pushCursor.
-		archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
-		more, err := desk.PushArchive(ctx, archPeer)
-		if more || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("only-failing PushArchive = (more=%v, err=%v), want (false, DeadlineExceeded)", more, err)
-		}
-		if cur := desk.getPushCursor("a1"); cur != nil {
-			t.Fatalf("pushCursor not cleared after only-failing round: %+v", cur)
+		if more, err := desk.PushArchive(ctx, archPeer); more || !errors.Is(err, context.DeadlineExceeded) || desk.getPushCursor("a1") != nil {
+			t.Fatalf("only-failing PushArchive = (%v, %v), cur=%+v", more, err, desk.getPushCursor("a1"))
 		}
 		desk.Round(ctx)
 		if desk.PushMore() {
-			t.Fatal("PushMore = true when only failing session remains (risk of 500ms spin)")
+			t.Fatal("PushMore = true when only failing session remains")
 		}
-
-		// Round 3: once claude:s2 heals, it pushes cleanly.
 		failHead = false
 		desk.Round(ctx)
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); !ok {
-			t.Fatal("healed claude:s2 did not push")
-		}
-		if desk.PushMore() {
-			t.Fatal("PushMore = true after all sessions pushed")
+		if !cached(arch, "claude:s2") || desk.PushMore() {
+			t.Fatalf("healed s2=%v PushMore=%v", cached(arch, "claude:s2"), desk.PushMore())
 		}
 	})
 
 	t.Run("two consecutive transport failures abort immediately", func(t *testing.T) {
-		net := newNetwork(t)
-		desk := net.machine("d1", "desk")
-		arch := net.machine("a1", "archive")
-		setOneWayArchive(net, arch)
-
-		desk.src.put("claude:s1", "Healthy third", 1000, "s1")
-		desk.src.messages["claude:s1"][0].Kind = "text"
-		desk.src.put("claude:s2", "Failing second", 2000, "s2")
-		desk.src.messages["claude:s2"][0].Kind = "text"
-		desk.src.put("claude:s3", "Failing first", 3000, "s3")
-		desk.src.messages["claude:s3"][0].Kind = "text"
-
+		net, desk, arch, _ := setup(t, 3)
 		var attempted []string
-		origPost := desk.Post
-		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
-			if path == "/v1/archive/push/messages" {
-				if req, ok := in.(pushMessagesRequest); ok {
-					attempted = append(attempted, req.Key)
-					switch req.Key {
-					case "claude:s3":
-						net.now = net.now.Add(pushRoundBudget + 10*time.Second)
-						return io.EOF
-					case "claude:s2":
-						return io.ErrUnexpectedEOF
-					}
-				}
+		onMsgPost(desk, func(key string) error {
+			attempted = append(attempted, key)
+			switch key {
+			case "claude:s3":
+				net.now = net.now.Add(pushRoundBudget + 10*time.Second)
+				return io.EOF
+			case "claude:s2":
+				return io.ErrUnexpectedEOF
 			}
-			return origPost(ctx, p, path, in, out)
-		}
-
+			return nil
+		})
 		desk.Round(ctx)
-		if !slices.Equal(attempted, []string{"claude:s3", "claude:s2"}) {
-			t.Fatalf("attempted = %v, want abort after 2 consecutive transport failures", attempted)
-		}
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); ok {
-			t.Fatal("claude:s1 pushed despite 2 consecutive transport failures")
-		}
-		if desk.PushMore() {
-			t.Fatal("PushMore = true after consecutive-failure abort")
-		}
-		if cur := desk.getPushCursor("a1"); cur != nil {
-			t.Fatalf("pushCursor not cleared on consecutive-failure abort: %+v", cur)
+		if !slices.Equal(attempted, []string{"claude:s3", "claude:s2"}) || cached(arch, "claude:s1") || desk.PushMore() || desk.getPushCursor("a1") != nil {
+			t.Fatalf("consecutive abort: attempted=%v s1=%v more=%v", attempted, cached(arch, "claude:s1"), desk.PushMore())
 		}
 	})
 
 	t.Run("parent cancel and auth or identity errors abort on first failure", func(t *testing.T) {
-		cases := []struct {
-			name      string
-			err       error
-			cancelCtx bool
-		}{
-			{"rejected", link.ErrRejected, false},
-			{"untrusted", &link.UntrustedError{}, false},
-			{"wrong peer", link.ErrWrongPeer, false},
-			{"http 403", &link.StatusError{Status: http.StatusForbidden, Message: "forbidden"}, false},
-			{"parent cancel", context.Canceled, true},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				net := newNetwork(t)
-				desk := net.machine("d1", "desk")
-				arch := net.machine("a1", "archive")
-				setOneWayArchive(net, arch)
-
-				desk.src.put("claude:s1", "Sibling", 1000, "s1")
-				desk.src.messages["claude:s1"][0].Kind = "text"
-				desk.src.put("claude:s2", "Head", 2000, "s2")
-				desk.src.messages["claude:s2"][0].Kind = "text"
-				desk.SyncLocal(ctx)
-
-				runCtx, cancel := context.WithCancel(ctx)
-				defer cancel()
-				var attempted []string
-				origPost := desk.Post
-				desk.Post = func(c context.Context, p Peer, path string, in, out any) error {
-					if path == "/v1/archive/push/messages" {
-						if req, ok := in.(pushMessagesRequest); ok {
-							attempted = append(attempted, req.Key)
-							if tc.cancelCtx {
-								cancel()
-							}
-							return tc.err
-						}
-					}
-					return origPost(c, p, path, in, out)
+		for _, errCase := range []error{link.ErrRejected, &link.UntrustedError{}, link.ErrWrongPeer, &link.StatusError{Status: http.StatusForbidden, Message: "forbidden"}, context.Canceled} {
+			_, desk, _, archPeer := setup(t, 2)
+			desk.SyncLocal(ctx)
+			runCtx, cancel := context.WithCancel(ctx)
+			var attempted []string
+			onMsgPost(desk, func(key string) error {
+				attempted = append(attempted, key)
+				if errors.Is(errCase, context.Canceled) {
+					cancel()
 				}
-
-				archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
-				more, err := desk.PushArchive(runCtx, archPeer)
-				if more || err == nil {
-					t.Fatalf("PushArchive = (more=%v, err=%v), want (false, non-nil)", more, err)
-				}
-				if !slices.Equal(attempted, []string{"claude:s2"}) {
-					t.Fatalf("attempted = %v, want immediate abort on first candidate", attempted)
-				}
+				return errCase
 			})
+			more, err := desk.PushArchive(runCtx, archPeer)
+			cancel()
+			if more || err == nil || !slices.Equal(attempted, []string{"claude:s2"}) {
+				t.Fatalf("%v: (%v, %v) attempted=%v", errCase, more, err, attempted)
+			}
 		}
 	})
 
-	t.Run("overrun saves cursor after healthy sibling and wraps cleanly at tail", func(t *testing.T) {
-		net := newNetwork(t)
-		desk := net.machine("d1", "desk")
-		arch := net.machine("a1", "archive")
-		setOneWayArchive(net, arch)
-
-		desk.src.put("claude:s1", "Oldest healthy", 1000, "s1")
-		desk.src.messages["claude:s1"][0].Kind = "text"
-		desk.src.put("claude:s2", "Middle healthy", 2000, "s2")
-		desk.src.messages["claude:s2"][0].Kind = "text"
-		desk.src.put("claude:s3", "Failing head", 3000, "s3")
-		desk.src.messages["claude:s3"][0].Kind = "text"
-
-		failHead := true
-		origPost := desk.Post
-		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
-			if path == "/v1/archive/push/messages" && failHead {
-				if req, ok := in.(pushMessagesRequest); ok && req.Key == "claude:s3" {
-					net.now = net.now.Add(pushRoundBudget + 5*time.Second)
-					return io.EOF
-				}
+	t.Run("overrun saves cursor, wraps cleanly, and handles unpaginated fallback", func(t *testing.T) {
+		net, desk, arch, archPeer := setup(t, 3)
+		onMsgPost(desk, func(key string) error {
+			if key == "claude:s3" {
+				net.now = net.now.Add(pushRoundBudget + 5*time.Second)
+				return io.EOF
 			}
-			return origPost(ctx, p, path, in, out)
-		}
-
-		// Round 1: s3 fails past budget -> overrun pushes s2 -> budget stops before s1
-		// and advances pushCursor to s2 with PushMore=true.
+			return nil
+		})
 		desk.Round(ctx)
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); !ok {
-			t.Fatal("round 1 did not push healthy sibling claude:s2")
+		if !cached(arch, "claude:s2") || cached(arch, "claude:s1") || !desk.PushMore() || desk.getPushCursor("a1") == nil || desk.getPushCursor("a1").Key != "claude:s2" {
+			t.Fatalf("round 1: s2=%v s1=%v more=%v cur=%+v", cached(arch, "claude:s2"), cached(arch, "claude:s1"), desk.PushMore(), desk.getPushCursor("a1"))
 		}
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); ok {
-			t.Fatal("round 1 pushed s1 despite budget already exhausted after s2")
-		}
-		if !desk.PushMore() {
-			t.Fatal("round 1: PushMore = false, want true to finish remaining s1")
-		}
-		if cur := desk.getPushCursor("a1"); cur == nil || cur.Key != "claude:s2" {
-			t.Fatalf("round 1 pushCursor = %+v, want claude:s2", cur)
-		}
-
-		// Round 2 (continuation): resumes after s2, pushes s1, hits tail, clears cursor & PushMore=false!
 		desk.Round(ctx)
-		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); !ok {
-			t.Fatal("round 2 did not push remaining claude:s1")
+		if !cached(arch, "claude:s1") || desk.PushMore() || desk.getPushCursor("a1") != nil {
+			t.Fatalf("round 2: s1=%v more=%v cur=%+v", cached(arch, "claude:s1"), desk.PushMore(), desk.getPushCursor("a1"))
 		}
-		if desk.PushMore() {
-			t.Fatal("round 2: PushMore = true after reaching tail")
-		}
-		if cur := desk.getPushCursor("a1"); cur != nil {
-			t.Fatalf("round 2 did not clear pushCursor at tail: %+v", cur)
-		}
-
-		// Round 3 wraps back to head; only failing s3 remains -> PushMore=false (no spin)!
 		desk.Round(ctx)
 		if desk.PushMore() {
-			t.Fatal("round 3: PushMore = true when only failing s3 remains after wrap")
+			t.Fatal("round 3: PushMore = true when only failing s3 remains")
 		}
-
-		// Round 4: unpaginated older archive returning only failing candidate -> (false, io.EOF).
 		origFetch := desk.Fetch
-		desk.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
-			if strings.HasPrefix(path, "/v1/archive/push/state") {
-				var st pushStateReply
-				if err := origFetch(ctx, p, path, &st); err != nil {
-					return err
-				}
-				if len(st.Candidates) != 1 || st.Candidates[0].Key != "claude:s3" {
-					t.Fatalf("unexpected real push/state candidates = %+v, want [claude:s3]", st.Candidates)
-				}
-				st.Paged = false
-				st.MoreCandidates = true
-				st.Next = nil
-				raw, _ := json.Marshal(st)
-				return json.Unmarshal(raw, out)
+		desk.Fetch = func(c context.Context, p Peer, path string, out any) error {
+			if err := origFetch(c, p, path, out); err != nil {
+				return err
 			}
-			return origFetch(ctx, p, path, out)
+			if st, ok := out.(*pushStateReply); ok && strings.HasPrefix(path, "/v1/archive/push/state") {
+				st.Paged, st.MoreCandidates, st.Next = false, true, nil
+			}
+			return nil
 		}
-		archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
-		more, err := desk.PushArchive(ctx, archPeer)
-		if more || !errors.Is(err, io.EOF) {
-			t.Fatalf("unpaginated only-failing PushArchive = (more=%v, err=%v), want (false, EOF)", more, err)
+		if more, err := desk.PushArchive(ctx, archPeer); more || !errors.Is(err, io.EOF) {
+			t.Fatalf("unpaginated PushArchive = (%v, %v), want (false, EOF)", more, err)
 		}
 	})
 }
