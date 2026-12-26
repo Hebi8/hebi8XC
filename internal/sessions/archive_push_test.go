@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1729,4 +1730,253 @@ func TestPushStateBoundedScanAndEmptySessionSkip(t *testing.T) {
 	if stPage2.Candidates[0].Key != "codex:new02" || stPage2.Candidates[1].Key != "codex:new01" {
 		t.Fatalf("page 2 candidate order = %+v", stPage2.Candidates)
 	}
+}
+
+func TestPushArchiveHeadOfLineSkipAndConsecutiveAbort(t *testing.T) {
+	t.Run("isolated transport timeout skips failing head past budget and pushes healthy sibling", func(t *testing.T) {
+		net := newNetwork(t)
+		desk := net.machine("d1", "desk")
+		arch := net.machine("a1", "archive")
+		setOneWayArchive(net, arch)
+		logs := &logCollector{}
+		desk.Log = slog.New(logs)
+
+		desk.src.put("claude:s1", "Healthy older", 1000, "healthy older body")
+		desk.src.messages["claude:s1"][0].Kind = "text"
+		desk.src.put("claude:s2", "Failing huge head", 2000, "huge head body")
+		desk.src.messages["claude:s2"][0].Kind = "text"
+
+		failHead := true
+		origPost := desk.Post
+		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
+			if path == "/v1/archive/push/messages" && failHead {
+				if req, ok := in.(pushMessagesRequest); ok && req.Key == "claude:s2" {
+					// Simulate a per-request timeout exceeding the 20s pushRoundBudget!
+					net.now = net.now.Add(pushRoundBudget + 15*time.Second)
+					return context.DeadlineExceeded
+				}
+			}
+			return origPost(ctx, p, path, in, out)
+		}
+
+		// Round 1: claude:s2 fails past pushRoundBudget, is skipped (not marked
+		// fresh/probed), and healthy sibling claude:s1 still gets pushed!
+		desk.Round(ctx)
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); !ok {
+			t.Fatal("healthy sibling claude:s1 was blocked behind failing claude:s2")
+		}
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); ok {
+			t.Fatal("failing claude:s2 unexpectedly marked cached")
+		}
+		if arch.isProbed(pushProvider("d1"), "d1", "claude:s2", 2) {
+			t.Fatal("failing claude:s2 was wrongly marked probed")
+		}
+		if len(logs.warns()) == 0 {
+			t.Fatal("expected warning logged for skipped claude:s2")
+		}
+
+		// Round 2: only claude:s2 remains failing (0 pushed) -> MUST NOT set PushMore
+		// (no 500ms busy loop) and must clear pushCursor.
+		archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
+		more, err := desk.PushArchive(ctx, archPeer)
+		if more || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("only-failing PushArchive = (more=%v, err=%v), want (false, DeadlineExceeded)", more, err)
+		}
+		if cur := desk.getPushCursor("a1"); cur != nil {
+			t.Fatalf("pushCursor not cleared after only-failing round: %+v", cur)
+		}
+		desk.Round(ctx)
+		if desk.PushMore() {
+			t.Fatal("PushMore = true when only failing session remains (risk of 500ms spin)")
+		}
+
+		// Round 3: once claude:s2 heals, it pushes cleanly.
+		failHead = false
+		desk.Round(ctx)
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); !ok {
+			t.Fatal("healed claude:s2 did not push")
+		}
+		if desk.PushMore() {
+			t.Fatal("PushMore = true after all sessions pushed")
+		}
+	})
+
+	t.Run("two consecutive transport failures abort immediately", func(t *testing.T) {
+		net := newNetwork(t)
+		desk := net.machine("d1", "desk")
+		arch := net.machine("a1", "archive")
+		setOneWayArchive(net, arch)
+
+		desk.src.put("claude:s1", "Healthy third", 1000, "s1")
+		desk.src.messages["claude:s1"][0].Kind = "text"
+		desk.src.put("claude:s2", "Failing second", 2000, "s2")
+		desk.src.messages["claude:s2"][0].Kind = "text"
+		desk.src.put("claude:s3", "Failing first", 3000, "s3")
+		desk.src.messages["claude:s3"][0].Kind = "text"
+
+		var attempted []string
+		origPost := desk.Post
+		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
+			if path == "/v1/archive/push/messages" {
+				if req, ok := in.(pushMessagesRequest); ok {
+					attempted = append(attempted, req.Key)
+					switch req.Key {
+					case "claude:s3":
+						net.now = net.now.Add(pushRoundBudget + 10*time.Second)
+						return io.EOF
+					case "claude:s2":
+						return io.ErrUnexpectedEOF
+					}
+				}
+			}
+			return origPost(ctx, p, path, in, out)
+		}
+
+		desk.Round(ctx)
+		if !slices.Equal(attempted, []string{"claude:s3", "claude:s2"}) {
+			t.Fatalf("attempted = %v, want abort after 2 consecutive transport failures", attempted)
+		}
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); ok {
+			t.Fatal("claude:s1 pushed despite 2 consecutive transport failures")
+		}
+		if desk.PushMore() {
+			t.Fatal("PushMore = true after consecutive-failure abort")
+		}
+		if cur := desk.getPushCursor("a1"); cur != nil {
+			t.Fatalf("pushCursor not cleared on consecutive-failure abort: %+v", cur)
+		}
+	})
+
+	t.Run("parent cancel and auth or identity errors abort on first failure", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			err       error
+			cancelCtx bool
+		}{
+			{"rejected", link.ErrRejected, false},
+			{"untrusted", &link.UntrustedError{}, false},
+			{"wrong peer", link.ErrWrongPeer, false},
+			{"http 403", &link.StatusError{Status: http.StatusForbidden, Message: "forbidden"}, false},
+			{"parent cancel", context.Canceled, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				net := newNetwork(t)
+				desk := net.machine("d1", "desk")
+				arch := net.machine("a1", "archive")
+				setOneWayArchive(net, arch)
+
+				desk.src.put("claude:s1", "Sibling", 1000, "s1")
+				desk.src.messages["claude:s1"][0].Kind = "text"
+				desk.src.put("claude:s2", "Head", 2000, "s2")
+				desk.src.messages["claude:s2"][0].Kind = "text"
+				desk.SyncLocal(ctx)
+
+				runCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var attempted []string
+				origPost := desk.Post
+				desk.Post = func(c context.Context, p Peer, path string, in, out any) error {
+					if path == "/v1/archive/push/messages" {
+						if req, ok := in.(pushMessagesRequest); ok {
+							attempted = append(attempted, req.Key)
+							if tc.cancelCtx {
+								cancel()
+							}
+							return tc.err
+						}
+					}
+					return origPost(c, p, path, in, out)
+				}
+
+				archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
+				more, err := desk.PushArchive(runCtx, archPeer)
+				if more || err == nil {
+					t.Fatalf("PushArchive = (more=%v, err=%v), want (false, non-nil)", more, err)
+				}
+				if !slices.Equal(attempted, []string{"claude:s2"}) {
+					t.Fatalf("attempted = %v, want immediate abort on first candidate", attempted)
+				}
+			})
+		}
+	})
+
+	t.Run("overrun saves cursor after healthy sibling and wraps cleanly at tail", func(t *testing.T) {
+		net := newNetwork(t)
+		desk := net.machine("d1", "desk")
+		arch := net.machine("a1", "archive")
+		setOneWayArchive(net, arch)
+
+		desk.src.put("claude:s1", "Oldest healthy", 1000, "s1")
+		desk.src.messages["claude:s1"][0].Kind = "text"
+		desk.src.put("claude:s2", "Middle healthy", 2000, "s2")
+		desk.src.messages["claude:s2"][0].Kind = "text"
+		desk.src.put("claude:s3", "Failing head", 3000, "s3")
+		desk.src.messages["claude:s3"][0].Kind = "text"
+
+		failHead := true
+		origPost := desk.Post
+		desk.Post = func(ctx context.Context, p Peer, path string, in, out any) error {
+			if path == "/v1/archive/push/messages" && failHead {
+				if req, ok := in.(pushMessagesRequest); ok && req.Key == "claude:s3" {
+					net.now = net.now.Add(pushRoundBudget + 5*time.Second)
+					return io.EOF
+				}
+			}
+			return origPost(ctx, p, path, in, out)
+		}
+
+		// Round 1: s3 fails past budget -> overrun pushes s2 -> budget stops before s1
+		// and advances pushCursor to s2 with PushMore=true.
+		desk.Round(ctx)
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s2"); !ok {
+			t.Fatal("round 1 did not push healthy sibling claude:s2")
+		}
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); ok {
+			t.Fatal("round 1 pushed s1 despite budget already exhausted after s2")
+		}
+		if !desk.PushMore() {
+			t.Fatal("round 1: PushMore = false, want true to finish remaining s1")
+		}
+		if cur := desk.getPushCursor("a1"); cur == nil || cur.Key != "claude:s2" {
+			t.Fatalf("round 1 pushCursor = %+v, want claude:s2", cur)
+		}
+
+		// Round 2 (continuation): resumes after s2, pushes s1, hits tail, clears cursor & PushMore=false!
+		desk.Round(ctx)
+		if _, ok, _ := arch.Store.Cached(ctx, "d1", "claude:s1"); !ok {
+			t.Fatal("round 2 did not push remaining claude:s1")
+		}
+		if desk.PushMore() {
+			t.Fatal("round 2: PushMore = true after reaching tail")
+		}
+		if cur := desk.getPushCursor("a1"); cur != nil {
+			t.Fatalf("round 2 did not clear pushCursor at tail: %+v", cur)
+		}
+
+		// Round 3 wraps back to head; only failing s3 remains -> PushMore=false (no spin)!
+		desk.Round(ctx)
+		if desk.PushMore() {
+			t.Fatal("round 3: PushMore = true when only failing s3 remains after wrap")
+		}
+
+		// Round 4: unpaginated older archive returning only failing candidate -> (false, io.EOF).
+		feedEpoch, _ := desk.Store.FeedEpoch()
+		origFetch := desk.Fetch
+		desk.Fetch = func(ctx context.Context, p Peer, path string, out any) error {
+			if strings.HasPrefix(path, "/v1/archive/push/state") {
+				raw, _ := json.Marshal(pushStateReply{
+					Epoch: feedEpoch, Cursor: 3, Synced: true, Paged: false, MoreCandidates: true,
+					Candidates: []pushCandidate{{Key: "claude:s3", Rev: 3}},
+				})
+				return json.Unmarshal(raw, out)
+			}
+			return origFetch(ctx, p, path, out)
+		}
+		archPeer := Peer{ID: "a1", Name: "archive", Online: true, Addr: "a1", Protocol: 1, Archive: true}
+		more, err := desk.PushArchive(ctx, archPeer)
+		if more || !errors.Is(err, io.EOF) {
+			t.Fatalf("unpaginated only-failing PushArchive = (more=%v, err=%v), want (false, EOF)", more, err)
+		}
+	})
 }

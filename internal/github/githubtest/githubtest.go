@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/github"
 )
@@ -22,17 +23,20 @@ const UserCode = "WDJB-MJHT"
 type Server struct {
 	srv *httptest.Server
 
-	mu       sync.Mutex
-	accounts map[int64]*account
-	tokens   map[string]int64
-	nextKey  int64
-	script   []string // pending answers of the token endpoint
-	signedIn int64    // account the device flow ends in
-	down     bool
-	limited  bool
-	redirect string
-	requests map[string]int
-	before   map[string][]func()
+	mu          sync.Mutex
+	accounts    map[int64]*account
+	tokens      map[string]int64
+	nextKey     int64
+	script      []string // pending answers of the token endpoint
+	signedIn    int64    // account the device flow ends in
+	down        bool
+	limited     bool
+	limitStatus int
+	limitReset  time.Time
+	retryAfter  string
+	redirect    string
+	requests    map[string]int
+	before      map[string][]func()
 }
 
 type account struct {
@@ -120,6 +124,20 @@ func (s *Server) SetRateLimited(limited bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.limited = limited
+	s.limitStatus = 0
+	s.limitReset = time.Time{}
+	s.retryAfter = ""
+}
+
+// SetRateLimitResponse configures a custom rate-limit status (e.g. 403 or 429)
+// with optional X-RateLimit-Reset and Retry-After headers.
+func (s *Server) SetRateLimitResponse(status int, reset time.Time, retryAfter string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.limited = true
+	s.limitStatus = status
+	s.limitReset = reset
+	s.retryAfter = retryAfter
 }
 
 // SetRedirect makes every API request answer with a redirect to the same
@@ -226,9 +244,21 @@ func (s *Server) api(h http.HandlerFunc) http.HandlerFunc {
 		case s.down:
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 		case s.limited:
-			w.Header().Set("X-RateLimit-Remaining", "0")
-			w.Header().Set("X-RateLimit-Reset", "1791730277")
-			w.WriteHeader(http.StatusForbidden)
+			status := s.limitStatus
+			if status == 0 {
+				status = http.StatusForbidden
+			}
+			if s.retryAfter != "" {
+				w.Header().Set("Retry-After", s.retryAfter)
+			}
+			if !s.limitReset.IsZero() {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(s.limitReset.Unix(), 10))
+			} else if s.retryAfter == "" {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", "1791730277")
+			}
+			w.WriteHeader(status)
 			json.NewEncoder(w).Encode(map[string]string{"message": "API rate limit exceeded"})
 		default:
 			h(w, r)

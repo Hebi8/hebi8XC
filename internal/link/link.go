@@ -40,6 +40,10 @@ func (e *UntrustedError) Error() string {
 // accept our key, which is what a peer does when we are not in its roster.
 var ErrRejected = errors.New("peer is trusted but refused this node")
 
+// ErrWrongPeer reports that an address answered under another trusted node's
+// key than the peer expected.
+var ErrWrongPeer = errors.New("another node")
+
 // MaxMessage bounds the JSON body of a request or reply between nodes.
 const MaxMessage = 64 << 10
 

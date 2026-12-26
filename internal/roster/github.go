@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -27,6 +28,10 @@ func KeyTitle(nodeName, nodeID string) string {
 	return fmt.Sprintf("%s%s (%s)", KeyTitlePrefix, nodeName, nodeID)
 }
 
+// maxRateLimitBackoff caps how long a GitHub rate-limit header can defer
+// roster refreshes so a bogus clock header cannot silence refreshes forever.
+const maxRateLimitBackoff = 2 * time.Hour
+
 // GitHub is a Roster whose source of truth is the public list of SSH
 // signing keys of a GitHub account. The user it is asked about is
 // "github:<account id>"; the id is durable, so the roster follows the
@@ -43,6 +48,8 @@ type GitHub struct {
 	discarded error
 
 	refreshing sync.Mutex // one Refresh at a time
+	retryAt    time.Time  // do not call GitHub before this after a 403/429 rate limit
+	retryErr   error      // cached rate-limit error returned while backing off
 
 	mu    sync.RWMutex
 	cache githubCache
@@ -157,8 +164,27 @@ func (g *GitHub) Refresh(ctx context.Context, user string) error {
 	g.refreshing.Lock()
 	defer g.refreshing.Unlock()
 
+	now := g.now()
+	if !g.retryAt.IsZero() && now.Before(g.retryAt) {
+		return fmt.Errorf("GitHub roster not refreshed, %s: %w", g.age(user), g.retryErr)
+	}
+	g.retryAt = time.Time{}
+	g.retryErr = nil
+
 	cache, err := g.fetch(ctx, user)
 	if err != nil {
+		var se *github.StatusError
+		if errors.As(err, &se) && (se.Status == http.StatusForbidden || se.Status == http.StatusTooManyRequests) {
+			now = g.now()
+			if se.Reset.After(now) {
+				until := se.Reset
+				if capAt := now.Add(maxRateLimitBackoff); until.After(capAt) {
+					until = capAt
+				}
+				g.retryAt = until
+				g.retryErr = err
+			}
+		}
 		return fmt.Errorf("GitHub roster not refreshed, %s: %w", g.age(user), err)
 	}
 	raw, err := json.MarshalIndent(cache, "", "  ")

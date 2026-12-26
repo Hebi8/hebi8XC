@@ -59,8 +59,8 @@ const (
 	// RemoteInterval is the time between refreshes of the remote roster.
 	// Reading it costs two requests out of the 60 per hour that GitHub
 	// allows an IP address without a token, and all nodes behind one
-	// router share that allowance.
-	RemoteInterval = 15 * time.Minute
+	// router share that allowance (2 requests/hour/node at 1 hour).
+	RemoteInterval = time.Hour
 
 	// shutdownTimeout bounds how long Close waits for in-flight HTTP requests
 	// to drain before forcing listeners and connections closed.
@@ -286,14 +286,15 @@ func (n *Node) sessionPeers() []sessions.Peer {
 }
 
 func peerForSessions(p peers.Peer) sessions.Peer {
-	out := sessions.Peer{ID: p.ID, Name: p.Name, Online: p.Online, Protocol: p.Speaks(), Version: p.Version, Archive: p.Archive}
-	var last time.Time
-	for _, a := range p.Addrs {
-		if out.Addr == "" || a.LastOK.After(last) {
-			out.Addr, last = a.Addr, a.LastOK
-		}
+	return sessions.Peer{
+		ID:       p.ID,
+		Name:     p.Name,
+		Online:   p.Online,
+		Addr:     p.ReachableAddr,
+		Protocol: p.Speaks(),
+		Version:  p.Version,
+		Archive:  p.Archive,
 	}
-	return out
 }
 
 // peerByKey resolves an mTLS-authenticated peer public key to its compatible
@@ -322,6 +323,18 @@ func (n *Node) peerByKey(key ed25519.PublicKey) (sessions.Peer, bool) {
 // sessionFetchTimeout bounds one request of the session module to a peer.
 const sessionFetchTimeout = 30 * time.Second
 
+// archivePushMessageTimeout bounds one POST /v1/archive/push/messages upload
+// so large cross-continent pages can finish within the server's 2-minute read
+// deadline.
+const archivePushMessageTimeout = 2*time.Minute + 15*time.Second
+
+func postTimeout(path string) time.Duration {
+	if path == "/v1/archive/push/messages" {
+		return archivePushMessageTimeout
+	}
+	return sessionFetchTimeout
+}
+
 // fetchFromPeer gets a page from a peer over the link. An address can pass
 // from one node to another; the answer only counts if it comes from the
 // key the peer is known by.
@@ -337,13 +350,13 @@ func (n *Node) fetchFromPeer(ctx context.Context, p sessions.Peer, path string, 
 			return nil
 		}
 	}
-	return fmt.Errorf("%s is now another node than %s", p.Addr, p.Name)
+	return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
 }
 
 // postToPeer sends a POST JSON request to a peer over the link and verifies
 // the answering key matches the peer on record.
 func (n *Node) postToPeer(ctx context.Context, p sessions.Peer, path string, in, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, sessionFetchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, postTimeout(path))
 	defer cancel()
 	key, err := n.client.Call(ctx, p.Addr, http.MethodPost, path, in, out)
 	if err != nil {
@@ -354,7 +367,7 @@ func (n *Node) postToPeer(ctx context.Context, p sessions.Peer, path string, in,
 			return nil
 		}
 	}
-	return fmt.Errorf("%s is now another node than %s", p.Addr, p.Name)
+	return fmt.Errorf("%s is now %w than %s", p.Addr, link.ErrWrongPeer, p.Name)
 }
 
 // noteReadable starts a round of the session module when a peer has become

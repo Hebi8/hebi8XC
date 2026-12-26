@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/roster"
 	"github.com/Hebi8/hebi8XC/internal/sshkey"
@@ -365,5 +367,111 @@ func TestCallCancelMidHandshakeNoRace(t *testing.T) {
 		var out ed25519.PublicKey
 		_, _ = c.Call(ctx, addr, "GET", "/whoami", nil, &out)
 		cancel()
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	calls    int
+	deadline time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.calls++
+	d.deadline = t
+	return nil
+}
+
+func TestArchivePushMessagesExtendsReadDeadline(t *testing.T) {
+	a, b, stranger := newSide(t), newSide(t), newSide(t)
+	a.trust(t, b)
+	b.trust(t, a)
+	stranger.trust(t, b)
+
+	aCert, err := selfSigned(a.auth.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strangerCert, err := selfSigned(stranger.auth.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name         string
+		method       string
+		path         string
+		cert         tls.Certificate
+		wantStatus   int
+		wantDeadline bool
+	}{
+		{"trusted push messages", http.MethodPost, "/v1/archive/push/messages", aCert, http.StatusOK, true},
+		{"trusted get push messages", http.MethodGet, "/v1/archive/push/messages", aCert, http.StatusOK, false},
+		{"trusted push sessions", http.MethodPost, "/v1/archive/push/sessions", aCert, http.StatusOK, false},
+		{"trusted hello", http.MethodPost, "/v1/hello", aCert, http.StatusOK, false},
+		{"untrusted push messages", http.MethodPost, "/v1/archive/push/messages", strangerCert, http.StatusForbidden, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			var sawDeadlineInNext bool
+			h := b.auth.requireTrusted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sawDeadlineInNext = rec.calls > 0
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}"))
+			req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{tc.cert.Leaf}}
+			if req.TLS.PeerCertificates[0] == nil {
+				parsed, err := x509.ParseCertificate(tc.cert.Certificate[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.TLS.PeerCertificates[0] = parsed
+			}
+
+			before := time.Now()
+			h.ServeHTTP(rec, req)
+			after := time.Now()
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantDeadline {
+				if rec.calls != 1 || !sawDeadlineInNext {
+					t.Fatalf("SetReadDeadline calls = %d, sawInNext = %v; want 1 before next", rec.calls, sawDeadlineInNext)
+				}
+				minWant := before.Add(archivePushReadTimeout)
+				maxWant := after.Add(archivePushReadTimeout)
+				if rec.deadline.Before(minWant) || rec.deadline.After(maxWant) {
+					t.Fatalf("deadline = %v, want within [%v, %v]", rec.deadline, minWant, maxWant)
+				}
+			} else if rec.calls != 0 {
+				t.Fatalf("SetReadDeadline unexpectedly called %d times", rec.calls)
+			}
+		})
+	}
+
+	// Verify live loopback TLS 1.3 connection supports ResponseController.SetReadDeadline.
+	var ctrlErr atomic.Value
+	addr := b.serve(t, func(mux *http.ServeMux) {
+		mux.HandleFunc("POST /v1/archive/push/messages", func(w http.ResponseWriter, r *http.Request) {
+			if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(archivePushReadTimeout)); err != nil {
+				ctrlErr.Store(err)
+			}
+			var in string
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			json.NewEncoder(w).Encode("ok")
+		})
+	})
+	var out string
+	if err := a.call(t, addr, http.MethodPost, "/v1/archive/push/messages", "payload", &out); err != nil || out != "ok" {
+		t.Fatalf("live push messages call: out=%q err=%v", out, err)
+	}
+	if v := ctrlErr.Load(); v != nil {
+		t.Fatalf("ResponseController.SetReadDeadline failed on live TLS server: %v", v)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -173,6 +174,93 @@ func TestRateLimitIsNamedInTheError(t *testing.T) {
 	}
 	if want := "rate limit reached, resets at "; len(se.Message) <= len(want) || se.Message[:len(want)] != want {
 		t.Errorf("message = %q", se.Message)
+	}
+	if want := time.Unix(1791730277, 0); !se.Reset.Equal(want) {
+		t.Errorf("reset = %v, want %v", se.Reset, want)
+	}
+}
+
+func TestRateLimitResetHeaders(t *testing.T) {
+	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+	resetAt := now.Add(45 * time.Minute)
+	cases := []struct {
+		name      string
+		status    int
+		headers   map[string]string
+		wantReset time.Time
+	}{
+		{
+			name:   "403 primary rate limit",
+			status: http.StatusForbidden,
+			headers: map[string]string{
+				"X-RateLimit-Remaining": "0",
+				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
+			},
+			wantReset: resetAt,
+		},
+		{
+			name:   "429 Retry-After seconds",
+			status: http.StatusTooManyRequests,
+			headers: map[string]string{
+				"Retry-After": "90",
+			},
+			wantReset: now.Add(90 * time.Second),
+		},
+		{
+			name:   "403 secondary Retry-After ignores non-zero primary reset",
+			status: http.StatusForbidden,
+			headers: map[string]string{
+				"X-RateLimit-Remaining": "58",
+				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
+				"Retry-After":           "45",
+			},
+			wantReset: now.Add(45 * time.Second),
+		},
+		{
+			name:   "403 non-rate-limit keeps zero reset",
+			status: http.StatusForbidden,
+			headers: map[string]string{
+				"X-RateLimit-Remaining": "58",
+				"X-RateLimit-Reset":     strconv.FormatInt(resetAt.Unix(), 10),
+			},
+			wantReset: time.Time{},
+		},
+		{
+			name:   "429 with X-RateLimit-Reset only",
+			status: http.StatusTooManyRequests,
+			headers: map[string]string{
+				"X-RateLimit-Reset": strconv.FormatInt(resetAt.Unix(), 10),
+			},
+			wantReset: resetAt,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				for k, v := range tc.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(tc.status)
+				w.Write([]byte(`{"message":"rate limited"}`))
+			}))
+			defer srv.Close()
+
+			c := &github.Client{
+				API:  srv.URL,
+				Web:  srv.URL,
+				HTTP: srv.Client(),
+				Now:  func() time.Time { return now },
+			}
+			_, err := c.SigningKeys(context.Background(), "alice")
+			var se *github.StatusError
+			if !errors.As(err, &se) || se.Status != tc.status {
+				t.Fatalf("err = %v, want StatusError(%d)", err, tc.status)
+			}
+			if !se.Reset.Equal(tc.wantReset) {
+				t.Fatalf("Reset = %v, want %v", se.Reset, tc.wantReset)
+			}
+		})
 	}
 }
 

@@ -2,8 +2,10 @@ package peers
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -198,5 +200,90 @@ func TestArchiveRolePersistsAcrossRestart(t *testing.T) {
 	}
 	if p := only(t, reloaded2); p.Archive {
 		t.Fatalf("archive flag did not clear: %+v", p)
+	}
+}
+
+func TestReachableAddrRequiresRuntimeOutboundVerification(t *testing.T) {
+	table, c, path := newTable(t)
+	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	if p := only(t, table); !p.Online || p.ReachableAddr != "192.168.1.20:4892" || !p.Addrs[0].Reachable {
+		t.Fatalf("after outbound probe = %+v, want ReachableAddr=192.168.1.20:4892", p)
+	}
+	if err := table.Save(true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "Reachable") {
+		t.Fatalf("runtime reachability leaked into peers.json: %s", raw)
+	}
+
+	// Reloading from peers.json keeps historical Addrs for discovery, but an
+	// inbound-only hello (DarkWake) must not expose a stale address even if
+	// LastOK is within offlineAfter.
+	reloaded, err := Load(path, c.now, offlineAfter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.Observe(n100("", "inbound"))
+	p := only(t, reloaded)
+	if !p.Online || len(p.Addrs) != 1 || p.ReachableAddr != "" || p.Addrs[0].Reachable {
+		t.Fatalf("after reload + inbound-only hello = %+v, want Online=true ReachableAddr=\"\"", p)
+	}
+	if addrs := reloaded.Addrs(); !slices.Equal(addrs, []string{"192.168.1.20:4892"}) {
+		t.Fatalf("remembered addrs = %v, want historical addr kept", addrs)
+	}
+
+	// Outbound verification marks the address reachable; a later inbound hello
+	// (bidirectional handshake, LastSeen > LastOK) keeps it reachable.
+	reloaded.Observe(n100("192.168.1.20:4892", "mdns"))
+	c.advance(5 * time.Second)
+	reloaded.Observe(n100("", "inbound"))
+	if p := only(t, reloaded); p.ReachableAddr != "192.168.1.20:4892" {
+		t.Fatalf("after bidirectional hello = %+v, want ReachableAddr kept", p)
+	}
+
+	// A fresher outbound address wins, and exact offlineAfter boundary stays inclusive.
+	c.advance(5 * time.Second)
+	reloaded.Observe(n100("100.64.0.2:4892", "tailscale"))
+	if p := only(t, reloaded); p.ReachableAddr != "100.64.0.2:4892" {
+		t.Fatalf("fresher addr did not win: %+v", p)
+	}
+	c.advance(offlineAfter)
+	reloaded.Observe(n100("", "inbound")) // keep peer Online via inbound only
+	if p := only(t, reloaded); !p.Online || p.ReachableAddr != "100.64.0.2:4892" {
+		t.Fatalf("at exact offlineAfter boundary = %+v, want inclusive ReachableAddr", p)
+	}
+	c.advance(time.Second)
+	reloaded.Observe(n100("", "inbound"))
+	if p := only(t, reloaded); !p.Online || p.ReachableAddr != "" {
+		t.Fatalf("past offlineAfter without outbound probe = %+v, want Online=true ReachableAddr=\"\"", p)
+	}
+
+	// Sweep clears Reachable on offline transition; inbound-only return stays unreachable.
+	reloaded.Observe(n100("100.64.0.2:4892", "tailscale"))
+	c.advance(offlineAfter + time.Second)
+	if gone := reloaded.Sweep(); len(gone) != 1 || gone[0].ReachableAddr != "" {
+		t.Fatalf("Sweep = %+v, want 1 offline peer with empty ReachableAddr", gone)
+	}
+	reloaded.Observe(n100("", "inbound"))
+	if p := only(t, reloaded); !p.Online || p.ReachableAddr != "" {
+		t.Fatalf("after offline Sweep + inbound hello = %+v, want ReachableAddr=\"\"", p)
+	}
+
+	// Key rotation clears Reachable on previously verified addresses.
+	reloaded.Observe(n100("100.64.0.2:4892", "tailscale"))
+	rotated := n100("", "inbound")
+	rotated.Key = "ssh-ed25519 BBBB"
+	reloaded.Observe(rotated)
+	if p := only(t, reloaded); p.ReachableAddr != "" {
+		t.Fatalf("after key change via inbound hello = %+v, want ReachableAddr=\"\"", p)
+	}
+	rotated.Addr = "100.64.0.2:4892"
+	reloaded.Observe(rotated)
+	if p := only(t, reloaded); p.ReachableAddr != "100.64.0.2:4892" {
+		t.Fatalf("after outbound probe with rotated key = %+v, want ReachableAddr set", p)
 	}
 }

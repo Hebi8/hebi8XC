@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,11 +19,12 @@ import (
 )
 
 const (
-	pushDraftTTL              = 10 * time.Minute
-	pushYieldWindow           = 2 * Interval
-	maxPushResets             = 8
-	degradedProbeBaseCooldown = Interval
-	degradedProbeMaxCooldown  = 16 * Interval
+	pushDraftTTL               = 10 * time.Minute
+	pushYieldWindow            = 2 * Interval
+	maxPushResets              = 8
+	maxConsecutivePushFailures = 2
+	degradedProbeBaseCooldown  = Interval
+	degradedProbeMaxCooldown   = 16 * Interval
 )
 
 // Variables so deterministic tests can exercise batching, draft cap, and pacing bounds.
@@ -1111,6 +1114,34 @@ func isPushUnsupported(err error) bool {
 	return (errors.As(err, &st) && st.Status == http.StatusNotFound) || errors.Is(err, ErrNotFound)
 }
 
+func isPushAuthError(err error) bool {
+	if errors.Is(err, link.ErrRejected) || errors.Is(err, link.ErrWrongPeer) {
+		return true
+	}
+	var untrusted *link.UntrustedError
+	if errors.As(err, &untrusted) {
+		return true
+	}
+	var st *link.StatusError
+	return errors.As(err, &st) && (st.Status == http.StatusUnauthorized || st.Status == http.StatusForbidden)
+}
+
+func isPushTransientError(err error) bool {
+	if err == nil || isPushAuthError(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var st *link.StatusError
+	if errors.As(err, &st) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, net.ErrClosed) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
 // PushArchive incrementally pushes this node's local feed and unmirrored or
 // updated session transcripts to an online compatible archive peer. It returns
 // more=true when additional sessions remain for a quick continuation round.
@@ -1228,6 +1259,9 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 
 	pushed := 0
 	attempted := 0
+	consecutiveNetFailures := 0
+	overrunProbes := 0
+	var lastTransportErr error
 	start := s.now()
 	maxBatches := maxPushBatchesPerRound
 	if maxBatches < 1 {
@@ -1236,13 +1270,22 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 	for batch := 0; ; batch++ {
 		if len(state.Candidates) == 0 {
 			s.clearPushCursor(p.ID)
+			if pushed == 0 && lastTransportErr != nil {
+				return false, lastTransportErr
+			}
 			return false, nil
 		}
 		for i, cand := range state.Candidates {
 			if ctx.Err() != nil {
 				return false, ctx.Err()
 			}
-			if pushed >= maxPushPerRound || (attempted > 0 && pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget) {
+			budgetReached := attempted > 0 && pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget
+			// A single per-session upload timeout exceeds pushRoundBudget (20s).
+			// Allow one bounded probe past the budget after an isolated transport
+			// error so this round either pushes a healthy sibling or confirms
+			// peer unreachability via consecutive failures instead of stalling.
+			allowOverrun := budgetReached && consecutiveNetFailures > 0 && consecutiveNetFailures < maxConsecutivePushFailures && overrunProbes == 0
+			if pushed >= maxPushPerRound || (budgetReached && !allowOverrun) {
 				if state.Paged {
 					nextCur := cur
 					if i > 0 {
@@ -1256,11 +1299,20 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 					}
 				}
 				s.clearPushCursor(p.ID)
+				if pushed == 0 && lastTransportErr != nil {
+					return false, lastTransportErr
+				}
 				return pushed > 0, nil
+			}
+			if allowOverrun {
+				overrunProbes++
 			}
 			attempted++
 			alreadyFresh, err := s.pushOneSession(ctx, p, cand)
 			if err != nil {
+				if ctx.Err() != nil {
+					return false, ctx.Err()
+				}
 				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrFeedChanged) {
 					continue
 				}
@@ -1271,10 +1323,15 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 						s.clearPushCursor(p.ID)
 						return false, nil
 					case http.StatusConflict:
+						consecutiveNetFailures = 0
 						continue
 					case http.StatusBadRequest, http.StatusRequestEntityTooLarge:
+						consecutiveNetFailures = 0
 						s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
 						continue
+					default:
+						s.clearPushCursor(p.ID)
+						return false, err
 					}
 				}
 				var localErr *pushLocalError
@@ -1282,8 +1339,20 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 					s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
 					continue
 				}
+				if isPushTransientError(err) {
+					consecutiveNetFailures++
+					lastTransportErr = err
+					if consecutiveNetFailures >= maxConsecutivePushFailures {
+						s.clearPushCursor(p.ID)
+						return false, err
+					}
+					s.say(slog.LevelWarn, "push "+p.ID+" "+cand.Key, fmt.Sprintf("push %s to %s failed: %v", cand.Key, p.Name, err))
+					continue
+				}
+				s.clearPushCursor(p.ID)
 				return false, err
 			}
+			consecutiveNetFailures = 0
 			s.say(slog.LevelInfo, "push "+p.ID+" "+cand.Key, "")
 			if !alreadyFresh {
 				pushed++
@@ -1292,15 +1361,23 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 
 		if !state.MoreCandidates {
 			s.clearPushCursor(p.ID)
+			if pushed == 0 && lastTransportErr != nil {
+				return false, lastTransportErr
+			}
 			return false, nil
 		}
 		if !state.Paged || state.Next == nil || (cur != nil && !cursorAfter(*state.Next, *cur)) {
 			s.clearPushCursor(p.ID)
+			if pushed == 0 && lastTransportErr != nil {
+				return false, lastTransportErr
+			}
 			return pushed > 0, nil
 		}
 		nextCur := *state.Next
 		cur = &nextCur
-		if pushed >= maxPushPerRound || batch+1 >= maxBatches || (pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget) {
+		batchBudgetReached := pushRoundBudget > 0 && s.now().Sub(start) >= pushRoundBudget
+		allowBatchOverrun := batchBudgetReached && consecutiveNetFailures > 0 && consecutiveNetFailures < maxConsecutivePushFailures && overrunProbes == 0
+		if pushed >= maxPushPerRound || batch+1 >= maxBatches || (batchBudgetReached && !allowBatchOverrun) {
 			s.setPushCursor(p.ID, nextCur)
 			return true, nil
 		}
@@ -1309,6 +1386,7 @@ func (s *Service) PushArchive(ctx context.Context, p Peer) (bool, error) {
 				s.clearPushCursor(p.ID)
 				return false, nil
 			}
+			s.clearPushCursor(p.ID)
 			return false, err
 		}
 	}

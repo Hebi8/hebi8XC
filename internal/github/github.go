@@ -32,6 +32,14 @@ type Client struct {
 	API  string
 	Web  string
 	HTTP *http.Client
+	Now  func() time.Time // optional clock for Retry-After; defaults to time.Now
+}
+
+func (c *Client) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
 }
 
 func New() *Client {
@@ -75,6 +83,7 @@ type SigningKey struct {
 type StatusError struct {
 	Status  int
 	Message string
+	Reset   time.Time
 }
 
 func (e *StatusError) Error() string {
@@ -162,7 +171,7 @@ func (c *Client) api(ctx context.Context, method, path, token string, in, out an
 		return err
 	}
 	if resp.StatusCode/100 != 2 {
-		return statusError(resp, raw)
+		return statusError(resp, raw, c.now())
 	}
 	if out == nil {
 		return nil
@@ -170,7 +179,7 @@ func (c *Client) api(ctx context.Context, method, path, token string, in, out an
 	return json.Unmarshal(raw, out)
 }
 
-func statusError(resp *http.Response, body []byte) error {
+func statusError(resp *http.Response, body []byte, now time.Time) error {
 	var msg struct {
 		Message string `json:"message"`
 	}
@@ -179,14 +188,40 @@ func statusError(resp *http.Response, body []byte) error {
 	if e.Message == "" {
 		e.Message = http.StatusText(resp.StatusCode)
 	}
+	rem := strings.TrimSpace(resp.Header.Get("X-RateLimit-Remaining"))
+	isRateStatus := resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests
+	if rem == "0" || (isRateStatus && rem == "") || resp.StatusCode == http.StatusTooManyRequests {
+		if reset, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("X-RateLimit-Reset")), 10, 64); err == nil && reset > 0 {
+			e.Reset = time.Unix(reset, 0)
+		}
+	}
+	if isRateStatus || rem == "0" {
+		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), now); retryAfter.After(e.Reset) {
+			e.Reset = retryAfter
+		}
+	}
 	// Requests without a token share 60 per hour per IP address.
-	if resp.Header.Get("X-RateLimit-Remaining") == "0" {
+	if rem == "0" {
 		e.Message = "rate limit reached"
-		if reset, err := strconv.ParseInt(resp.Header.Get("X-RateLimit-Reset"), 10, 64); err == nil {
-			e.Message += ", resets at " + time.Unix(reset, 0).Format(time.TimeOnly)
+		if !e.Reset.IsZero() {
+			e.Message += ", resets at " + e.Reset.Format(time.TimeOnly)
 		}
 	}
 	return e
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+		return now.Add(time.Duration(secs) * time.Second)
+	}
+	if at, err := http.ParseTime(raw); err == nil {
+		return at
+	}
+	return time.Time{}
 }
 
 // noRedirects returns the HTTP client for requests that carry a token or

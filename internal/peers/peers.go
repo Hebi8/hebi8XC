@@ -27,19 +27,21 @@ const (
 
 // Addr is one address a peer answered on and the sources that suggested it.
 type Addr struct {
-	Addr    string    `json:"addr"`
-	Sources []string  `json:"sources"`
-	LastOK  time.Time `json:"last_ok"`
+	Addr      string    `json:"addr"`
+	Sources   []string  `json:"sources"`
+	LastOK    time.Time `json:"last_ok"`
+	Reachable bool      `json:"-"` // runtime state: verified outbound in this process
 }
 
 type Peer struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Key      string    `json:"key"`     // "ssh-ed25519 ..."
-	Sources  []string  `json:"sources"` // every source that ever led to this peer
-	Addrs    []Addr    `json:"addrs"`
-	LastSeen time.Time `json:"last_seen"`
-	Online   bool      `json:"online,omitempty"` // runtime state, never stored
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Key           string    `json:"key"`     // "ssh-ed25519 ..."
+	Sources       []string  `json:"sources"` // every source that ever led to this peer
+	Addrs         []Addr    `json:"addrs"`
+	LastSeen      time.Time `json:"last_seen"`
+	Online        bool      `json:"online,omitempty"` // runtime state, never stored
+	ReachableAddr string    `json:"-"`                // runtime state: freshest outbound-verified addr within offlineAfter
 
 	// Protocol and Version are what the peer said in its last hello. Both
 	// are empty for a peer that runs a build from before nodes said them.
@@ -104,6 +106,7 @@ func Load(path string, now func() time.Time, offlineAfter time.Duration) (*Table
 		return nil, errors.New(path + ": " + err.Error())
 	}
 	for _, p := range stored {
+		p.Online = false
 		t.peers[p.ID] = p
 	}
 	return t, nil
@@ -122,6 +125,9 @@ func (t *Table) Observe(c Contact) (cameOnline bool) {
 		p = &Peer{ID: c.ID}
 		t.peers[c.ID] = p
 		t.changed = true
+	}
+	if p.Key != c.Key || !p.Online {
+		clearReachable(p)
 	}
 	if p.Name != c.Name || p.Key != c.Key || p.Protocol != c.Protocol || p.Version != c.Version || p.Archive != c.Archive {
 		p.Name, p.Key, p.Protocol, p.Version, p.Archive = c.Name, c.Key, c.Protocol, c.Version, c.Archive
@@ -155,6 +161,7 @@ func (t *Table) observeAddr(p *Peer, c Contact, now time.Time) {
 		t.changed = true
 	}
 	a.LastOK = now
+	a.Reachable = true
 	if len(p.Addrs) > maxAddrs {
 		slices.SortStableFunc(p.Addrs, func(x, y Addr) int { return y.LastOK.Compare(x.LastOK) })
 		p.Addrs = p.Addrs[:maxAddrs]
@@ -171,6 +178,7 @@ func (t *Table) Sweep() []Peer {
 	for _, p := range t.peers {
 		if p.Online && now.Sub(p.LastSeen) > t.offlineAfter {
 			p.Online = false
+			clearReachable(p)
 			t.changed = true
 			gone = append(gone, clone(p))
 		}
@@ -182,14 +190,32 @@ func (t *Table) Sweep() []Peer {
 func (t *Table) List() []Peer {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := t.now()
 	out := make([]Peer, 0, len(t.peers))
 	for _, p := range t.peers {
-		out = append(out, clone(p))
+		c := clone(p)
+		var last time.Time
+		for i := range c.Addrs {
+			if !p.Online || !c.Addrs[i].Reachable || now.Sub(c.Addrs[i].LastOK) > t.offlineAfter {
+				c.Addrs[i].Reachable = false
+				continue
+			}
+			if c.ReachableAddr == "" || c.Addrs[i].LastOK.After(last) {
+				c.ReachableAddr, last = c.Addrs[i].Addr, c.Addrs[i].LastOK
+			}
+		}
+		out = append(out, c)
 	}
 	slices.SortFunc(out, func(a, b Peer) int {
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.ID, b.ID))
 	})
 	return out
+}
+
+func clearReachable(p *Peer) {
+	for i := range p.Addrs {
+		p.Addrs[i].Reachable = false
+	}
 }
 
 // Addrs returns every address a known peer has answered on.

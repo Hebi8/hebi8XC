@@ -44,10 +44,15 @@ func NewServer(a *Auth, h http.Handler) (*http.Server, error) {
 	}, nil
 }
 
+// archivePushReadTimeout extends the server read deadline for large
+// cross-continent POST /v1/archive/push/messages uploads after roster
+// authentication succeeds.
+const archivePushReadTimeout = 2 * time.Minute
+
 // requireTrusted re-checks the roster on every request, so removing a key
 // also cuts off connections that were opened while it was still trusted. It
 // also caps the request body at MaxMessage (or MaxPushMessage for archive push
-// endpoints).
+// endpoints) and extends the read deadline for POST /v1/archive/push/messages.
 func (a *Auth) requireTrusted(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key, err := peerKey(*r.TLS)
@@ -58,6 +63,9 @@ func (a *Auth) requireTrusted(next http.Handler) http.Handler {
 		limit := int64(MaxMessage)
 		if strings.HasPrefix(r.URL.Path, "/v1/archive/push/") {
 			limit = MaxPushMessage
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/archive/push/messages" {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(archivePushReadTimeout))
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next.ServeHTTP(w, r.WithContext(WithPeerKey(r.Context(), key)))

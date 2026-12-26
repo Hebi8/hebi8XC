@@ -2,13 +2,16 @@ package roster
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Hebi8/hebi8XC/internal/github"
 	"github.com/Hebi8/hebi8XC/internal/github/githubtest"
 	"github.com/Hebi8/hebi8XC/internal/sshkey"
 )
@@ -45,7 +48,9 @@ func newGitHub(t *testing.T) *githubFixture {
 // reopen loads the roster from its cache file, as a restart does.
 func (f *githubFixture) reopen() {
 	f.t.Helper()
-	g, err := OpenGitHub(f.path, f.fake.Client(), "alice", func() time.Time { return f.now })
+	client := f.fake.Client()
+	client.Now = func() time.Time { return f.now }
+	g, err := OpenGitHub(f.path, client, "alice", func() time.Time { return f.now })
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -132,6 +137,10 @@ func TestGitHubRosterKeepsTheCacheWhenRefreshFails(t *testing.T) {
 			t.Errorf("%s: the cached key is no longer trusted", name)
 		}
 		breakIt(false)
+		if name == "rate limited" {
+			// Advance past the rate-limit backoff window before checking recovery.
+			f.now = f.now.Add(maxRateLimitBackoff)
+		}
 		f.refresh()
 	}
 
@@ -413,4 +422,82 @@ func TestGitHubRosterRejectsATruncatedList(t *testing.T) {
 	if !Trusts(f, alice, node) || len(f.Entries(alice)) != 1 {
 		t.Error("the failed refresh changed the roster")
 	}
+}
+
+func TestGitHubRosterRateLimitBackoff(t *testing.T) {
+	f := newGitHub(t)
+	first := newKey(t)
+	f.fake.AddKey(aliceID, KeyTitle("laptop", "a"), sshkey.Marshal(first))
+	f.refresh()
+
+	// 403 with X-RateLimit-Reset 40 minutes ahead backs off without outbound HTTP calls.
+	resetAt := f.now.Add(40 * time.Minute)
+	f.fake.SetRateLimitResponse(http.StatusForbidden, resetAt, "")
+	err := f.Refresh(context.Background(), alice)
+	var se *github.StatusError
+	if !errors.As(err, &se) || se.Status != http.StatusForbidden {
+		t.Fatalf("first rate-limited Refresh = %v, want 403 StatusError", err)
+	}
+	listsAfterHit, lookupsAfterHit := f.requests()
+
+	// Calling Refresh before resetAt returns the cached rate-limit error with 0 outbound calls.
+	f.now = f.now.Add(10 * time.Minute)
+	err = f.Refresh(context.Background(), alice)
+	if !errors.As(err, &se) || se.Status != http.StatusForbidden || !strings.Contains(err.Error(), "10m0s ago") {
+		t.Fatalf("backed-off Refresh at +10m = %v", err)
+	}
+	f.now = resetAt.Add(-time.Second)
+	if err := f.Refresh(context.Background(), alice); err == nil {
+		t.Fatal("Refresh succeeded before resetAt")
+	}
+	if lists, lookups := f.requests(); lists != listsAfterHit || lookups != lookupsAfterHit {
+		t.Fatalf("requests during backoff grew from (%d,%d) to (%d,%d)", listsAfterHit, lookupsAfterHit, lists, lookups)
+	}
+	if !Trusts(f, alice, first) {
+		t.Fatal("cached key lost during rate-limit backoff")
+	}
+
+	// At exact resetAt, Refresh resumes and picks up a newly added key.
+	second := newKey(t)
+	f.fake.AddKey(aliceID, KeyTitle("desktop", "b"), sshkey.Marshal(second))
+	f.fake.SetRateLimited(false)
+	f.now = resetAt
+	f.refresh()
+	if !Trusts(f, alice, first) || !Trusts(f, alice, second) {
+		t.Fatal("keys not updated after rate-limit reset")
+	}
+
+	// 429 with Retry-After backs off for the specified seconds using injected clock.
+	f.fake.SetRateLimitResponse(http.StatusTooManyRequests, time.Time{}, "120")
+	if err := f.Refresh(context.Background(), alice); !errors.As(err, &se) || se.Status != http.StatusTooManyRequests {
+		t.Fatalf("429 Refresh = %v, want 429 StatusError", err)
+	}
+	listsAfter429, _ := f.requests()
+	f.now = f.now.Add(119 * time.Second)
+	if err := f.Refresh(context.Background(), alice); err == nil {
+		t.Fatal("Refresh succeeded before Retry-After elapsed")
+	}
+	if lists, _ := f.requests(); lists != listsAfter429 {
+		t.Fatalf("outbound request made during Retry-After backoff: %d -> %d", listsAfter429, lists)
+	}
+	f.fake.SetRateLimited(false)
+	f.now = f.now.Add(time.Second)
+	f.refresh()
+
+	// A bogus far-future reset header is capped at maxRateLimitBackoff (2h).
+	f.fake.SetRateLimitResponse(http.StatusForbidden, f.now.Add(48*time.Hour), "")
+	if err := f.Refresh(context.Background(), alice); err == nil {
+		t.Fatal("expected 403 error on far-future reset")
+	}
+	listsAfterFar, _ := f.requests()
+	f.now = f.now.Add(maxRateLimitBackoff - time.Second)
+	if err := f.Refresh(context.Background(), alice); err == nil {
+		t.Fatal("Refresh succeeded before capped backoff elapsed")
+	}
+	if lists, _ := f.requests(); lists != listsAfterFar {
+		t.Fatalf("outbound request made before cap elapsed: %d -> %d", listsAfterFar, lists)
+	}
+	f.fake.SetRateLimited(false)
+	f.now = f.now.Add(time.Second)
+	f.refresh()
 }
