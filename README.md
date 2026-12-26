@@ -60,7 +60,7 @@ desktop  0123456789abcdef  online  2026-10-11 22:20:06  inbound,mdns,tailscale  
 
 Nodes on the same LAN find each other over mDNS, nodes in the same Tailscale network through `tailscale status`. Where neither works, name the other node: `h8c up --peer host[:port]`. One side knowing the other is enough.
 
-A running node reads the account's node keys from GitHub at start and every 15 minutes. So a machine that logs in later is accepted by the ones already running within 15 minutes, or at once after `h8c roster refresh` on them.
+A running node reads the account's node keys from GitHub at start and every hour (backing off until GitHub's reset time if rate-limited). So a machine that logs in later is accepted by the ones already running within an hour, or at once after `h8c roster refresh` on them.
 
 ```sh
 h8c roster           # the trusted keys and where each comes from
@@ -94,14 +94,22 @@ laptop: 1 session, offline, as of 2026-10-12 23:40:11
 
 Sessions of a machine that is off are still listed, as they were when it was last seen. A session you have read before can still be read then; one you have not cannot. `--json` on both commands prints the same data for programs. Other filters: `--agent`, `--project`, `--limit`.
 
-`h8c` reads the index of [Wake](https://github.com/iAmCorey/Wake) for most agents, and reads Antigravity ACP conversations directly:
+`h8c` reads the index of [Wake](https://github.com/iAmCorey/Wake) for most agents, reads Antigravity CLI and ACP conversations directly, and accepts local `webchat` snapshots on the control socket:
 
-- Get Wake from its [releases](https://github.com/iAmCorey/Wake/releases) (tested with v0.9.2; [where `wake-cli` is in each platform's file](docs/running-as-a-service.md)) and put `wake-cli` on your PATH, or pass `h8c up --wake-cli /path/to/wake-cli`.
+- Get Wake from its [releases](https://github.com/iAmCorey/Wake/releases) (tested with v0.9.2 and v0.10.2; [where `wake-cli` is in each platform's file](docs/running-as-a-service.md)) and put `wake-cli` on your PATH, or pass `h8c up --wake-cli /path/to/wake-cli`.
 - That is all. `h8c up` builds the index on its first start if there is none, which took about 40 seconds for 4500 sessions, and refreshes it every two minutes. While the Wake app is open, the app keeps the index current and `h8c` only reads it.
 - The index is the one Wake uses itself, at Wake's default place. `--wake-db` points `h8c` at another.
-- Antigravity ACP sessions are also read directly from `~/.gemini/antigravity-acp/conversations` (override with `--acp-dir`), without Wake. They appear as `antigravity-acp`; if Wake has the same native session ID, the ACP copy wins. Only user and assistant text is included.
+- Antigravity CLI sessions are read directly from `~/.gemini/antigravity-cli/conversations` (override with `--cli-dir`), joining sibling `../brain/<id>/.system_generated/logs/transcript_full.jsonl` (falling back to `transcript.jsonl`) for tool calls, results, errors, thinking, usage and explicit file paths without Wake. Existing Wake-indexed `antigravity:*` sessions stay frozen on Wake so earlier message IDs remain stable; new CLI sessions appear natively as `antigravity:<id>`.
+- Legacy Antigravity ACP sessions are also read directly from `~/.gemini/antigravity-acp/conversations` (override with `--acp-dir`) as `antigravity-acp`, including calls, thinking, usage and explicit file arguments from their adjacent transcript when present. If Wake has the same native session ID, the ACP copy wins.
+- Local `webchat` snapshot ingestion (`POST /v1/sessions/webchat` on `control.sock`, enabled by default via `--webchat`) stores `webchat:*` sessions compressed in `sessions.db` with full-text search, file extraction and bounded artifacts alongside other agents.
 
 A machine without Wake still lists and reads the sessions of the others. The index is read-only to `h8c`, and it never leaves the machine as a whole: other nodes get the list of sessions, and the text of a session when someone reads it.
+
+### Archive nodes, forget and MCP
+
+- **Archive nodes (`h8c up --archive`).** An archive node eagerly mirrors online peers' sessions (at 64 KiB call fidelity), accepts outbound push-to-archive over mTLS from machines behind one-way firewalls, keeps copies as `gone` across 30-day agent cleanups, and relays offline reads and searches to light nodes. Multiple archive nodes converge idempotently and back each other up.
+- **Forgetting a session (`h8c forget [NODE/]KEY`).** Purges a session locally and forwards the purge to its origin and known archive peers over mTLS, retrying unreachable peers automatically in later rounds. `forget` is available on the private control socket only, never on the web page or over MCP.
+- **MCP server (`h8c mcp`).** Runs a read-only Model Context Protocol server over stdio backed by the local control socket, exposing `sessions`, `search` and `show` for AI agents.
 
 ## Web
 
@@ -196,4 +204,8 @@ h8c search --file store.go --op any --failed --json
 h8c show desk/codex:example --around 41 --rev 7 --before 8 --after 2 --json
 ```
 
-Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable ACP session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
+Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

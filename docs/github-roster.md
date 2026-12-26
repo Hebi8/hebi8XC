@@ -106,7 +106,7 @@ Sources: [About SSH](https://docs.github.com/en/authentication/connecting-to-git
 ## What follows for h8c
 
 - Reading the roster needs no token, so none is kept. The token of `h8c login` is used once, to register the key, and then dropped; it expires after 8 hours. `h8c` never asks for the `offline_access` scope and never stores a refresh token.
-- A refresh costs two unauthenticated requests. Nodes refresh every 15 minutes, which is 8 requests per node and hour out of the 60 that one IP address has.
+- A refresh costs two unauthenticated requests. Nodes refresh every hour, which is 2 requests per node and hour out of the 60 that one IP address has, and back off until GitHub's rate-limit reset time on 403/429 responses.
 - The account is identified by its id. Every refresh looks the login up again, after listing the keys, and drops the list if the login is no longer the one it was read under.
 - Only signing keys titled `hebi8xc: ...` are node keys, so the keys used to sign commits do not become nodes.
 - Anyone who can add a signing key to the account joins the network. The GitHub account, and anything allowed to write its signing keys, is part of the trust base.
