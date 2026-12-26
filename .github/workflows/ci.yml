@@ -33,6 +33,7 @@ jobs:
           set -euo pipefail
           test -z "$(gofmt -l .)"
           go vet ./...
+          sh ./scripts/check-test-health.sh
           pids=()
           (CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...) & pids+=($!)
           (CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...) & pids+=($!)

@@ -9,13 +9,14 @@ Module `github.com/Hebi8/hebi8XC`, default branch `master`.
 Go may not be on PATH: `export PATH=$HOME/.local/go/bin:$PATH`.
 
 ```sh
-go build -o h8c ./cmd/h8c     # build
-go test -race -count=1 ./...  # deterministic race test gate (enforced on PRs and master)
-go vet ./...                  # vet
-gofmt -l .                    # must print nothing; fix with gofmt -w .
+go build -o h8c ./cmd/h8c          # build
+go test -race -count=1 ./...       # deterministic race test gate (enforced on PRs and master)
+go vet ./...                       # vet
+sh ./scripts/check-test-health.sh  # test health gate (size ceilings, naming, determinism)
+gofmt -l .                         # must print nothing; fix with gofmt -w .
 GOOS=darwin go build ./... && GOOS=windows go build ./...   # must keep building
-go run ./scripts/websmoke     # the page in headless Chrome; run it after any change in internal/web/static
-go run ./scripts/demo         # three made-up machines to look at the page with; prints the link, Ctrl-C cleans up
+go run ./scripts/websmoke          # the page in headless Chrome; run it after any change in internal/web/static
+go run ./scripts/demo              # three made-up machines to look at the page with; prints the link, Ctrl-C cleans up
 ```
 
 Both scripts build `h8c` from the working tree and run it in temporary directories on loopback ports of their own, with indexes made by `waketest`; they touch no installed node. `websmoke` needs Chrome (`-chrome PATH` if it is not on PATH) and is not part of `go test`; with `-shots DIR` it also writes pictures of the page, narrow and wide, English and Chinese, to look at after a change of the layout (a directory under `/tmp`, never in the repository). The demo holds about a hundred sessions of several agents and projects with English and Chinese titles, one of many pages, one with code blocks and long lines, calls with files and thinking on two machines, two projects with very long names, an offline machine whose index has text only, and of that machine one session that was read before and others that cannot be read. It prints words to search for, found on all three machines, in more places than one answer holds, and in one call deep in a long session; `-port N` moves it from 24892–24895.
@@ -34,3 +35,11 @@ Both scripts build `h8c` from the working tree and run it in temporary directori
 - Do not install `h8c` as a system service or touch other services on the machine when testing. Use temporary data directories and foreground processes, and clean up.
 - The page's script is not covered by `go test`: after a change in `internal/web/static`, `go run ./scripts/websmoke` has to pass. A new behavior of the page gets a check there.
 - Commits follow Conventional Commits.
+
+## Testing Architecture
+
+- **Shared harnesses**: keep package-local test builders, fake peers/transports, and fixtures in `harness_test.go` instead of duplicating setup across test files.
+- **L0/L1 pyramid**: prefer fast, in-process unit and package-boundary tests (L0/L1) over full-daemon L3 tests; reserve multi-node or CLI subprocess tests for genuine cross-boundary integration contracts.
+- **Architecture-aligned layout and ceilings**: mirror production files by domain, avoid fragment/history filenames (`*_final_test.go`, `*_edge_cases_test.go`, `schema[0-9]*_test.go`, `*issue[0-9]*_test.go`, `*bug[0-9]*_test.go`) and ticket-numbered test names, and keep every test file `<= 850` lines and every test function `<= 220` lines (enforced by `sh ./scripts/check-test-health.sh`).
+- **Deterministic isolation**: inject clocks (or use `testing/synctest`) and `t.TempDir()` instead of `time.Sleep`, raw `net.Listen("unix", ...)`, or global process mutation (`Setenv`, `Chdir`, `slog.SetDefault`; never mix global mutation with `t.Parallel()`).
+- **Behavioral contracts over cement**: assert observable protocol, storage, CLI, and MCP contracts rather than internal constant values, struct layout, or prose/log wording.

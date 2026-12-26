@@ -900,7 +900,8 @@ func run() int {
 		clicks++
 		k.await(`!document.getElementById('earlier').disabled`)
 	}
-	k.check("more than one click is needed, and each asks once", clicks > 1 && js[int](k, `__t.log.length`)-from == clicks, clicks)
+	k.check("more than one click is needed, and each asks once",
+		clicks > 1 && js[int](k, `__t.log.slice(`+fmt.Sprint(from)+`).filter(u => new URL(u).pathname === '/api/v1/sessions/messages').length`) == clicks, clicks)
 	k.check("the earlier messages come above, every one once, to the first", len(heavyAll) == 30 && 19+len(cutShort.Seqs) <= 30 &&
 		reflect.DeepEqual(js[[]string](k, `__t.seqs()`), heavyAll[:19+len(cutShort.Seqs)]), js[[]string](k, `__t.seqs()`))
 	k.check("at the first message \"earlier messages\" is not shown, and a click on it asks nothing",

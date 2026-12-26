@@ -31,31 +31,11 @@ func TestArchiveNodeEndToEndOfflineRelayAndForget(t *testing.T) {
 	laptop.restart()
 
 	// Pure archive node with no Wake database on disk (ErrNoIndex).
-	arch := &testNode{t: t, dir: t.TempDir(), clock: c, name: "archive", logs: make(chan string, 128)}
-	archStore, err := sessions.OpenStore(filepath.Join(arch.dir, SessionsFile), c.now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { archStore.Close() })
-	arch.boot("127.0.0.1:0")
-	// Attach pure-archive service with missing Wake db path and restart cleanly.
-	missingWake := wake.Open(filepath.Join(arch.dir, "missing-wake.db"))
-	t.Cleanup(missingWake.Close)
-	arch.sessions = &sessions.Service{
-		Self:    sessions.Peer{ID: arch.id.ID, Name: "archive", Archive: true},
-		Archive: true,
-		Store:   archStore,
-		Source:  &sessions.Combined{Wake: missingWake},
-		Now:     c.now,
-		Log:     arch.logger(),
-	}
-	arch.restart()
+	arch := startPureArchiveNode(t, c, "archive")
 
 	// Trust pairwise: desk <-> archive, laptop <-> archive (laptop never trusts/contacts desk directly!).
-	desk.trust(arch)
-	arch.trust(desk)
-	laptop.trust(arch)
-	arch.trust(laptop)
+	desk.trustBoth(arch)
+	laptop.trustBoth(arch)
 
 	desk.wake.Put(waketest.Session{Key: "claude:work", Agent: "claude", Title: "Offline work", Project: "core",
 		Path: "/home/alice/src/core", UpdatedAt: 1791803600000},
