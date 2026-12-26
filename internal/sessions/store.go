@@ -283,7 +283,7 @@ func (s *Store) SetLocal(ctx context.Context, self string, current []Session) (c
 // non-nil, only missing sessions for which covers(key) is true are marked
 // deleted, preserving persisted rows belonging to temporarily unavailable
 // sub-sources while still enforcing antigravity-acp:<id> deduplication over
-// antigravity:<id>.
+// legacy Wake antigravity:<id> rows.
 func (s *Store) SetLocalScoped(ctx context.Context, self string, current []Session, covers func(string) bool) (changed int, err error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -293,17 +293,18 @@ func (s *Store) SetLocalScoped(ctx context.Context, self string, current []Sessi
 
 	type row struct {
 		print   string
+		reader  string
 		deleted bool
 	}
 	known := make(map[string]row)
-	rows, err := tx.QueryContext(ctx, `SELECT key, print, deleted FROM sessions WHERE node = ?`, self)
+	rows, err := tx.QueryContext(ctx, `SELECT key, print, reader, deleted FROM sessions WHERE node = ?`, self)
 	if err != nil {
 		return 0, err
 	}
 	for rows.Next() {
 		var key string
 		var r row
-		if err := rows.Scan(&key, &r.print, &r.deleted); err != nil {
+		if err := rows.Scan(&key, &r.print, &r.reader, &r.deleted); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -398,7 +399,7 @@ func (s *Store) SetLocalScoped(ctx context.Context, self string, current []Sessi
 		}
 		if covers != nil && !covers(key) {
 			id, ok := strings.CutPrefix(key, "antigravity:")
-			if !ok || !activeACP[id] {
+			if !ok || !activeACP[id] || old.reader == "acp" {
 				continue
 			}
 		}

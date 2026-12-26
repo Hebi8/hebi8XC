@@ -608,3 +608,29 @@ func TestOpenCLISkipIDAndDefaultPath(t *testing.T) {
 		t.Fatalf("DefaultCLIPath() = %q, %v", p, err)
 	}
 }
+
+func TestFileStampPreservesLegacyACPIndices(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := acptest.New(t, dir, "acp-compat")
+	d.CWD("/home/alice/project")
+	d.Transcript(map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "hi"})
+	before, err := fileStamp(d.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Legacy indices: 0=.db, 1=-wal, 2=transcript.jsonl, 3=.meta (no 4: without transcript_full.jsonl).
+	if !strings.Contains(before, ";2:") || !strings.Contains(before, ";3:") || strings.Contains(before, ";4:") {
+		t.Fatalf("stamp without transcript_full.jsonl = %q, want indices 0..3 only", before)
+	}
+	d.TranscriptFull(map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "hi"})
+	after, err := fileStamp(d.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(after, before) || !strings.Contains(after, ";4:") {
+		t.Fatalf("stamp with transcript_full.jsonl = %q, want prefix %q + index 4", after, before)
+	}
+}

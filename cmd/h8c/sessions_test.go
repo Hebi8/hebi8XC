@@ -578,6 +578,119 @@ func TestUpCombinesCLIAndLegacyWakeSplit(t *testing.T) {
 	}
 }
 
+func TestCLIColdStartUnreadableOrOfflinePreservedWithSameIDACP(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []string{"unreadable_db", "offline_dir"} {
+		t.Run(mode, func(t *testing.T) {
+			dataDir := t.TempDir()
+			ident := &identity.Identity{ID: "desk", Name: "desk"}
+
+			// Seed a pre-upgrade legacy Wake row so legacy_wake_antigravity captures it.
+			preStore, err := sessions.OpenStore(filepath.Join(dataDir, node.SessionsFile), time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := preStore.SetLocal(ctx, ident.ID, []sessions.Session{
+				{Key: "antigravity:legacy-same", Agent: "antigravity", Title: "Legacy Wake", Messages: 1, UpdatedAt: 1000},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := preStore.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			wake := waketest.New(t, t.TempDir())
+			wake.Put(waketest.Session{Key: "antigravity:legacy-same", Agent: "antigravity", Title: "Legacy Wake"}, waketest.Message{Role: "user", Text: "wake text"})
+
+			cliDir := filepath.Join(t.TempDir(), "conversations")
+			if err := os.MkdirAll(cliDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cliDB := acptest.New(t, cliDir, "same")
+			cliDB.Put(0, "user", "cli native text", "", "", 2000)
+
+			acpDir := filepath.Join(t.TempDir(), "acp-conversations")
+			if err := os.MkdirAll(acpDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			// Initial run: publish CLI antigravity:same (reader="acp") and legacy Wake row.
+			svc1, close1, err := openSessions(dataDir, upOptions{
+				wakeDB: wake.Path,
+				acpDir: acpDir,
+				cliDir: cliDir,
+			}, ident, slogTo(new(bytes.Buffer)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc1.SyncLocal(ctx)
+			if s, _, ok, err := svc1.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || !ok || s.Reader != "acp" {
+				close1()
+				t.Fatalf("initial CLI session = %+v ok=%v err=%v", s, ok, err)
+			}
+			close1()
+
+			// Same-ID ACP sessions appear while Wake is offline and CLI is either unreadable or offline.
+			acpSame := acptest.New(t, acpDir, "same")
+			acpSame.Put(0, "user", "acp same text", "", "", 3000)
+			acpLegacy := acptest.New(t, acpDir, "legacy-same")
+			acpLegacy.Put(0, "user", "acp legacy text", "", "", 3000)
+
+			restartCLIDir := cliDir
+			if mode == "unreadable_db" {
+				cliDB.Exec("UPDATE steps SET step_payload = X'ff' WHERE idx = 0")
+			} else {
+				restartCLIDir = filepath.Join(t.TempDir(), "missing-cli")
+			}
+
+			svc2, close2, err := openSessions(dataDir, upOptions{
+				wakeDB: filepath.Join(t.TempDir(), "missing-wake.db"),
+				acpDir: acpDir,
+				cliDir: restartCLIDir,
+			}, ident, slogTo(new(bytes.Buffer)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc2.SyncLocal(ctx)
+
+			if _, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity-acp:same"); err != nil || !ok {
+				close2()
+				t.Fatalf("antigravity-acp:same missing: ok=%v err=%v", ok, err)
+			}
+			if s, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || !ok || s.Reader != "acp" {
+				close2()
+				t.Fatalf("uncovered CLI row antigravity:same was force-deleted on %s: s=%+v ok=%v err=%v", mode, s, ok, err)
+			}
+			if _, _, ok, err := svc2.Store.Lookup(ctx, ident.ID, "antigravity:legacy-same"); err != nil || ok {
+				close2()
+				t.Fatalf("uncovered legacy Wake row antigravity:legacy-same should be superseded by ACP: ok=%v err=%v", ok, err)
+			}
+			close2()
+
+			// Once CLI recovers and both are readable, ACP wins and antigravity:same deduplicates cleanly.
+			if mode == "unreadable_db" {
+				cliDB.Put(0, "user", "cli native text", "", "", 2000)
+			}
+			svc3, close3, err := openSessions(dataDir, upOptions{
+				wakeDB: wake.Path,
+				acpDir: acpDir,
+				cliDir: cliDir,
+			}, ident, slogTo(new(bytes.Buffer)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer close3()
+			svc3.SyncLocal(ctx)
+			if _, _, ok, err := svc3.Store.Lookup(ctx, ident.ID, "antigravity-acp:same"); err != nil || !ok {
+				t.Fatalf("antigravity-acp:same missing after recovery: ok=%v err=%v", ok, err)
+			}
+			if _, _, ok, err := svc3.Store.Lookup(ctx, ident.ID, "antigravity:same"); err != nil || ok {
+				t.Fatalf("antigravity:same should deduplicate when both CLI and ACP are readable: ok=%v err=%v", ok, err)
+			}
+		})
+	}
+}
+
 func TestShowStructuredJSON(t *testing.T) {
 	desk, laptop, d := twoMachines(t)
 	d.Structure("claude:a1", 2, sessions.Message{Thinking: "consider the edge", Calls: []sessions.Call{

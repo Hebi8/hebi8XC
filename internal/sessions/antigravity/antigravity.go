@@ -232,9 +232,10 @@ func (x *Index) CoversKey(key string) bool {
 
 func fileStamp(path string) (string, error) {
 	var stamp string
-	// Include WAL changes and both transcript candidates: the main db's stat
-	// alone misses active sessions and transcript_full.jsonl creation/removal.
-	for i, file := range []string{path, path + "-wal", transcriptFullPath(path), transcriptPath(path), strings.TrimSuffix(path, ".db") + ".meta"} {
+	// Include WAL changes and both transcript candidates. Keep transcriptFullPath
+	// last (index 4) so existing ACP sessions without transcript_full.jsonl keep
+	// identical stamps and avoid spurious revision bumps on upgrade.
+	for i, file := range []string{path, path + "-wal", transcriptPath(path), strings.TrimSuffix(path, ".db") + ".meta", transcriptFullPath(path)} {
 		st, err := os.Stat(file)
 		if i > 0 && errors.Is(err, os.ErrNotExist) {
 			continue
