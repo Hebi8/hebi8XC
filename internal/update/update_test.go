@@ -1390,11 +1390,14 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		if _, err := u.Run(context.Background(), Options{NoRestart: true}); err != nil {
 			t.Fatal(err)
 		}
-		if len(*cmds) != 4 {
-			t.Fatalf("expected 4 codesign calls (-dvvv exec, -d -r-, -dvvv staged, --force), got %v", *cmds)
+		if len(*cmds) != 5 {
+			t.Fatalf("expected 5 codesign calls (-dvvv exec, -d -r-, -dvvv staged, --force, --verify --strict), got %v", *cmds)
 		}
 		if (*cmds)[3].args[4] != DefaultCodeSignIdentifier {
 			t.Errorf("identifier = %q, want %q", (*cmds)[3].args[4], DefaultCodeSignIdentifier)
+		}
+		if !reflect.DeepEqual((*cmds)[4].args[:2], []string{"--verify", "--strict"}) {
+			t.Errorf("verify args = %v, want [--verify --strict <staged>]", (*cmds)[4].args)
 		}
 	})
 
@@ -1636,6 +1639,7 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 		dir := t.TempDir()
 		execPath := writeFakeBinary(t, dir, "h8c", "macho-old")
 		u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+		var sawOldBeforeVerify bool
 		u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
 			*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
 			if name == "codesign" && args[0] == "-dvvv" {
@@ -1644,18 +1648,29 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 			if name == "codesign" && args[0] == "--force" {
 				return "", "", nil
 			}
+			if name == "codesign" && len(args) == 3 && args[0] == "--verify" && args[1] == "--strict" {
+				cur, _ := os.ReadFile(execPath)
+				sawOldBeforeVerify = string(cur) == "macho-old"
+				return "", "", nil
+			}
 			return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
 		}
 		res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: "alice custom cert"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.CodeSigned || res.CodeSignIdentity != "alice custom cert" || len(*cmds) != 2 {
+		if !sawOldBeforeVerify {
+			t.Error("expected execPath to remain untouched until after strict codesign --verify succeeded")
+		}
+		if !res.CodeSigned || res.CodeSignIdentity != "alice custom cert" || len(*cmds) != 3 {
 			t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
 		}
 		wantPrefix := []string{"--force", "--sign", "alice custom cert", "--identifier", "com.alice.custom.h8c"}
 		if !reflect.DeepEqual((*cmds)[1].args[:5], wantPrefix) {
 			t.Errorf("args = %v, want prefix %v", (*cmds)[1].args, wantPrefix)
+		}
+		if !reflect.DeepEqual((*cmds)[2].args[:2], []string{"--verify", "--strict"}) {
+			t.Errorf("verify args = %v, want [--verify --strict <staged>]", (*cmds)[2].args)
 		}
 	})
 
@@ -1683,12 +1698,66 @@ func TestDarwinCodeSignPreservationOverrideAndAbort(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !res.CodeSigned || res.CodeSignIdentity != "alice local signing" || len(*cmds) != 2 {
+				if !res.CodeSigned || res.CodeSignIdentity != "alice local signing" || len(*cmds) != 3 {
 					t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
 				}
 				wantPrefix := []string{"--force", "--sign", "alice local signing", "--identifier", DefaultCodeSignIdentifier}
 				if !reflect.DeepEqual((*cmds)[1].args[:5], wantPrefix) {
 					t.Errorf("args = %v, want prefix %v", (*cmds)[1].args, wantPrefix)
+				}
+				if !reflect.DeepEqual((*cmds)[2].args[:2], []string{"--verify", "--strict"}) {
+					t.Errorf("verify args = %v, want [--verify --strict <staged>]", (*cmds)[2].args)
+				}
+			})
+		}
+	})
+
+	t.Run("strict post-sign verification failure aborts swap when existingReq is absent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			override string
+		}{
+			{"explicit --codesign override", "alice custom cert"},
+			{"fallback re-sign without designated requirement", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				execPath := writeFakeBinary(t, dir, "h8c", "macho-original-intact")
+				u, cmds := newTestUpdater(t, srv, "darwin", "arm64", "v0.1.0", "", execPath)
+				u.RunCmd = func(_ context.Context, name string, args ...string) (string, string, error) {
+					*cmds = append(*cmds, recordedCmd{name: name, args: append([]string(nil), args...)})
+					if name != "codesign" || len(args) == 0 {
+						return "", "", fmt.Errorf("unexpected command: %s %v", name, args)
+					}
+					switch args[0] {
+					case "-dvvv":
+						return "", "Identifier=io.github.hebi8.h8c\nAuthority=alice local signing\n", nil
+					case "-d":
+						return "", "", nil
+					case "--force":
+						return "", "", nil
+					case "--verify":
+						if len(args) == 3 && args[1] == "--strict" {
+							return "", "invalid signature (code or signature have been modified)\n", errors.New("exit status 1")
+						}
+						return "", "", fmt.Errorf("unexpected verify args: %v", args)
+					default:
+						return "", "", fmt.Errorf("unexpected codesign args: %v", args)
+					}
+				}
+
+				res, err := u.Run(context.Background(), Options{NoRestart: true, CodeSignIdentity: tc.override})
+				if err == nil || !strings.Contains(err.Error(), "verifying re-signed binary") {
+					t.Fatalf("err = %v, want strict post-sign verification error (cmds=%v)", err, *cmds)
+				}
+				if res.Updated {
+					t.Fatalf("expected Updated=false on strict verification failure, got %+v", res)
+				}
+				if got, _ := os.ReadFile(execPath); string(got) != "macho-original-intact" {
+					t.Errorf("original binary was clobbered after strict verification failure: %q", string(got))
+				}
+				if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "h8c" {
+					t.Errorf("staged temp file leaked after strict verification failure: %v", entries)
 				}
 			})
 		}

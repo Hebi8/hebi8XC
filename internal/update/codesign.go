@@ -200,6 +200,10 @@ func (u *Updater) signStagedIfNeeded(ctx context.Context, execPath, stagedPath, 
 		if _, verifyStderr, verifyErr := u.runCmd(ctx, "codesign", "--verify", "-R="+existingReq, stagedPath); verifyErr != nil {
 			return false, "", formatCmdError("verifying re-signed binary against existing designated requirement", verifyStderr, verifyErr)
 		}
+	} else {
+		if _, verifyStderr, verifyErr := u.runCmd(ctx, "codesign", "--verify", "--strict", stagedPath); verifyErr != nil {
+			return false, "", formatCmdError("verifying re-signed binary", verifyStderr, verifyErr)
+		}
 	}
 	return true, signIdentity, nil
 }
