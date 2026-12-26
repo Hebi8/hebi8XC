@@ -318,12 +318,9 @@ func TestArchiveAntiDegradationPreservesStructureAndRecovers(t *testing.T) {
 	for _, mode := range []string{"push", "mirror"} {
 		t.Run(mode, func(t *testing.T) {
 			net := newNetwork(t)
-			origin := net.machine("o1", "origin")
-			arch := net.machine("a1", "archive-a")
+			origin, arch := net.machine("o1", "origin"), net.archive("a1", "archive-a")
 			if mode == "push" {
 				setOneWayArchive(net, arch)
-			} else {
-				arch.Archive, arch.Self.Archive = true, true
 			}
 			syncRound := func() {
 				if mode == "push" {
@@ -333,31 +330,29 @@ func TestArchiveAntiDegradationPreservesStructureAndRecovers(t *testing.T) {
 					arch.Round(ctx)
 				}
 			}
+			assertNoRetry := func(label string) {
+				t.Helper()
+				net.resetRequests()
+				syncRound()
+				for _, req := range net.snapshotRequests() {
+					if req == "POST /v1/archive/push/messages" || strings.HasPrefix(req, "/v1/sessions/messages") {
+						t.Fatalf("%s retried on idle round: %v", label, net.snapshotRequests())
+					}
+				}
+			}
 
-			// Initial structured session (Format=1, Level=2) with user + assistant (calls, files, thinking, usage, model).
-			origin.src.put("codex:deg", "Degrade Test", 1000, "ask question", "answer with tool")
+			// Initial structured session (Format=1, Level=2).
+			origin.src.putStructured("codex:deg", "Degrade Test", 1000, "ask question", "answer with tool")
 			sd := origin.src.sessions["codex:deg"]
-			sd.Structure = 2
 			sd.Files = []string{"/home/alice/app/main.go"}
 			origin.src.sessions["codex:deg"] = sd
-			origin.src.messages["codex:deg"][0].Role = "user"
-			origin.src.messages["codex:deg"][0].Time = 1001
-			origin.src.messages["codex:deg"][0].Kind = "text"
-			origin.src.messages["codex:deg"][0].Structure = 2
+			origin.src.messages["codex:deg"][0].Role, origin.src.messages["codex:deg"][0].Time = "user", 1001
 			m2 := &origin.src.messages["codex:deg"][1]
-			m2.Role = "assistant"
-			m2.Time = 1002
-			m2.Kind = "text"
-			m2.Structure = 2
-			m2.Thinking = "careful reasoning"
-			m2.Model = "model-a"
+			m2.Time, m2.Thinking, m2.Model = 1002, "careful reasoning", "model-a"
 			m2.Usage = &Usage{Input: 100, Output: 50, CacheRead: 10, CacheWrite: 5}
 			m2.Calls = []Call{{
-				Call:   "call-1",
-				Tool:   "edit",
-				Input:  "patch main.go",
-				Output: "ok_archived_call_output",
-				Files:  []File{{Path: "/home/alice/app/main.go", Op: "change"}},
+				Call: "call-1", Tool: "edit", Input: "patch main.go", Output: "ok_archived_call_output",
+				Files: []File{{Path: "/home/alice/app/main.go", Op: "change"}},
 			}}
 			syncRound()
 
@@ -366,23 +361,17 @@ func TestArchiveAntiDegradationPreservesStructureAndRecovers(t *testing.T) {
 				t.Fatalf("initial structured copy = %+v ok=%v err=%v", cp1, ok, err)
 			}
 
-			// --- Phase 1: Wake side table degrades to plain text (Format=0, Level=0) AND appends msg #3 ---
+			// Phase 1: Wake degrades to plain text (Format=0, Level=0) and appends msg #3.
 			sd = origin.src.sessions["codex:deg"]
-			sd.Structure = 0
-			sd.Files = nil
+			sd.Structure, sd.Files = 0, nil
 			origin.src.sessions["codex:deg"] = sd
-			origin.src.messages["codex:deg"][0].Kind = ""
-			origin.src.messages["codex:deg"][0].Structure = 0
-			origin.src.messages["codex:deg"][1] = Message{
-				ID: 2, Seq: 2, Role: "assistant", Time: 1002, Text: "answer with tool (updated text)",
-			}
+			origin.src.messages["codex:deg"][0].Kind, origin.src.messages["codex:deg"][0].Structure = "", 0
+			origin.src.messages["codex:deg"][1] = Message{ID: 2, Seq: 2, Role: "assistant", Time: 1002, Text: "answer with tool (updated text)"}
 			origin.src.add("codex:deg", "tail plain message 3")
-			origin.src.messages["codex:deg"][2].Role = "assistant"
-			origin.src.messages["codex:deg"][2].Time = 1003
+			origin.src.messages["codex:deg"][2].Role, origin.src.messages["codex:deg"][2].Time = "assistant", 1003
 			syncRound()
 
-			cp2, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
-			if cp2.Rev <= cp1.Rev || cp2.MsgCount != 3 || cp2.Format != 0 || cp2.StructureLevel == nil || *cp2.StructureLevel != 0 {
+			if cp2, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg"); cp2.Rev <= cp1.Rev || cp2.MsgCount != 3 || cp2.Format != 0 || cp2.StructureLevel == nil || *cp2.StructureLevel != 0 {
 				t.Fatalf("degraded merge meta = %+v, want rev>%d count=3 format=0 level=0", cp2, cp1.Rev)
 			}
 			pg2, err := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10)
@@ -400,40 +389,26 @@ func TestArchiveAntiDegradationPreservesStructureAndRecovers(t *testing.T) {
 			if pg2.Messages[2].Text != "tail plain message 3" || pg2.Messages[2].Kind != "" {
 				t.Fatalf("tail msg #3 = %+v", pg2.Messages[2])
 			}
-			// Search on archive MUST still find msg #2's preserved call output & file!
-			sr, err := arch.ArchiveSearch(ctx, "o1", SearchQuery{File: "main.go", Limit: 10}, false)
-			if err != nil || len(sr.Hits) != 1 || sr.Hits[0].ID != 2 {
+			if sr, err := arch.ArchiveSearch(ctx, "o1", SearchQuery{File: "main.go", Limit: 10}, false); err != nil || len(sr.Hits) != 1 || sr.Hits[0].ID != 2 {
 				t.Fatalf("file search after degradation = %+v, %v", sr, err)
 			}
+			assertNoRetry("idle degraded round")
 
-			// Idle round while still degraded at same rev: ZERO retry loop!
-			net.requests = nil
-			syncRound()
-			for _, req := range net.requests {
-				if req == "POST /v1/archive/push/messages" || strings.HasPrefix(req, "/v1/sessions/messages") {
-					t.Fatalf("idle degraded round retried same rev: %v", net.requests)
-				}
-			}
-
-			// --- Phase 2: Second consecutive degraded turn (appends msg #4 while still Format=0) ---
+			// Phase 2: Second consecutive degraded turn appends msg #4.
 			origin.src.add("codex:deg", "tail plain message 4")
-			origin.src.messages["codex:deg"][3].Role = "assistant"
-			origin.src.messages["codex:deg"][3].Time = 1004
+			origin.src.messages["codex:deg"][3].Role, origin.src.messages["codex:deg"][3].Time = "assistant", 1004
 			syncRound()
-
-			pg3, err := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10)
-			if err != nil || len(pg3.Messages) != 4 || len(pg3.Messages[1].Calls) != 1 || pg3.Messages[1].Thinking != "careful reasoning" {
-				t.Fatalf("second consecutive degraded turn lost preserved structure on msg #2: %+v, %v", pg3, err)
+			if pg3, err := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10); err != nil || len(pg3.Messages) != 4 || len(pg3.Messages[1].Calls) != 1 || pg3.Messages[1].Thinking != "careful reasoning" {
+				t.Fatalf("second consecutive degraded turn lost preserved structure: %+v, %v", pg3, err)
 			}
 
-			// --- Phase 3: Wake side table RECOVERS (Format=1, Level=2) -> #3 and #4 upgrade cleanly! ---
+			// Phase 3: Wake recovers (Format=1, Level=2) -> #3 and #4 upgrade cleanly.
 			sd = origin.src.sessions["codex:deg"]
 			sd.Structure = 2
 			sd.Stamp += ":recovered"
 			origin.src.sessions["codex:deg"] = sd
 			for i := range origin.src.messages["codex:deg"] {
-				origin.src.messages["codex:deg"][i].Kind = "text"
-				origin.src.messages["codex:deg"][i].Structure = 2
+				origin.src.messages["codex:deg"][i].Kind, origin.src.messages["codex:deg"][i].Structure = "text", 2
 			}
 			origin.src.messages["codex:deg"][1] = got2
 			origin.src.messages["codex:deg"][1].Structure = 2
@@ -445,91 +420,57 @@ func TestArchiveAntiDegradationPreservesStructureAndRecovers(t *testing.T) {
 
 			cpRec, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
 			if cpRec.Format != 1 || cpRec.StructureLevel == nil || *cpRec.StructureLevel != 2 || cpRec.MsgCount != 4 {
-				t.Fatalf("recovered copy meta = %+v, want format=1 level=2 count=4", cpRec)
+				t.Fatalf("recovered copy meta = %+v", cpRec)
 			}
-			pgRec, _ := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10)
-			if len(pgRec.Messages[2].Calls) != 1 || pgRec.Messages[2].Calls[0].Output != "recovered_tail_output" {
+			if pgRec, _ := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10); len(pgRec.Messages[2].Calls) != 1 || pgRec.Messages[2].Calls[0].Output != "recovered_tail_output" {
 				t.Fatalf("recovered tail msg #3 missing calls: %+v", pgRec.Messages[2])
 			}
 
-			// --- Phase 4: Degraded incompatible renumbering (same ID, conflicting Role/Time) -> REJECTED + probed! ---
-			sd = origin.src.sessions["codex:deg"]
-			sd.Structure = 0
-			sd.Stamp += ":renumbered"
-			origin.src.sessions["codex:deg"] = sd
-			origin.src.messages["codex:deg"] = []Message{
-				{ID: 1, Seq: 1, Role: "assistant", Time: 9999, Text: "renumbered conflict"},
-				{ID: 2, Seq: 2, Role: "user", Time: 9999, Text: "renumbered conflict 2"},
-			}
-			syncRound()
-
-			cpRen, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
-			if cpRen.gen != cpRec.gen || cpRen.Rev != cpRec.Rev || cpRen.Format != 1 || cpRen.MsgCount != 4 {
-				t.Fatalf("renumbered degraded copy overwrote structured copy: before=%+v after=%+v", cpRec, cpRen)
-			}
-			// Idle round at the same rejected rev: ZERO retries!
-			net.requests = nil
-			syncRound()
-			for _, req := range net.requests {
-				if req == "POST /v1/archive/push/messages" || strings.HasPrefix(req, "/v1/sessions/messages") {
-					t.Fatalf("rejected renumbered degraded rev retried on idle round: %v", net.requests)
+			// Phases 4-6: Incompatible renumbering, disjoint IDs, and empty degraded sets are rejected.
+			rejectDegraded := func(label, stampSuffix string, msgCount int64, msgs []Message, checkIdle bool) {
+				t.Helper()
+				s := origin.src.sessions["codex:deg"]
+				s.Structure, s.Messages = 0, msgCount
+				s.Stamp += stampSuffix
+				origin.src.sessions["codex:deg"] = s
+				origin.src.messages["codex:deg"] = msgs
+				syncRound()
+				if cp, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg"); cp.gen != cpRec.gen || cp.Rev != cpRec.Rev || cp.Format != 1 || cp.MsgCount != 4 {
+					t.Fatalf("%s overwrote structured copy: before=%+v after=%+v", label, cpRec, cp)
+				}
+				if checkIdle {
+					assertNoRetry(label)
 				}
 			}
-
-			// --- Phase 5: Degraded disjoint IDs (Wake re-inserted rowids while side table stale) -> REJECTED! ---
-			sd = origin.src.sessions["codex:deg"]
-			sd.Stamp += ":disjoint"
-			origin.src.sessions["codex:deg"] = sd
-			origin.src.messages["codex:deg"] = []Message{
+			rejectDegraded("renumbered", ":renumbered", 2, []Message{
+				{ID: 1, Seq: 1, Role: "assistant", Time: 9999, Text: "renumbered conflict"},
+				{ID: 2, Seq: 2, Role: "user", Time: 9999, Text: "renumbered conflict 2"},
+			}, true)
+			rejectDegraded("disjoint-ID", ":disjoint", 2, []Message{
 				{ID: 101, Seq: 1, Role: "user", Time: 1001, Text: "ask question"},
 				{ID: 102, Seq: 2, Role: "assistant", Time: 1002, Text: "answer without calls"},
-			}
-			syncRound()
-			cpDis, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
-			if cpDis.gen != cpRec.gen || cpDis.Format != 1 {
-				t.Fatalf("disjoint-ID degraded copy overwrote structured copy: %+v", cpDis)
-			}
+			}, false)
+			rejectDegraded("empty-degraded", ":emptydeg", 0, nil, false)
 
-			// --- Phase 6: Degraded empty message set over non-empty structured copy -> REJECTED! ---
+			// Phase 7: Format-2 -> Format-1 rollback preserves Usage & Files.
 			sd = origin.src.sessions["codex:deg"]
-			sd.Messages = 0
-			sd.Stamp += ":emptydeg"
-			origin.src.sessions["codex:deg"] = sd
-			origin.src.messages["codex:deg"] = nil
-			syncRound()
-			cpEmp, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
-			if cpEmp.gen != cpRec.gen || cpEmp.MsgCount != 4 {
-				t.Fatalf("empty degraded copy overwrote structured copy: %+v", cpEmp)
-			}
-
-			// --- Phase 7: Format-2 -> Format-1 rollback (loses Usage & Files) preserves Usage & Files! ---
-			sd = origin.src.sessions["codex:deg"]
-			sd.Structure = 1
-			sd.Messages = 4
+			sd.Structure, sd.Messages = 1, 4
 			sd.Stamp += ":fmt1"
 			origin.src.sessions["codex:deg"] = sd
 			origin.src.messages["codex:deg"] = []Message{
 				{ID: 1, Seq: 1, Role: "user", Time: 1001, Text: "ask question", Kind: "text", Structure: 1},
-				{
-					ID: 2, Seq: 2, Role: "assistant", Time: 1002, Text: "answer with tool (updated text)",
-					Kind: "text", Thinking: "careful reasoning", Model: "model-a", Structure: 1,
-					Calls: []Call{{Call: "call-1", Tool: "edit", Input: "patch main.go", Output: "ok_archived_call_output"}}, // no Files, no Usage
-				},
-				{
-					ID: 3, Seq: 3, Role: "assistant", Time: 1003, Text: "tail plain message 3",
-					Kind: "text", Structure: 1,
-					Calls: []Call{{Call: "call-3", Tool: "read", Input: "read go.mod", Output: "recovered_tail_output"}}, // no Files
-				},
+				{ID: 2, Seq: 2, Role: "assistant", Time: 1002, Text: "answer with tool (updated text)", Kind: "text", Thinking: "careful reasoning", Model: "model-a", Structure: 1,
+					Calls: []Call{{Call: "call-1", Tool: "edit", Input: "patch main.go", Output: "ok_archived_call_output"}}},
+				{ID: 3, Seq: 3, Role: "assistant", Time: 1003, Text: "tail plain message 3", Kind: "text", Structure: 1,
+					Calls: []Call{{Call: "call-3", Tool: "read", Input: "read go.mod", Output: "recovered_tail_output"}}},
 				{ID: 4, Seq: 4, Role: "assistant", Time: 1004, Text: "tail plain message 4", Kind: "text", Structure: 1},
 			}
 			syncRound()
 
-			cpF1, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg")
-			if cpF1.Format != 1 || cpF1.StructureLevel == nil || *cpF1.StructureLevel != 2 {
-				t.Fatalf("format-2 -> format-1 rollback meta = %+v, want preserved level=2", cpF1)
+			if cpF1, _, _ := arch.Store.Cached(ctx, "o1", "codex:deg"); cpF1.Format != 1 || cpF1.StructureLevel == nil || *cpF1.StructureLevel != 2 {
+				t.Fatalf("format-2 -> format-1 rollback meta = %+v", cpF1)
 			}
-			pgF1, _ := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10)
-			if pgF1.Messages[1].Usage == nil || pgF1.Messages[1].Usage.Input != 100 ||
+			if pgF1, _ := arch.ArchiveMessages(ctx, "o1", "codex:deg", 0, 10); pgF1.Messages[1].Usage == nil || pgF1.Messages[1].Usage.Input != 100 ||
 				len(pgF1.Messages[1].Calls[0].Files) != 1 || len(pgF1.Messages[2].Calls[0].Files) != 1 {
 				t.Fatalf("format-2 -> format-1 rollback lost Usage or Files: %+v", pgF1.Messages)
 			}
