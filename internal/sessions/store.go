@@ -184,6 +184,9 @@ func OpenStore(path string, now func() time.Time) (*Store, error) {
 	if _, err := s.db.Exec(webchatSchema); err != nil {
 		return closeOnErr(err)
 	}
+	if err := s.migrateWebchatToChunks(context.Background()); err != nil {
+		return closeOnErr(fmt.Errorf("%s: %w", path, err))
+	}
 	if _, err := s.Epoch(); err != nil {
 		return closeOnErr(fmt.Errorf("%s: %w", path, err))
 	}

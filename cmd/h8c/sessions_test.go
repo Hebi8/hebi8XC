@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -711,5 +713,94 @@ func TestShowStructuredJSON(t *testing.T) {
 		if !strings.Contains(plain, "[text]") || !strings.Contains(plain, "shell [error]") || !strings.Contains(plain, "claude:child") {
 			t.Fatal("CLI calls missing")
 		}
+	}
+}
+
+func TestShowWebchatArtifacts(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	peerDir := t.TempDir()
+	h8c(t, dir, "name", "desk")
+	h8c(t, peerDir, "name", "laptop")
+	_, deskKey := nodeKey(t, dir)
+	_, peerKey := nodeKey(t, peerDir)
+	h8c(t, dir, "trust", "add", peerKey)
+	h8c(t, peerDir, "trust", "add", deskKey)
+
+	var deskLog, peerLog bytes.Buffer
+	n := startUpOpts(t, dir, &deskLog, upOptions{webchat: true})
+	peerNode := startUpOpts(t, peerDir, &peerLog, upOptions{static: []string{listenAddr(t, &deskLog)}})
+
+	payload := map[string]any{
+		"key":   "webchat:gemini:cli-art",
+		"title": "Artifact Display",
+		"messages": []map[string]any{
+			{
+				"turn_key": "t1",
+				"role":     "assistant",
+				"text":     "Attached artifacts",
+				"artifacts": []map[string]any{
+					{"id": "a1", "kind": "markdown", "title": "Chart Spec", "content": "line 1\nline 2"},
+					{"id": "a2", "kind": "code", "content": strings.Repeat("x", 70<<10)},
+					{"id": "a3", "kind": "doc", "title": "Doc 3", "content": strings.Repeat("y", 60<<10)},
+					{"id": "a4", "kind": "doc", "title": "Doc 4", "content": strings.Repeat("z", 60<<10)},
+					{"id": "a5", "kind": "doc", "title": "Doc 5", "content": strings.Repeat("w", 60<<10)},
+					{"id": "a6", "kind": "doc", "title": "Doc 6", "content": strings.Repeat("v", 60<<10)},
+				},
+			},
+		},
+	}
+	rawBody, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://unix/v1/sessions/webchat", bytes.NewReader(rawBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", filepath.Join(dir, node.ControlSocket))
+	}}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("webchat ingest status = %d", resp.StatusCode)
+	}
+
+	// Local show renders full artifacts cleanly.
+	plain := h8c(t, dir, "show", "desk/webchat:gemini:cli-art")
+	for _, want := range []string{
+		"  [artifact markdown: Chart Spec]\n",
+		"    line 1\n    line 2\n",
+		"  [artifact code]\n",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("local h8c show missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Peer copy exercises single-tier clamping (truncated + dropped notes in h8c show).
+	peerNode.Round(ctx)
+	n.Round(ctx)
+	peerNode.Sessions().Round(ctx)
+
+	peerPlain := h8c(t, peerDir, "show", "desk/webchat:gemini:cli-art")
+	for _, want := range []string{
+		"  [artifact markdown: Chart Spec]\n",
+		"    (truncated)\n",
+		"  [+1 artifact dropped]\n",
+	} {
+		if !strings.Contains(peerPlain, want) {
+			t.Errorf("peer h8c show missing %q:\n%s", want, peerPlain)
+		}
+	}
+	var reading sessions.Reading
+	peerJSON := h8c(t, peerDir, "show", "--json", "desk/webchat:gemini:cli-art")
+	if err := json.Unmarshal([]byte(peerJSON), &reading); err != nil {
+		t.Fatal(err)
+	}
+	if len(reading.Messages) != 1 || reading.Messages[0].ArtifactsDropped != 1 || !reading.Messages[0].Artifacts[1].Truncated {
+		t.Fatalf("peer show --json missing clamped artifact metadata: %+v", reading.Messages)
 	}
 }

@@ -392,6 +392,32 @@ func showSession(dir string, args []string, out io.Writer) error {
 		if m.CallsDropped > 0 {
 			fmt.Fprintf(out, "  (%d calls omitted)\n", m.CallsDropped)
 		}
+		for _, a := range m.Artifacts {
+			kind := a.Kind
+			if kind == "" {
+				kind = "artifact"
+			}
+			if a.Title != "" {
+				fmt.Fprintf(out, "  [artifact %s: %s]\n", kind, a.Title)
+			} else {
+				fmt.Fprintf(out, "  [artifact %s]\n", kind)
+			}
+			if a.Content != "" {
+				for _, line := range strings.Split(strings.TrimSuffix(a.Content, "\n"), "\n") {
+					fmt.Fprintf(out, "    %s\n", line)
+				}
+			}
+			if a.Truncated {
+				fmt.Fprintln(out, "    (truncated)")
+			}
+		}
+		if m.ArtifactsDropped > 0 {
+			noun := "artifacts"
+			if m.ArtifactsDropped == 1 {
+				noun = "artifact"
+			}
+			fmt.Fprintf(out, "  [+%d %s dropped]\n", m.ArtifactsDropped, noun)
+		}
 		if m.Truncated {
 			fmt.Fprintln(out, "[cut: the message is longer]")
 		}

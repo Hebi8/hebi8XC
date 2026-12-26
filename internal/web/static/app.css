@@ -266,6 +266,15 @@ mark { background: var(--mark); color: inherit; border-radius: 2px; }
 .msg .calls .bad { color: var(--warn); }
 .msg .calls .label { margin: 0.4rem 0 0.1rem; color: var(--dim); font-size: 0.83rem; }
 .msg .calls pre { max-height: 20rem; overflow: auto; margin: 0; }
+.msg .artifacts { list-style: none; margin: 0.5rem 0 0; padding: 0; font-size: 0.87rem; }
+.msg .artifacts > li { margin: 0.25rem 0; padding: 0.1rem 0 0.1rem 0.6rem; border-left: 2px solid var(--line); }
+.msg .artifacts > li.dropped { color: var(--dim); border-left-style: dashed; }
+.msg .artifacts summary { color: var(--text); overflow-wrap: anywhere; }
+.msg .artifacts summary > * { margin-right: 0.6rem; }
+.msg .artifacts .kind { font-family: var(--mono); font-weight: 600; color: var(--accent); }
+.msg .artifacts .title { color: var(--text); }
+.msg .artifacts .label { margin: 0.4rem 0 0.1rem; color: var(--dim); font-size: 0.83rem; }
+.msg .artifacts pre { max-height: 20rem; overflow: auto; margin: 0.3rem 0 0; }
 
 body.notice main { max-width: 34rem; margin: 3rem auto; padding: 0 1rem; display: block; }
 code { font-family: var(--mono); background: var(--panel); padding: 0.05rem 0.3rem; border-radius: 3px; }

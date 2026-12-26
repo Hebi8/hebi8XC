@@ -120,6 +120,11 @@
     callCut: '输入或输出在传过来时被截断了，完整的留在它所在的机器上。',
     subagent: key => `启动了会话 ${key}`,
     dropped: n => `还有 ${n} 个调用太大，没有传过来。`,
+    artifact: '产物',
+    artifactEmpty: '没有内容。',
+    truncatedTag: '已截断',
+    artifactCut: '这份产物在传过来时被截断了，完整的留在它所在的机器上。',
+    artifactsDropped: n => `还有 ${n} 份产物太大，没有传过来。`,
   } : {
     sep: ' ',
     refresh: 'Refresh',
@@ -233,6 +238,11 @@
     callCut: 'The input or output was cut on the way here; the whole of it stays on its machine.',
     subagent: key => `started the session ${key}`,
     dropped: n => n === 1 ? '1 more call was too large to pass on.' : `${n} more calls were too large to pass on.`,
+    artifact: 'Artifact',
+    artifactEmpty: 'Empty artifact.',
+    truncatedTag: 'truncated',
+    artifactCut: 'This artifact was cut on the way here; the whole of it stays on its machine.',
+    artifactsDropped: n => n === 1 ? '1 more artifact was too large to pass on.' : `${n} more artifacts were too large to pass on.`,
   };
 
   const $ = id => document.getElementById(id);
@@ -774,6 +784,31 @@
     return out;
   }
 
+  // artifacts lists the structured artifacts attached to a message: each with
+  // its kind and title, its content folded away as plain text until opened.
+  function artifacts(m) {
+    const ul = el('ul', 'artifacts');
+    (m.artifacts || []).forEach((a, i) => {
+      const li = el('li');
+      li.dataset.artifact = i;
+      const s = el('summary');
+      s.append(el('span', 'kind', a.kind || T.artifact));
+      if (a.title) s.append(el('span', 'title', a.title));
+      if (a.truncated) s.append(el('span', 'cut', T.truncatedTag));
+      li.append(fold('', s, () => artifactBody(a)));
+      ul.append(li);
+    });
+    if (m.artifacts_dropped) ul.append(el('li', 'dropped', T.artifactsDropped(m.artifacts_dropped)));
+    return ul;
+  }
+  function artifactBody(a) {
+    const out = [];
+    if (a.content) out.push(el('pre', '', a.content));
+    else out.push(el('p', 'label', T.artifactEmpty));
+    if (a.truncated) out.push(el('p', 'cut', T.artifactCut));
+    return out;
+  }
+
   function message(m, base) {
     const art = el('article', 'msg');
     art.dataset.id = m.id;
@@ -800,6 +835,7 @@
     }
     if (m.truncated) art.append(el('p', 'cut', T.cut));
     if ((m.calls && m.calls.length) || m.calls_dropped) art.append(calls(m, base));
+    if ((m.artifacts && m.artifacts.length) || m.artifacts_dropped) art.append(artifacts(m));
     return art;
   }
 

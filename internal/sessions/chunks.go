@@ -625,12 +625,12 @@ func finalizeCopyInTx(ctx context.Context, tx *sql.Tx, p copyFinalizeParams) err
 
 func deleteCopyAllGensInTx(ctx context.Context, tx *sql.Tx, node, key string) error {
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ?)`,
+		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen <> 0)`,
 		node, key); err != nil {
 		return err
 	}
 	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ?`, node, key); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen <> 0`, node, key); err != nil {
 			return err
 		}
 	}
@@ -653,12 +653,12 @@ func deleteCopyGenInTx(ctx context.Context, tx *sql.Tx, node, key string, gen in
 
 func deleteCopyOtherGensInTx(ctx context.Context, tx *sql.Tx, node, key string, keepGen int64) error {
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen <> ?)`,
+		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen <> ? AND gen <> 0)`,
 		node, key, keepGen); err != nil {
 		return err
 	}
 	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen <> ?`, node, key, keepGen); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen <> ? AND gen <> 0`, node, key, keepGen); err != nil {
 			return err
 		}
 	}
@@ -668,14 +668,14 @@ func deleteCopyOtherGensInTx(ctx context.Context, tx *sql.Tx, node, key string, 
 func deleteNodeOrphanedCopiesInTx(ctx context.Context, tx *sql.Tx, node string) error {
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM chunk_fts WHERE rowid IN (
-			SELECT chunk_id FROM chunk_index WHERE node = ?
+			SELECT chunk_id FROM chunk_index WHERE node = ? AND gen <> 0
 			  AND NOT EXISTS (SELECT 1 FROM content c WHERE c.node = chunk_index.node AND c.key = chunk_index.key AND c.gen = chunk_index.gen)
 		)`, node); err != nil {
 		return err
 	}
 	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
 		if _, err := tx.ExecContext(ctx, `
-			DELETE FROM `+table+` WHERE node = ?
+			DELETE FROM `+table+` WHERE node = ? AND gen <> 0
 			  AND NOT EXISTS (SELECT 1 FROM content c WHERE c.node = `+table+`.node AND c.key = `+table+`.key AND c.gen = `+table+`.gen)`, node); err != nil {
 			return err
 		}
@@ -686,14 +686,21 @@ func deleteNodeOrphanedCopiesInTx(ctx context.Context, tx *sql.Tx, node string) 
 func deleteNodeNonGoneCopiesInTx(ctx context.Context, tx *sql.Tx, node string) error {
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM chunk_fts WHERE rowid IN (
-			SELECT chunk_id FROM chunk_index WHERE node = ?
+			SELECT chunk_id FROM chunk_index WHERE node = ? AND gen <> 0
 			  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)
 		)`, node, node); err != nil {
 		return err
 	}
-	for _, table := range []string{"sessions", "content", "search_files", "chunk_index", "message_chunks"} {
+	for _, table := range []string{"sessions", "content"} {
 		if _, err := tx.ExecContext(ctx, `
 			DELETE FROM `+table+` WHERE node = ?
+			  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)`, node, node); err != nil {
+			return err
+		}
+	}
+	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM `+table+` WHERE node = ? AND gen <> 0
 			  AND key NOT IN (SELECT key FROM session_state WHERE node = ? AND gone = 1)`, node, node); err != nil {
 			return err
 		}
@@ -804,10 +811,14 @@ func computeCopySummaryInTx(ctx context.Context, tx *sql.Tx, node, key string, g
 // guarantees at least before messages precede the target id (or the tail window
 // when id is past the end of the session).
 func (s *Store) CachedAroundStart(ctx context.Context, node, key string, c Cached, id int64, before, after int) (firstID, startAfter int64, err error) {
+	return s.chunkAroundStart(ctx, node, key, c.gen, id, before, after)
+}
+
+func (s *Store) chunkAroundStart(ctx context.Context, node, key string, gen, id int64, before, after int) (firstID, startAfter int64, err error) {
 	err = s.db.QueryRowContext(ctx, `
 		SELECT first_id FROM message_chunks
 		WHERE node = ? AND key = ? AND gen = ?
-		ORDER BY first_id ASC LIMIT 1`, node, key, c.gen).Scan(&firstID)
+		ORDER BY first_id ASC LIMIT 1`, node, key, gen).Scan(&firstID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, nil
 	}
@@ -823,7 +834,7 @@ func (s *Store) CachedAroundStart(ctx context.Context, node, key string, c Cache
 	err = s.db.QueryRowContext(ctx, `
 		SELECT first_id, last_id FROM message_chunks
 		WHERE node = ? AND key = ? AND gen = ? AND first_id <= ?
-		ORDER BY first_id DESC LIMIT 1`, node, key, c.gen, id).Scan(&prevFirst, &prevLast)
+		ORDER BY first_id DESC LIMIT 1`, node, key, gen, id).Scan(&prevFirst, &prevLast)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		// Target id precedes the very first chunk; anchor is chunk 0 (startAfter = 0).
@@ -837,7 +848,7 @@ func (s *Store) CachedAroundStart(ctx context.Context, node, key string, c Cache
 		err = s.db.QueryRowContext(ctx, `
 			SELECT first_id FROM message_chunks
 			WHERE node = ? AND key = ? AND gen = ? AND first_id > ?
-			ORDER BY first_id ASC LIMIT 1`, node, key, c.gen, id).Scan(&anchorFirst)
+			ORDER BY first_id ASC LIMIT 1`, node, key, gen, id).Scan(&anchorFirst)
 		if err == nil {
 			foundAnchor = true
 		} else if !errors.Is(err, sql.ErrNoRows) {
@@ -853,13 +864,13 @@ func (s *Store) CachedAroundStart(ctx context.Context, node, key string, c Cache
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT last_id, msg_count FROM message_chunks
 			WHERE node = ? AND key = ? AND gen = ?
-			ORDER BY first_id DESC LIMIT ?`, node, key, c.gen, need+1)
+			ORDER BY first_id DESC LIMIT ?`, node, key, gen, need+1)
 	} else {
 		need = max(0, before)
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT last_id, msg_count FROM message_chunks
 			WHERE node = ? AND key = ? AND gen = ? AND first_id < ?
-			ORDER BY first_id DESC LIMIT ?`, node, key, c.gen, anchorFirst, need+1)
+			ORDER BY first_id DESC LIMIT ?`, node, key, gen, anchorFirst, need+1)
 	}
 	if err != nil {
 		return 0, 0, err

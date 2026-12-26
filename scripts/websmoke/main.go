@@ -70,6 +70,9 @@ const (
 	hostileOutput  = `<img src=x onerror="document.title='PWNED-OUTPUT'">`
 	hostilePath    = `/home/alice/notes/<svg onload="document.title='PWNED-PATH'">.md`
 	hostileThought = `<img src=x onerror="document.title='PWNED-THINKING'">`
+	hostileArtKind = `<img src=x onerror="document.title='PWNED-ART-KIND'">markdown`
+	hostileArtTit  = `<b onmouseover="document.title='PWNED-ART-TITLE'">Star Chart</b>`
+	hostileArtBody = `<script>document.title='PWNED-ART-BODY'</script>Polaris azimuth table`
 )
 
 func hostile(desk, _, _ *waketest.DB) {
@@ -283,6 +286,25 @@ func archivedReading(attic, key, nodeName, note string) string {
 		if (url.includes('/sessions/messages')) return { ...v, from: 'archive', cached_at: v.cached_at || '2026-11-09T08:00:00Z', note: ` + q(note) + `, session: { ...v.session, node: ` + q(nodeName) + `, online: false, gone: true } };
 		if (url.includes('/sessions?') || url.endsWith('/sessions')) return { ...v, sessions: (v.sessions || []).map(s => s.node_id === ` + q(attic) + ` && s.key === ` + q(key) + ` ? { ...s, node: ` + q(nodeName) + `, online: false, gone: true } : s) };
 		return v;
+	}`
+}
+
+// artifactsReading attaches two artifacts (one with hostile markup and one
+// truncated) plus artifacts_dropped to message index 1 of a reading.
+func artifactsReading(key string) string {
+	return `__t.edit = (url, v) => {
+		if (!url.includes('/sessions/messages') || !url.includes(` + q(url.QueryEscape(key)) + `) || !Array.isArray(v.messages) || v.messages.length < 2) return v;
+		return {
+			...v,
+			messages: v.messages.map((m, i) => i !== 1 ? m : {
+				...m,
+				artifacts: [
+					{ id: 'art-1', kind: ` + q(hostileArtKind) + `, title: ` + q(hostileArtTit) + `, content: ` + q(hostileArtBody) + ` },
+					{ id: 'art-2', kind: 'code', title: 'Long snippet', content: 'prefix of a truncated artifact', truncated: true },
+				],
+				artifacts_dropped: 2,
+			}),
+		};
 	}`
 }
 
@@ -975,6 +997,30 @@ func run() int {
 	k.check("of a session with its calls it says nothing of the kind", level(desk, d.Code) == "2" &&
 		!strings.Contains(js[string](k, `document.getElementById('notes').textContent`), "text only"), level(desk, d.Code))
 
+	fmt.Println("# folded plain-text artifacts under a message")
+	k.c.eval(artifactsReading(d.Kept), nil)
+	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
+	k.await(`document.querySelectorAll('#messages .artifacts > li').length === 3`)
+	k.c.eval(`__t.edit = null`, nil)
+	k.check("artifacts are folded away at first with kind, title, truncated indicator, and dropped note",
+		js[int](k, `document.querySelectorAll('#messages .artifacts pre').length`) == 0 &&
+			js[bool](k, `[...document.querySelectorAll('#messages .artifacts details')].every(d => !d.open)`) &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="0"] summary .kind').textContent`), hostileArtKind) &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="0"] summary .title').textContent`), hostileArtTit) &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="1"] summary .cut').textContent`), "truncated") &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li.dropped').textContent`), "2 more artifacts were too large to pass on."))
+	k.c.eval(`document.querySelectorAll('#messages .artifacts summary').forEach(s => s.click())`, nil)
+	k.await(`document.querySelectorAll('#messages .artifacts pre').length === 2`)
+	now = js[string](k, `document.title`)
+	k.check("clicking artifacts shows plain-text content and truncated note without executing markup",
+		js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="0"] pre').textContent`) == hostileArtBody &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="1"] p.cut').textContent`), "This artifact was cut on the way here") &&
+			now == title &&
+			js[int](k, `document.querySelectorAll('img, svg, iframe, object, embed, b, script').length`) == 1 &&
+			js[int](k, `[...document.querySelectorAll('*')].filter(e => [...e.attributes].some(a => a.name.startsWith('on'))).length`) == 0)
+	k.c.eval(`document.querySelector('#messages .artifacts > li[data-artifact="0"] summary').click()`, nil)
+	k.check("a second click folds the artifact away again", !js[bool](k, `document.querySelector('#messages .artifacts > li[data-artifact="0"] details').open`))
+
 	fmt.Println("# the search form, wide and narrow")
 	open(home)
 	js[int](k, `__t.press('mode-search')`)
@@ -1150,6 +1196,19 @@ func run() int {
 			strings.Contains(js[string](k, `document.getElementById('notes').textContent`), archiveReadingNote) &&
 			js[bool](k, `document.documentElement.scrollWidth <= document.documentElement.clientWidth`),
 		js[string](k, `document.getElementById('meta').textContent`), js[string](k, `document.getElementById('notes').textContent`))
+	k.c.eval(`__t.open(`+q(desk)+`, `+q(d.Code)+`)`, nil)
+	k.await(`__t.seqs().length === 5`)
+	k.c.eval(artifactsReading(d.Kept), nil)
+	k.c.eval(`__t.open(`+q(attic)+`, `+q(d.Kept)+`)`, nil)
+	k.await(`document.querySelectorAll('#messages .artifacts > li').length === 3`)
+	k.c.eval(`__t.edit = null`, nil)
+	k.c.eval(`document.querySelector('#messages .artifacts > li[data-artifact="1"] summary').click()`, nil)
+	k.await(`document.querySelector('#messages .artifacts > li[data-artifact="1"] pre')`)
+	k.check("artifacts show Chinese truncated and dropped notes and fit the narrow window",
+		strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="1"] summary .cut').textContent`), "已截断") &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li[data-artifact="1"] p.cut').textContent`), "这份产物在传过来时被截断了") &&
+			strings.Contains(js[string](k, `document.querySelector('#messages .artifacts > li.dropped').textContent`), "还有 2 份产物太大，没有传过来。") &&
+			js[bool](k, `document.documentElement.scrollWidth <= document.documentElement.clientWidth`))
 
 	if *shots != "" {
 		fmt.Println("# pictures")

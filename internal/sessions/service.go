@@ -1381,6 +1381,8 @@ const (
 	peerCallsBudget    = 512 << 10
 	ArchiveCallBytes   = 64 << 10
 	ArchiveCallsBudget = 2 << 20
+	maxArtifactBytes   = 64 << 10
+	maxArtifactsBudget = 256 << 10
 )
 
 // clampMessage cuts a message received from a peer (/v1/sessions/messages) to
@@ -1428,6 +1430,32 @@ func clampMessageWith(m Message, callBytes, callsBudget int) Message {
 		}
 	}
 	m.Calls = calls
+	if len(m.Artifacts) > 0 {
+		artifacts := append([]WebArtifact(nil), m.Artifacts...)
+		artSize := 2
+		for i := range artifacts {
+			a := &artifacts[i]
+			for _, f := range []*string{&a.ID, &a.Kind, &a.Title} {
+				*f, _ = cutBytes(*f, maxField)
+			}
+			var clipped bool
+			a.Content, clipped = cutBytes(a.Content, maxArtifactBytes)
+			a.Truncated = a.Truncated || clipped
+			raw, _ := json.Marshal(a)
+			artSize += len(raw) + 1
+			if artSize > maxArtifactsBudget {
+				m.ArtifactsDropped += len(artifacts) - i
+				artifacts = artifacts[:i]
+				break
+			}
+		}
+		if len(artifacts) == 0 {
+			artifacts = nil
+		}
+		m.Artifacts = artifacts
+	} else {
+		m.Artifacts = nil
+	}
 	return m
 }
 

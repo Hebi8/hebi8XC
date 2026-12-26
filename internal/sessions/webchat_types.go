@@ -10,10 +10,11 @@ import (
 
 // WebArtifact holds a structured artifact attached to a webchat message.
 type WebArtifact struct {
-	ID      string `json:"id,omitempty"`
-	Kind    string `json:"kind"`
-	Title   string `json:"title,omitempty"`
-	Content string `json:"content"`
+	ID        string `json:"id,omitempty"`
+	Kind      string `json:"kind"`
+	Title     string `json:"title,omitempty"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 // flexTime accepts Unix milliseconds (number or numeric string) or RFC3339 strings.
