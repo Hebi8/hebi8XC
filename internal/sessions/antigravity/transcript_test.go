@@ -236,9 +236,12 @@ func TestExplicitToolFiles(t *testing.T) {
 		{"client_edit_file", "target_file", "change"},
 		{"write_to_file", "TargetFile", "change"},
 		{"replace_file_content", "TargetFile", "change"},
+		{"write_file", "Path", "change"},
+		{"edit_file", "Path", "change"},
 		{"client_view_file", "absolute_path", "read"},
 		{"view_file", "AbsolutePath", "read"},
 		{"view_file", "absolute_path", "read"},
+		{"read_file", "Path", "read"},
 	} {
 		t.Run(tc.tool+tc.field, func(t *testing.T) {
 			for _, path := range []string{"src/../main.go", absolute} {
@@ -492,5 +495,144 @@ func TestTranscriptCacheReusesAcrossPagesAndInvalidates(t *testing.T) {
 	}
 	if got := x.transcriptParses.Load(); got != beforeEvictedRead+1 {
 		t.Fatalf("evicted session s0 was not reparsed: got %d want %d", got, beforeEvictedRead+1)
+	}
+}
+
+func TestTranscriptFullPreferenceValidationAndCLITools(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(t.TempDir(), "cli-repo")
+	d := acptest.New(t, dir, "cli-full")
+	// No .meta file: workspace URI comes from trajectory_metadata_blob.
+	wsURI := "file://" + filepath.ToSlash(cwd)
+	if !strings.HasPrefix(filepath.ToSlash(cwd), "/") {
+		wsURI = "file:///" + filepath.ToSlash(cwd)
+	}
+	d.TrajectoryMeta(encodeWorkspace(wsURI, wsURI, "main"))
+	d.Put(0, "user", "fix parser", "", "", 1700000000000)
+	d.Put(1, "assistant", "updated files", "", "model-cli", 1700000001000)
+
+	// Start with truncated transcript.jsonl only.
+	d.Transcript(
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "fix parser"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "short thought", "tool_calls": []any{
+			map[string]any{"name": "read_file", "args": map[string]any{"Path": "sub/read.go"}},
+		}},
+		map[string]any{"step_index": 2, "type": "GENERIC", "content": "truncated output", "status": "DONE"},
+	)
+
+	x := OpenCLI(dir, nil)
+	list1, err := x.Sessions(ctx)
+	if err != nil || len(list1) != 1 || list1[0].Structure != 2 || *list1[0].ToolCalls != 1 || len(list1[0].Files) != 0 {
+		t.Fatalf("short transcript sessions = %+v, %v", list1, err)
+	}
+	msgs1, _, err := x.Messages(ctx, "antigravity:cli-full", 0, 10, sessions.PageBudget)
+	if err != nil || len(msgs1) != 2 || msgs1[1].Thinking != "short thought" || msgs1[1].Calls[0].Output != "truncated output" {
+		t.Fatalf("short transcript msgs = %+v, %v", msgs1, err)
+	}
+	if !reflect.DeepEqual(msgs1[1].Calls[0].Files, []sessions.File{{Path: filepath.Join(cwd, "sub/read.go"), Op: "read"}}) {
+		t.Fatalf("CLI read_file path = %+v", msgs1[1].Calls[0].Files)
+	}
+
+	// Creating transcript_full.jsonl must invalidate fileStamp and take precedence.
+	d.TranscriptFull(
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "fix parser"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "full thought", "tool_calls": []any{
+			map[string]any{"name": "read_file", "args": map[string]any{"Path": "sub/read.go"}},
+			map[string]any{"name": "edit_file", "args": map[string]any{"Path": "sub/edit.go"}},
+			map[string]any{"name": "write_file", "args": map[string]any{"Path": filepath.Join(cwd, "new.go")}},
+			map[string]any{"name": "write_file", "args": map[string]any{"Path": "failed.go"}},
+		}},
+		map[string]any{"step_index": 2, "type": "GENERIC", "content": "full file body", "status": "DONE"},
+		map[string]any{"step_index": 3, "type": "GENERIC", "content": "edited ok", "status": "DONE"},
+		map[string]any{"step_index": 4, "type": "GENERIC", "content": "written ok", "status": "DONE"},
+		map[string]any{"step_index": 5, "type": "GENERIC", "content": "permission denied", "status": "ERROR"},
+	)
+
+	list2, err := x.Sessions(ctx)
+	if err != nil || len(list2) != 1 || list2[0].Stamp == list1[0].Stamp || *list2[0].ToolCalls != 4 || *list2[0].ToolErrors != 1 {
+		t.Fatalf("full transcript sessions = %+v, %v", list2, err)
+	}
+	wantFiles := []string{filepath.Join(cwd, "sub/edit.go"), filepath.Join(cwd, "new.go")}
+	if !reflect.DeepEqual(list2[0].Files, wantFiles) {
+		t.Fatalf("session Files = %v, want %v", list2[0].Files, wantFiles)
+	}
+	msgs2, _, err := x.Messages(ctx, "antigravity:cli-full", 0, 10, sessions.PageBudget)
+	if err != nil || len(msgs2) != 2 || msgs2[1].Thinking != "full thought" || len(msgs2[1].Calls) != 4 || msgs2[1].Calls[0].Output != "full file body" {
+		t.Fatalf("full transcript msgs = %+v, %v", msgs2, err)
+	}
+
+	// Corrupt/empty transcript_full.jsonl falls back cleanly to valid transcript.jsonl.
+	if err := os.WriteFile(transcriptFullPath(d.Path), []byte("not json\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	msgsFallback, _, err := x.Messages(ctx, "antigravity:cli-full", 0, 10, sessions.PageBudget)
+	if err != nil || len(msgsFallback) != 2 || msgsFallback[1].Thinking != "short thought" {
+		t.Fatalf("fallback to transcript.jsonl failed: %+v, %v", msgsFallback, err)
+	}
+
+	// Removing transcript_full.jsonl invalidates stamp and keeps transcript.jsonl.
+	if err := os.Remove(transcriptFullPath(d.Path)); err != nil {
+		t.Fatal(err)
+	}
+	list3, err := x.Sessions(ctx)
+	if err != nil || len(list3) != 1 || list3[0].Stamp == list2[0].Stamp || *list3[0].ToolCalls != 1 {
+		t.Fatalf("after removing transcript_full: %+v, %v", list3, err)
+	}
+
+	// Session with messages + empty or all-corrupt transcript must NOT claim Structure=2.
+	for name, content := range map[string]string{
+		"empty":   "",
+		"corrupt": "not-json\n{}\n",
+	} {
+		t.Run("invalid-transcript-"+name, func(t *testing.T) {
+			if err := os.WriteFile(transcriptPath(d.Path), []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			fresh := OpenCLI(dir, nil)
+			list, err := fresh.Sessions(ctx)
+			if err != nil || len(list) != 1 || list[0].Structure != 0 || list[0].ToolCalls != nil {
+				t.Fatalf("sessions(%s) = %+v, %v", name, list, err)
+			}
+			msgs, _, err := fresh.Messages(ctx, "antigravity:cli-full", 0, 10, sessions.PageBudget)
+			if err != nil || len(msgs) != 2 || msgs[1].Structure != 0 || msgs[1].Kind != "" {
+				t.Fatalf("messages(%s) = %+v, %v", name, msgs, err)
+			}
+		})
+	}
+
+	// Empty session (0 message steps) with clean 0-byte transcript vs corrupt transcript.
+	emptyDB := acptest.New(t, dir, "cli-empty")
+	emptyDB.TranscriptFull() // 0-byte clean file
+	emptyList, err := OpenCLI(dir, nil).Sessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotEmpty *sessions.Session
+	for i := range emptyList {
+		if emptyList[i].Key == "antigravity:cli-empty" {
+			gotEmpty = &emptyList[i]
+		}
+	}
+	if gotEmpty == nil || gotEmpty.Messages != 0 || gotEmpty.Structure != 2 || gotEmpty.ToolCalls == nil || *gotEmpty.ToolCalls != 0 {
+		t.Fatalf("0-message clean empty transcript = %+v", gotEmpty)
+	}
+	if err := os.WriteFile(transcriptFullPath(emptyDB.Path), []byte("corrupt\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	emptyList2, err := OpenCLI(dir, nil).Sessions(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotEmpty = nil
+	for i := range emptyList2 {
+		if emptyList2[i].Key == "antigravity:cli-empty" {
+			gotEmpty = &emptyList2[i]
+		}
+	}
+	if gotEmpty == nil || gotEmpty.Structure != 0 || gotEmpty.ToolCalls != nil {
+		t.Fatalf("0-message corrupt transcript = %+v", gotEmpty)
 	}
 }

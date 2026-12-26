@@ -9,25 +9,33 @@ import (
 	"sync"
 )
 
-// Combined publishes Wake, ACP and locally imported web sessions. An ACP-native copy wins over Wake's antigravity:<id>:
-// the native database is current without waiting for Wake to refresh.
+// Combined publishes Wake, ACP, locally imported web and Antigravity CLI sessions.
+// An ACP-native copy wins over antigravity:<id>. When CLI is configured, non-legacy
+// antigravity:<id> keys belong permanently to CLI and never fall back to Wake;
+// frozen LegacyWake keys remain owned by Wake.
 // Titles and paths are not identities: only the same native id is deduplicated.
 type Combined struct {
-	Wake, ACP, Web Source
-	mu             sync.Mutex
-	last           map[int][]Session
-	covered        [3]bool
-	stale          error
+	Wake, ACP, Web, CLI Source
+	LegacyWake          map[string]bool
+	mu                  sync.Mutex
+	last                map[int][]Session
+	covered             [4]bool
+	stale               error
 }
 
-func (c *Combined) sources() [3]Source { return [3]Source{c.Wake, c.ACP, c.Web} }
+func (c *Combined) sources() [4]Source { return [4]Source{c.Wake, c.ACP, c.Web, c.CLI} }
 
-func sourceIndex(key string) int {
+func (c *Combined) sourceIndex(key string) int {
 	switch {
 	case strings.HasPrefix(key, "antigravity-acp:"):
 		return 1
 	case strings.HasPrefix(key, "webchat:"):
 		return 2
+	case strings.HasPrefix(key, "antigravity:"):
+		if c.CLI != nil && !c.LegacyWake[key] {
+			return 3
+		}
+		return 0
 	}
 	return 0
 }
@@ -39,7 +47,7 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 		c.last = make(map[int][]Session)
 	}
 	c.stale = nil
-	c.covered = [3]bool{}
+	c.covered = [4]bool{}
 	all := make(map[string]Session)
 	var missing error
 	var firstErr error
@@ -81,6 +89,9 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 		}
 		available = true
 		for _, s := range list {
+			if c.sourceIndex(s.Key) != i {
+				continue
+			}
 			all[s.Key] = s
 		}
 	}
@@ -112,7 +123,7 @@ func (c *Combined) Sessions(ctx context.Context) ([]Session, error) {
 func (c *Combined) CoversKey(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	idx := sourceIndex(key)
+	idx := c.sourceIndex(key)
 	src := c.sources()[idx]
 	if !c.covered[idx] {
 		return false
@@ -131,7 +142,7 @@ func (c *Combined) Stale() error {
 }
 
 func (c *Combined) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]Message, bool, error) {
-	source := c.sources()[sourceIndex(key)]
+	source := c.sources()[c.sourceIndex(key)]
 	if source == nil {
 		return nil, false, ErrNotFound
 	}
@@ -160,7 +171,7 @@ func (c *Combined) AroundStart(ctx context.Context, key string, id int64, before
 	if c.isHiddenWakeDuplicate(key) {
 		return 0, 0, false, ErrNotFound
 	}
-	source := c.sources()[sourceIndex(key)]
+	source := c.sources()[c.sourceIndex(key)]
 	if source == nil {
 		return 0, 0, false, ErrNotFound
 	}

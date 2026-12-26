@@ -429,7 +429,7 @@ func TestMCPSurvivesNodeStartStopRestart(t *testing.T) {
 	var logs1 bytes.Buffer
 	n1, release1, err := openNode(context.Background(), dir, upOptions{
 		listen: "127.0.0.1:0", discover: "none", wakeDB: db.Path,
-		acpDir: t.TempDir(), web: "none",
+		acpDir: t.TempDir(), cliDir: t.TempDir(), web: "none",
 	}, slogTo(&logs1))
 	if err != nil {
 		t.Fatal(err)
@@ -453,7 +453,7 @@ func TestMCPSurvivesNodeStartStopRestart(t *testing.T) {
 	var logs2 bytes.Buffer
 	n2, release2, err := openNode(context.Background(), dir, upOptions{
 		listen: "127.0.0.1:0", discover: "none", wakeDB: db.Path,
-		acpDir: t.TempDir(), web: "none",
+		acpDir: t.TempDir(), cliDir: t.TempDir(), web: "none",
 	}, slogTo(&logs2))
 	if err != nil {
 		t.Fatal(err)

@@ -28,15 +28,23 @@ import (
 // a wake-cli that happens to be installed.
 var findWakeCLI = wake.FindCLI
 
-// Replaced by tests so they never read real ACP conversations.
-var defaultACPPath = antigravity.DefaultPath
+// Replaced by tests so they never read real ACP or CLI conversations.
+var (
+	defaultACPPath = antigravity.DefaultPath
+	defaultCLIPath = antigravity.DefaultCLIPath
+)
 
 // openSessions builds the session module of a node. Sessions of other
 // nodes are always listed and cached. Those of this machine are shared when
-// there is a Wake index or an Antigravity ACP conversations directory.
+// there is a Wake index or an Antigravity ACP/CLI conversations directory.
 func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.Logger) (*sessions.Service, func(), error) {
 	store, err := sessions.OpenStore(filepath.Join(dir, node.SessionsFile), time.Now)
 	if err != nil {
+		return nil, nil, err
+	}
+	legacyWake, err := store.FreezeLegacyWakeAntigravity(context.Background(), ident.ID)
+	if err != nil {
+		store.Close()
 		return nil, nil, err
 	}
 	svc := &sessions.Service{
@@ -51,7 +59,10 @@ func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.L
 		svc.CopyCacheBytes = int64(o.copyCacheMB) << 20
 	}
 	closeAll := func() { store.Close() }
-	combined := &sessions.Combined{Web: sessions.NewWebIndex(store, ident.ID)}
+	combined := &sessions.Combined{
+		Web:        sessions.NewWebIndex(store, ident.ID),
+		LegacyWake: legacyWake,
+	}
 	svc.Source = combined
 	acpDir := o.acpDir
 	if acpDir == "" {
@@ -62,6 +73,18 @@ func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.L
 	}
 	if acpDir != "" {
 		combined.ACP = antigravity.Open(acpDir)
+	}
+	cliDir := o.cliDir
+	if cliDir == "" {
+		cliDir, err = defaultCLIPath()
+		if err != nil {
+			log.Warn("cannot locate Antigravity CLI conversations", "err", err)
+		}
+	}
+	if cliDir != "" {
+		combined.CLI = antigravity.OpenCLI(cliDir, func(id string) bool {
+			return legacyWake["antigravity:"+id]
+		})
 	}
 
 	db := o.wakeDB

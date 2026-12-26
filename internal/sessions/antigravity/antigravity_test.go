@@ -446,3 +446,165 @@ func TestUnreadableACPFileOnColdStartDoesNotDeletePublishedSession(t *testing.T)
 		t.Fatalf("removed ACP session was not deleted: ok=%v err=%v", ok, err)
 	}
 }
+
+func encodeWorkspace(wsURI, gitURI, branch string) []byte {
+	var parts [][]byte
+	if wsURI != "" {
+		parts = append(parts, acptest.Bytes(1, []byte(wsURI)))
+	}
+	if gitURI != "" {
+		parts = append(parts, acptest.Bytes(2, []byte(gitURI)))
+	}
+	if branch != "" {
+		parts = append(parts, acptest.Bytes(4, []byte(branch)))
+	}
+	return acptest.Bytes(1, acptest.Join(parts...))
+}
+
+func TestCLIWorkspaceMetadataAndBranch(t *testing.T) {
+	tests := []struct {
+		name        string
+		meta        []byte
+		cwdMeta     string
+		wantPath    string
+		wantProject string
+		wantBranch  string
+	}{
+		{
+			name: "prefers first git entry in forward order over root and later git entries",
+			meta: acptest.Join(
+				encodeWorkspace("file:///", "", ""),
+				encodeWorkspace("file:///home/alice/notes", "", ""),
+				encodeWorkspace("file:///home/alice/code/my%20repo", "file:///home/alice/code/my%20repo", "feature/cli"),
+				encodeWorkspace("file:///home/alice/code/later", "file:///home/alice/code/later", "other"),
+				acptest.Bytes(2, acptest.Timestamp(1700000000000)),
+			),
+			wantPath:    filepath.FromSlash("/home/alice/code/my repo"),
+			wantProject: "my repo",
+			wantBranch:  "feature/cli",
+		},
+		{
+			name: "ignores detached HEAD branch",
+			meta: acptest.Join(
+				encodeWorkspace("file:///home/alice/repo", "file:///home/alice/repo", "HEAD"),
+			),
+			wantPath:    filepath.FromSlash("/home/alice/repo"),
+			wantProject: "repo",
+			wantBranch:  "",
+		},
+		{
+			name: "falls back to first non-root workspace URI and decodes once",
+			meta: acptest.Join(
+				encodeWorkspace("file:///", "", ""),
+				encodeWorkspace("file:///home/alice/ws/100%25/", "", ""),
+				encodeWorkspace("file:///home/alice/ws/second", "", ""),
+			),
+			wantPath:    filepath.FromSlash("/home/alice/ws/100%"),
+			wantProject: "100%",
+			wantBranch:  "",
+		},
+		{
+			name: "windows drive URIs strip leading slash and skip drive root",
+			meta: acptest.Join(
+				encodeWorkspace("file:///C:/", "", ""),
+				encodeWorkspace("file:///C:/Users/alice/project/", "file:///C:/Users/alice/project/", "main"),
+			),
+			wantPath:    filepath.FromSlash("C:/Users/alice/project"),
+			wantProject: "project",
+			wantBranch:  "main",
+		},
+		{
+			name: "windows percent-encoded colon URI",
+			meta: acptest.Join(
+				encodeWorkspace("file:///c%3A/Users/alice/winapp", "", ""),
+			),
+			wantPath:    filepath.FromSlash("c:/Users/alice/winapp"),
+			wantProject: "winapp",
+			wantBranch:  "",
+		},
+		{
+			name: "falls back to repeated string field 7",
+			meta: acptest.Join(
+				encodeWorkspace("file:///", "", ""),
+				acptest.Bytes(7, []byte("file:///")),
+				acptest.Bytes(7, []byte("file:///home/alice/fallback-dir/")),
+				acptest.Bytes(7, []byte("file:///home/alice/ignored-later")),
+			),
+			wantPath:    filepath.FromSlash("/home/alice/fallback-dir"),
+			wantProject: "fallback-dir",
+			wantBranch:  "",
+		},
+		{
+			name: "dot-meta cwd takes precedence over blob workspace",
+			meta: acptest.Join(
+				encodeWorkspace("file:///home/alice/from-blob", "file:///home/alice/from-blob", "main"),
+			),
+			cwdMeta:     "/home/alice/from-meta",
+			wantPath:    "/home/alice/from-meta",
+			wantProject: "from-meta",
+			wantBranch:  "main",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "conversations")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			d := acptest.New(t, dir, "cli-1")
+			d.TrajectoryMeta(tc.meta)
+			if tc.cwdMeta != "" {
+				d.CWD(tc.cwdMeta)
+			}
+			d.Put(0, "user", "hello cli", "", "", 1700000001000)
+
+			x := OpenCLI(dir, nil)
+			list, err := x.Sessions(ctx)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("Sessions: %+v, %v", list, err)
+			}
+			s := list[0]
+			if s.Key != "antigravity:cli-1" || s.Agent != CLIAgent || s.Reader != "acp" {
+				t.Fatalf("identity = %+v", s)
+			}
+			if s.ProjectPath != tc.wantPath || s.Project != tc.wantProject || s.Branch != tc.wantBranch {
+				t.Fatalf("workspace = (path=%q project=%q branch=%q), want (%q, %q, %q)",
+					s.ProjectPath, s.Project, s.Branch, tc.wantPath, tc.wantProject, tc.wantBranch)
+			}
+		})
+	}
+}
+
+func TestOpenCLISkipIDAndDefaultPath(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conversations")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := acptest.New(t, dir, "old-1")
+	legacy.Put(0, "user", "legacy text", "", "", 1700000001000)
+	fresh := acptest.New(t, dir, "new-1")
+	fresh.Put(0, "user", "fresh text", "", "", 1700000002000)
+
+	x := OpenCLI(dir, func(id string) bool { return id == "old-1" })
+	list, err := x.Sessions(ctx)
+	if err != nil || len(list) != 1 || list[0].Key != "antigravity:new-1" {
+		t.Fatalf("Sessions with skipID = %+v, %v", list, err)
+	}
+	if x.CoversKey("antigravity:old-1") || !x.CoversKey("antigravity:new-1") || x.CoversKey("antigravity-acp:new-1") {
+		t.Fatalf("CoversKey mismatch: old=%v new=%v acp=%v",
+			x.CoversKey("antigravity:old-1"), x.CoversKey("antigravity:new-1"), x.CoversKey("antigravity-acp:new-1"))
+	}
+	if _, _, err := x.Messages(ctx, "antigravity:old-1", 0, 10, sessions.PageBudget); !errors.Is(err, sessions.ErrNotFound) {
+		t.Fatalf("skipped Messages err = %v, want ErrNotFound", err)
+	}
+	if _, _, _, err := x.AroundStart(ctx, "antigravity:old-1", 1, 1); !errors.Is(err, sessions.ErrNotFound) {
+		t.Fatalf("skipped AroundStart err = %v, want ErrNotFound", err)
+	}
+	msgs, _, err := x.Messages(ctx, "antigravity:new-1", 0, 10, sessions.PageBudget)
+	if err != nil || len(msgs) != 1 || msgs[0].Text != "fresh text" {
+		t.Fatalf("new-1 Messages = %+v, %v", msgs, err)
+	}
+	if p, err := DefaultCLIPath(); err != nil || !strings.HasSuffix(filepath.ToSlash(p), "/.gemini/antigravity-cli/conversations") {
+		t.Fatalf("DefaultCLIPath() = %q, %v", p, err)
+	}
+}

@@ -31,9 +31,25 @@ type transcriptStep struct {
 	Error      json.RawMessage `json:"error"`
 }
 
-func transcriptPath(path string) string {
-	return filepath.Join(filepath.Dir(filepath.Dir(path)), "brain", strings.TrimSuffix(filepath.Base(path), ".db"), ".system_generated", "logs", "transcript.jsonl")
+func transcriptLogsDir(path string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(path)), "brain", strings.TrimSuffix(filepath.Base(path), ".db"), ".system_generated", "logs")
 }
+
+func transcriptFullPath(path string) string {
+	return filepath.Join(transcriptLogsDir(path), "transcript_full.jsonl")
+}
+
+func transcriptPath(path string) string {
+	return filepath.Join(transcriptLogsDir(path), "transcript.jsonl")
+}
+
+type transcriptState uint8
+
+const (
+	transcriptNone transcriptState = iota
+	transcriptEmpty
+	transcriptValid
+)
 
 // The transcript carries no call ids on result steps. Within each planner
 // step its results follow the calls in order; a new planner/user step ends
@@ -79,53 +95,64 @@ func cloneMessage(m sessions.Message) sessions.Message {
 	return m
 }
 
-func (x *Index) transcript(path string) (map[int64]transcriptMessage, bool) {
-	tPath := transcriptPath(path)
-	stBefore, err := os.Stat(tPath)
-	if err != nil {
-		x.evictTranscriptPath(tPath)
-		return nil, false
-	}
-	cwd := projectPath(path)
-	key := transcriptCacheKey{
-		path:          tPath,
-		size:          stBefore.Size(),
-		mtimeNano:     stBefore.ModTime().UnixNano(),
-		workspaceRoot: cwd,
-	}
-
-	x.tMu.Lock()
-	for i, e := range x.tCache {
-		if e.key == key {
-			if i > 0 {
-				copy(x.tCache[1:i+1], x.tCache[:i])
-				x.tCache[0] = e
-			}
-			x.tMu.Unlock()
-			return e.msgs, true
+func (x *Index) transcript(path, cwd string) (map[int64]transcriptMessage, transcriptState) {
+	fullPath := transcriptFullPath(path)
+	shortPath := transcriptPath(path)
+	sawEmpty := false
+	for _, tPath := range []string{fullPath, shortPath} {
+		stBefore, err := os.Stat(tPath)
+		if err != nil {
+			x.evictTranscriptPath(tPath)
+			continue
 		}
-	}
-	x.tMu.Unlock()
-
-	out, ok, stOpened := parseTranscript(tPath, cwd)
-	if !ok {
-		return nil, false
-	}
-	x.transcriptParses.Add(1)
-
-	stAfter, err := os.Stat(tPath)
-	if err == nil &&
-		stOpened.Size() == stAfter.Size() &&
-		stOpened.ModTime().UnixNano() == stAfter.ModTime().UnixNano() {
-		cacheKey := transcriptCacheKey{
+		key := transcriptCacheKey{
 			path:          tPath,
-			size:          stOpened.Size(),
-			mtimeNano:     stOpened.ModTime().UnixNano(),
+			size:          stBefore.Size(),
+			mtimeNano:     stBefore.ModTime().UnixNano(),
 			workspaceRoot: cwd,
 		}
-		x.putTranscriptCache(transcriptCacheEntry{key: cacheKey, msgs: out})
+
+		x.tMu.Lock()
+		for i, e := range x.tCache {
+			if e.key == key {
+				if i > 0 {
+					copy(x.tCache[1:i+1], x.tCache[:i])
+					x.tCache[0] = e
+				}
+				x.tMu.Unlock()
+				return e.msgs, transcriptValid
+			}
+		}
+		x.tMu.Unlock()
+
+		out, state, stOpened := parseTranscript(tPath, cwd)
+		if state != transcriptValid {
+			x.evictTranscriptPath(tPath)
+			if state == transcriptEmpty {
+				sawEmpty = true
+			}
+			continue
+		}
+		x.transcriptParses.Add(1)
+
+		stAfter, err := os.Stat(tPath)
+		if err == nil &&
+			stOpened.Size() == stAfter.Size() &&
+			stOpened.ModTime().UnixNano() == stAfter.ModTime().UnixNano() {
+			cacheKey := transcriptCacheKey{
+				path:          tPath,
+				size:          stOpened.Size(),
+				mtimeNano:     stOpened.ModTime().UnixNano(),
+				workspaceRoot: cwd,
+			}
+			x.putTranscriptCache(transcriptCacheEntry{key: cacheKey, msgs: out})
+		}
+		return out, transcriptValid
 	}
-	return out, true
+	if sawEmpty {
+		return nil, transcriptEmpty
+	}
+	return nil, transcriptNone
 }
 
 func (x *Index) evictTranscriptPath(tPath string) {
@@ -157,26 +184,29 @@ func (x *Index) putTranscriptCache(entry transcriptCacheEntry) {
 	x.tCache = next
 }
 
-func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, bool, os.FileInfo) {
+func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, transcriptState, os.FileInfo) {
 	f, err := os.Open(tPath)
 	if err != nil {
-		return nil, false, nil
+		return nil, transcriptNone, nil
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return nil, false, nil
+		return nil, transcriptNone, nil
 	}
 	out := map[int64]transcriptMessage{}
 	reader := bufio.NewReader(f)
-	var host int64
+	var host int64 = -1
 	next := 0
+	validSteps := 0
+	sawNonBlank := false
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil && err != io.EOF {
-			return nil, false, nil
+			return nil, transcriptNone, nil
 		}
-		if len(line) > 0 {
+		if len(strings.TrimSpace(string(line))) > 0 {
+			sawNonBlank = true
 			var step transcriptStep
 			e := json.Unmarshal(line, &step)
 			// A line that is not JSON says nothing, so it is skipped. A field
@@ -189,6 +219,9 @@ func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, bool, os.F
 					break
 				}
 				continue
+			}
+			if e == nil && step.Type != "" {
+				validSteps++
 			}
 			switch step.Type {
 			case "USER_INPUT":
@@ -248,11 +281,17 @@ func parseTranscript(tPath, cwd string) (map[int64]transcriptMessage, bool, os.F
 			break
 		}
 	}
-	return out, true, st
+	if validSteps > 0 {
+		return out, transcriptValid, st
+	}
+	if !sawNonBlank {
+		return out, transcriptEmpty, st
+	}
+	return nil, transcriptNone, nil
 }
 
-// Only explicit file tools observed in ACP transcripts are mapped. Shell
-// commands and MCP calls remain opaque; their text is not a file manifest.
+// Only explicit file tools observed in ACP and CLI transcripts are mapped.
+// Shell commands and MCP calls remain opaque; their text is not a file manifest.
 func toolFiles(tool, input, cwd string) []sessions.File {
 	var fields []string
 	op := "change"
@@ -261,10 +300,14 @@ func toolFiles(tool, input, cwd string) []sessions.File {
 		fields = []string{"target_file"}
 	case "write_to_file", "replace_file_content":
 		fields = []string{"TargetFile"}
+	case "write_file", "edit_file":
+		fields = []string{"Path"}
 	case "client_view_file":
 		fields, op = []string{"absolute_path"}, "read"
 	case "view_file":
 		fields, op = []string{"AbsolutePath", "absolute_path"}, "read"
+	case "read_file":
+		fields, op = []string{"Path"}, "read"
 	default:
 		return nil
 	}

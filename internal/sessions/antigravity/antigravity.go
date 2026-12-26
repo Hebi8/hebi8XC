@@ -1,8 +1,8 @@
-// Package antigravity reads Antigravity ACP conversation databases, read-only.
+// Package antigravity reads Antigravity ACP and CLI conversation databases, read-only.
 // Field numbers were checked against the descriptors and history replay in
-// agy_acp_server.par v1.0.0 (92521fc3cbd964bd): gemini_coder.Step and
-// exa.cortex_pb.CortexStep{UserInput,PlannerResponse,Metadata}. No upstream
-// implementation or generated descriptors are copied into this package.
+// agy_acp_server.par v1.0.0 (92521fc3cbd964bd) and live Antigravity CLI blobs:
+// gemini_coder.Step and exa.cortex_pb.CortexStep{UserInput,PlannerResponse,Metadata}.
+// No upstream implementation or generated descriptors are copied into this package.
 package antigravity
 
 import (
@@ -23,10 +23,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const Agent = "antigravity-acp"
+const (
+	Agent    = "antigravity-acp"
+	CLIAgent = "antigravity"
+)
 
 type Index struct {
 	dir        string
+	agent      string
+	reader     string
+	skipID     func(string) bool
 	mu         sync.Mutex
 	cache      map[string]sessions.Session
 	listed     bool
@@ -37,7 +43,25 @@ type Index struct {
 	transcriptParses atomic.Int64 // count of full transcript parses, for tests
 }
 
-func Open(dir string) *Index { return &Index{dir: dir} }
+func Open(dir string) *Index { return &Index{dir: dir, agent: Agent, reader: "acp"} }
+
+func OpenCLI(dir string, skipID func(id string) bool) *Index {
+	return &Index{dir: dir, agent: CLIAgent, reader: "acp", skipID: skipID}
+}
+
+func (x *Index) agentName() string {
+	if x.agent != "" {
+		return x.agent
+	}
+	return Agent
+}
+
+func (x *Index) readerName() string {
+	if x.reader != "" {
+		return x.reader
+	}
+	return "acp"
+}
 
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
@@ -45,6 +69,14 @@ func DefaultPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".gemini", "antigravity-acp", "conversations"), nil
+}
+
+func DefaultCLIPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli", "conversations"), nil
 }
 
 func open(ctx context.Context, path string) (*sql.DB, *sql.Tx, error) {
@@ -119,10 +151,14 @@ func messageText(payload proto, typ int) (proto, string, error) {
 func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	agent := x.agentName()
 	files, err := os.ReadDir(x.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		x.listed = false
 		x.unreadable = nil
+		if agent == CLIAgent {
+			return nil, fmt.Errorf("%w: no Antigravity CLI directory", sessions.ErrNoIndex)
+		}
 		return nil, fmt.Errorf("%w: no Antigravity ACP directory", sessions.ErrNoIndex)
 	}
 	if err != nil {
@@ -141,6 +177,10 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 			continue
 		}
 		name := file.Name()
+		id := strings.TrimSuffix(name, ".db")
+		if x.skipID != nil && x.skipID(id) {
+			continue
+		}
 		path := filepath.Join(x.dir, name)
 		s, cached := x.cache[name]
 		stamp, err := fileStamp(path)
@@ -161,7 +201,7 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 			if unreadable == nil {
 				unreadable = make(map[string]bool)
 			}
-			unreadable[Agent+":"+strings.TrimSuffix(name, ".db")] = true
+			unreadable[agent+":"+id] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -180,7 +220,11 @@ func (x *Index) Sessions(ctx context.Context) ([]sessions.Session, error) {
 func (x *Index) CoversKey(key string) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if !strings.HasPrefix(key, Agent+":") || !x.listed {
+	id, ok := strings.CutPrefix(key, x.agentName()+":")
+	if !ok || !x.listed {
+		return false
+	}
+	if x.skipID != nil && x.skipID(id) {
 		return false
 	}
 	return !x.unreadable[key]
@@ -188,8 +232,9 @@ func (x *Index) CoversKey(key string) bool {
 
 func fileStamp(path string) (string, error) {
 	var stamp string
-	// Include WAL changes: the main db's stat alone misses active sessions.
-	for i, file := range []string{path, path + "-wal", transcriptPath(path), strings.TrimSuffix(path, ".db") + ".meta"} {
+	// Include WAL changes and both transcript candidates: the main db's stat
+	// alone misses active sessions and transcript_full.jsonl creation/removal.
+	for i, file := range []string{path, path + "-wal", transcriptFullPath(path), transcriptPath(path), strings.TrimSuffix(path, ".db") + ".meta"} {
 		st, err := os.Stat(file)
 		if i > 0 && errors.Is(err, os.ErrNotExist) {
 			continue
@@ -231,24 +276,193 @@ func title(text proto) (string, error) {
 	return string(out), nil
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+func isRootPath(p string) bool {
+	if p == "" || p == "/" || p == `\` {
+		return true
+	}
+	if len(p) == 2 && isASCIIAlpha(p[0]) && p[1] == ':' {
+		return true
+	}
+	if len(p) == 3 && isASCIIAlpha(p[0]) && p[1] == ':' && (p[2] == '/' || p[2] == '\\') {
+		return true
+	}
+	return false
+}
+
+func decodeFileURI(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var p string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Scheme, "file") {
+			return ""
+		}
+		p = u.Path
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			p = "//" + u.Host + p
+		} else if len(p) >= 3 && p[0] == '/' && isASCIIAlpha(p[1]) && p[2] == ':' && (len(p) == 3 || p[3] == '/') {
+			p = p[1:]
+		}
+	} else if strings.HasPrefix(raw, "/") || (len(raw) >= 3 && isASCIIAlpha(raw[0]) && raw[1] == ':' && (raw[2] == '/' || raw[2] == '\\')) {
+		p = strings.ReplaceAll(raw, `\`, "/")
+	} else {
+		return ""
+	}
+	for len(p) > 1 && strings.HasSuffix(p, "/") {
+		if len(p) == 3 && isASCIIAlpha(p[0]) && p[1] == ':' {
+			break
+		}
+		p = p[:len(p)-1]
+	}
+	if p == "" {
+		return ""
+	}
+	return filepath.FromSlash(p)
+}
+
+func readWorkspaceMeta(meta proto) (path, branch string, err error) {
+	var gitPath, gitBranch, firstWSPath, firstField7 string
+	if err := meta.each(1, func(f field) (bool, error) {
+		if f.wire != 2 {
+			return false, errProto
+		}
+		ws := f.data
+		rawWS, err := ws.child(1)
+		if err != nil {
+			return false, err
+		}
+		var wsStr string
+		if rawWS.size > 0 {
+			wsStr, _, err = rawWS.text(4096)
+			if err != nil {
+				return false, err
+			}
+		}
+		rawGit, err := ws.child(2)
+		if err != nil {
+			return false, err
+		}
+		var gitStr string
+		if rawGit.size > 0 {
+			gitStr, _, err = rawGit.text(4096)
+			if err != nil {
+				return false, err
+			}
+		}
+		wsDecoded := decodeFileURI(wsStr)
+		gitDecoded := decodeFileURI(gitStr)
+		if gitPath == "" && !isRootPath(gitDecoded) {
+			gitPath = gitDecoded
+			// Field 1.4 holds the branch name (verified against live Antigravity CLI blobs).
+			rawBranch, err := ws.child(4)
+			if err != nil {
+				return false, err
+			}
+			if rawBranch.size > 0 {
+				b, _, err := rawBranch.text(256)
+				if err != nil {
+					return false, err
+				}
+				b = strings.TrimSpace(b)
+				if b != "" && b != "HEAD" {
+					gitBranch = b
+				}
+			}
+		}
+		if firstWSPath == "" && !isRootPath(wsDecoded) {
+			firstWSPath = wsDecoded
+		}
+		return false, nil
+	}); err != nil {
+		return "", "", err
+	}
+	if gitPath != "" {
+		return gitPath, gitBranch, nil
+	}
+	if firstWSPath != "" {
+		return firstWSPath, "", nil
+	}
+	if err := meta.each(7, func(f field) (bool, error) {
+		if f.wire != 2 {
+			return false, errProto
+		}
+		if firstField7 != "" || f.data.size == 0 {
+			return false, nil
+		}
+		raw, _, err := f.data.text(4096)
+		if err != nil {
+			return false, err
+		}
+		if p := decodeFileURI(raw); !isRootPath(p) {
+			firstField7 = p
+		}
+		return false, nil
+	}); err != nil {
+		return "", "", err
+	}
+	return firstField7, "", nil
+}
+
+func readTrajectoryMeta(ctx context.Context, tx *sql.Tx) (createdAt int64, wsPath, branch string, err error) {
+	var size int64
+	err = tx.QueryRowContext(ctx, "SELECT length(data) FROM trajectory_metadata_blob WHERE id = 'main'").Scan(&size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", nil
+	}
+	if err != nil || size == 0 {
+		return 0, "", "", err
+	}
+	meta := blob(ctx, tx, "trajectory_metadata_blob", "data", "main", size)
+	createdAt, err = meta.timestamp(2)
+	if err != nil {
+		return 0, "", "", err
+	}
+	wsPath, branch, err = readWorkspaceMeta(meta)
+	return createdAt, wsPath, branch, err
+}
+
+func resolveCWD(ctx context.Context, tx *sql.Tx, path string) string {
+	if cwd := projectPath(path); cwd != "" {
+		return cwd
+	}
+	_, wsPath, _, err := readTrajectoryMeta(ctx, tx)
+	if err != nil {
+		return ""
+	}
+	return wsPath
+}
+
 func (x *Index) session(ctx context.Context, name string) (sessions.Session, error) {
 	path := filepath.Join(x.dir, name)
-	s := sessions.Session{Key: Agent + ":" + strings.TrimSuffix(name, ".db"), Agent: Agent, Reader: "acp"}
+	agent := x.agentName()
+	s := sessions.Session{Key: agent + ":" + strings.TrimSuffix(name, ".db"), Agent: agent, Reader: x.readerName()}
 	db, tx, err := open(ctx, path)
 	if err != nil {
 		return s, err
 	}
 	defer db.Close()
 	defer tx.Rollback()
-	structure, hasTranscript := x.transcript(path)
-	var size int64
-	err = tx.QueryRowContext(ctx, "SELECT length(data) FROM trajectory_metadata_blob WHERE id = 'main'").Scan(&size)
-	if err == nil {
-		s.CreatedAt, err = blob(ctx, tx, "trajectory_metadata_blob", "data", "main", size).timestamp(2)
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	metaCreated, metaPath, metaBranch, err := readTrajectoryMeta(ctx, tx)
+	if err != nil {
 		return s, err
 	}
+	s.CreatedAt = metaCreated
+	s.ProjectPath = projectPath(path)
+	if s.ProjectPath == "" {
+		s.ProjectPath = metaPath
+	}
+	if s.ProjectPath != "" {
+		s.Project = filepath.Base(s.ProjectPath)
+	}
+	s.Branch = metaBranch
+	structure, tState := x.transcript(path, s.ProjectPath)
 	rows, err := tx.QueryContext(ctx, "SELECT idx, step_type, coalesce(length(metadata),0), coalesce(length(step_payload),0) FROM steps ORDER BY idx")
 	if err != nil {
 		return s, err
@@ -317,6 +531,7 @@ func (x *Index) session(ctx context.Context, name string) (sessions.Session, err
 	if err := rows.Err(); err != nil {
 		return s, err
 	}
+	hasTranscript := tState == transcriptValid || (tState == transcriptEmpty && s.Messages == 0)
 	if hasTranscript {
 		s.Structure = 2
 		s.ToolCalls = &calls
@@ -331,10 +546,6 @@ func (x *Index) session(ctx context.Context, name string) (sessions.Session, err
 		s.UpdatedAt = s.CreatedAt
 	}
 	s.UpdatedAt = max(s.UpdatedAt, s.CreatedAt)
-	s.ProjectPath = projectPath(path)
-	if s.ProjectPath != "" {
-		s.Project = filepath.Base(s.ProjectPath)
-	}
 
 	return s, nil
 }
@@ -350,9 +561,12 @@ func projectPath(path string) string {
 }
 
 func (x *Index) Messages(ctx context.Context, key string, after int64, limit, budget int) ([]sessions.Message, bool, error) {
-	id, ok := strings.CutPrefix(key, Agent+":")
+	id, ok := strings.CutPrefix(key, x.agentName()+":")
 	// Keys come from peers as well as our feed: never allow a path as an id.
 	if !ok || id == "" || strings.ContainsAny(id, "/\\:") || id == "." || id == ".." {
+		return nil, false, sessions.ErrNotFound
+	}
+	if x.skipID != nil && x.skipID(id) {
 		return nil, false, sessions.ErrNotFound
 	}
 	path := filepath.Join(x.dir, id+".db")
@@ -365,7 +579,8 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 	}
 	defer db.Close()
 	defer tx.Rollback()
-	structure, hasTranscript := x.transcript(path)
+	structure, tState := x.transcript(path, resolveCWD(ctx, tx, path))
+	hasTranscript := tState == transcriptValid
 	limit = max(1, min(limit, sessions.MaxPage))
 	budget = min(budget, sessions.PageBudget)
 	rows, err := tx.QueryContext(ctx, `SELECT idx,step_type,coalesce(length(metadata),0),coalesce(length(step_payload),0)
@@ -431,8 +646,11 @@ func (x *Index) Messages(ctx context.Context, key string, after int64, limit, bu
 // reusing the parsed transcript cache and performing bounded forward/reverse
 // scans over steps without materializing intermediate messages.
 func (x *Index) AroundStart(ctx context.Context, key string, id int64, before int) (firstID, startAfter int64, ok bool, err error) {
-	sid, validKey := strings.CutPrefix(key, Agent+":")
+	sid, validKey := strings.CutPrefix(key, x.agentName()+":")
 	if !validKey || sid == "" || strings.ContainsAny(sid, "/\\:") || sid == "." || sid == ".." {
+		return 0, 0, false, sessions.ErrNotFound
+	}
+	if x.skipID != nil && x.skipID(sid) {
 		return 0, 0, false, sessions.ErrNotFound
 	}
 	path := filepath.Join(x.dir, sid+".db")
@@ -446,7 +664,7 @@ func (x *Index) AroundStart(ctx context.Context, key string, id int64, before in
 	defer db.Close()
 	defer tx.Rollback()
 
-	structure, _ := x.transcript(path)
+	structure, _ := x.transcript(path, resolveCWD(ctx, tx, path))
 	stepIsMessage := func(idx int64, typ int, ps int64) (bool, error) {
 		if len(structure[idx].Calls) > 0 {
 			return true, nil

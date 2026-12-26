@@ -479,6 +479,105 @@ func TestUpCombinesACPAndWake(t *testing.T) {
 	}
 }
 
+func TestUpCombinesCLIAndLegacyWakeSplit(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	ident := &identity.Identity{ID: "desk", Name: "desk"}
+
+	// Pre-populate sessions.db with a pre-upgrade Wake-owned antigravity:legacy row.
+	preStore, err := sessions.OpenStore(filepath.Join(dataDir, node.SessionsFile), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := preStore.SetLocal(ctx, ident.ID, []sessions.Session{
+		{Key: "antigravity:legacy", Agent: "antigravity", Title: "Legacy Wake", Messages: 1, UpdatedAt: 1000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := preStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	wake := waketest.New(t, t.TempDir())
+	wake.Put(waketest.Session{Key: "antigravity:legacy", Agent: "antigravity", Title: "Legacy Wake"}, waketest.Message{Role: "user", Text: "splitneedle from-wake-legacy"})
+	wake.Put(waketest.Session{Key: "antigravity:cli-new", Agent: "antigravity", Title: "Wake Stale Copy"}, waketest.Message{Role: "user", Text: "splitneedle from-wake-stale"})
+
+	cliRoot := t.TempDir()
+	cliDir := filepath.Join(cliRoot, "conversations")
+	if err := os.MkdirAll(cliDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// CLI dir has both legacy.db (must be skipped!) and cli-new.db (must be read natively!).
+	legacyDB := acptest.New(t, cliDir, "legacy")
+	legacyDB.Put(0, "user", "wrong cli override", "", "", 2000)
+
+	newDB := acptest.New(t, cliDir, "cli-new")
+	wsDir := filepath.Join(t.TempDir(), "cli-app")
+	wsSlash := filepath.ToSlash(wsDir)
+	wsURI := "file://" + wsSlash
+	if !strings.HasPrefix(wsSlash, "/") {
+		wsURI = "file:///" + wsSlash
+	}
+	ws := acptest.Bytes(1, acptest.Join(
+		acptest.Bytes(1, []byte(wsURI)),
+		acptest.Bytes(2, []byte(wsURI)),
+		acptest.Bytes(4, []byte("dev")),
+	))
+	newDB.TrajectoryMeta(ws)
+	newDB.Put(0, "user", "splitneedle from-cli-native", "", "", 3000)
+	newDB.Put(1, "assistant", "patched parser", "", "cli-model", 3100)
+	newDB.TranscriptFull(
+		map[string]any{"step_index": 0, "type": "USER_INPUT", "content": "splitneedle from-cli-native"},
+		map[string]any{"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": "deep check", "tool_calls": []any{
+			map[string]any{"name": "edit_file", "args": map[string]any{"Path": "pkg/parser.go"}},
+		}},
+		map[string]any{"step_index": 2, "type": "GENERIC", "content": "ok", "status": "DONE"},
+	)
+
+	svc, closeAll, err := openSessions(dataDir, upOptions{
+		wakeDB: wake.Path,
+		acpDir: filepath.Join(t.TempDir(), "no-acp"),
+		cliDir: cliDir,
+	}, ident, slogTo(new(bytes.Buffer)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll()
+	svc.SyncLocal(ctx)
+
+	// Legacy session remains on Wake.
+	pgLegacy, err := svc.LocalMessages(ctx, "antigravity:legacy", 0, 10)
+	if err != nil || len(pgLegacy.Messages) != 1 || pgLegacy.Messages[0].Text != "splitneedle from-wake-legacy" {
+		t.Fatalf("legacy session = %+v, %v", pgLegacy, err)
+	}
+	// New CLI session comes natively from CLI with trajectory metadata + transcript_full.jsonl.
+	pgCLI, err := svc.LocalMessages(ctx, "antigravity:cli-new", 0, 10)
+	if err != nil || len(pgCLI.Messages) != 2 || pgCLI.Messages[0].Text != "splitneedle from-cli-native" || pgCLI.Messages[1].Thinking != "deep check" {
+		t.Fatalf("CLI session = %+v, %v", pgCLI, err)
+	}
+	sessCLI, _, ok, err := svc.Store.Lookup(ctx, ident.ID, "antigravity:cli-new")
+	wantFile := filepath.Join(wsDir, "pkg/parser.go")
+	if err != nil || !ok || sessCLI.Reader != "acp" || sessCLI.Project != "cli-app" || sessCLI.Branch != "dev" || len(sessCLI.Files) != 1 || sessCLI.Files[0] != wantFile {
+		t.Fatalf("stored CLI metadata = %+v ok=%v err=%v (want file %q)", sessCLI, ok, err, wantFile)
+	}
+	// Search hits each session once with zero Wake double-hit on antigravity:cli-new.
+	sr, err := svc.LocalSearch(ctx, sessions.SearchQuery{Terms: []string{"splitneedle"}, Limit: 50})
+	if err != nil || len(sr.Hits) != 2 {
+		t.Fatalf("LocalSearch = %+v, %v", sr, err)
+	}
+	// Deleting cli-new.db deletes antigravity:cli-new without resurrecting Wake's stale copy.
+	if err := newDB.SQL.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(newDB.Path); err != nil {
+		t.Fatal(err)
+	}
+	svc.SyncLocal(ctx)
+	if _, _, ok, err := svc.Store.Lookup(ctx, ident.ID, "antigravity:cli-new"); err != nil || ok {
+		t.Fatalf("deleted CLI session resurrected from Wake: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestShowStructuredJSON(t *testing.T) {
 	desk, laptop, d := twoMachines(t)
 	d.Structure("claude:a1", 2, sessions.Message{Thinking: "consider the edge", Calls: []sessions.Call{

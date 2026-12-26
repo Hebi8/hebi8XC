@@ -279,6 +279,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	defaultACPPath = func() (string, error) { return filepath.Join(acpRoot, "missing"), nil }
+	defaultCLIPath = func() (string, error) { return filepath.Join(acpRoot, "missing-cli"), nil }
 	code := m.Run()
 	os.RemoveAll(acpRoot)
 	os.Exit(code)

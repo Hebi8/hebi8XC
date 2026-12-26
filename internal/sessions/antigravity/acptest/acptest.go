@@ -82,10 +82,27 @@ func (d *DB) Put(idx int64, role, text, modified, model string, ms int64) {
 	d.Exec("INSERT OR REPLACE INTO steps VALUES (?, ?, 3, ?, ?)", idx, typ, meta, payload)
 }
 
+// TrajectoryMeta sets trajectory_metadata_blob.data for id='main'.
+func (d *DB) TrajectoryMeta(data []byte) {
+	d.t.Helper()
+	d.Exec("INSERT OR REPLACE INTO trajectory_metadata_blob VALUES ('main', ?)", data)
+}
+
 // Transcript writes fictional step records beside the conversation database.
 func (d *DB) Transcript(steps ...any) {
 	d.t.Helper()
-	path := filepath.Join(filepath.Dir(filepath.Dir(d.Path)), "brain", filepath.Base(d.Path[:len(d.Path)-3]), ".system_generated", "logs", "transcript.jsonl")
+	d.writeTranscript("transcript.jsonl", steps...)
+}
+
+// TranscriptFull writes fictional untruncated step records beside the conversation database.
+func (d *DB) TranscriptFull(steps ...any) {
+	d.t.Helper()
+	d.writeTranscript("transcript_full.jsonl", steps...)
+}
+
+func (d *DB) writeTranscript(filename string, steps ...any) {
+	d.t.Helper()
+	path := filepath.Join(filepath.Dir(filepath.Dir(d.Path)), "brain", filepath.Base(d.Path[:len(d.Path)-3]), ".system_generated", "logs", filename)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		d.t.Fatal(err)
 	}

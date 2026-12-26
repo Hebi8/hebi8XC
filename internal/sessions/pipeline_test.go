@@ -314,4 +314,29 @@ func TestCombinedAroundStartRoutingAndHiddenDuplicate(t *testing.T) {
 	if fID, after, ok, err := plainComb.AroundStart(ctx, "codex:any", 10, 2); err != nil || ok || fID != 0 || after != 0 {
 		t.Fatalf("non-AroundStarter fallback = (%d, %d, %v, %v), want (0, 0, false, nil)", fID, after, ok, err)
 	}
+
+	// CLI total ownership routing for AroundStart: legacy stays on Wake, new routes to CLI only.
+	cliSrc := &mockAroundSource{memSource: newSource()}
+	wakeSrc.put("antigravity:legacy1", "Wake Legacy", 1000, "lw1", "lw2", "lw3")
+	wakeSrc.put("antigravity:cli1", "Wake Stale Dup", 1000, "dup1")
+	cliSrc.put("antigravity:cli1", "CLI Native", 2000, "c1", "c2", "c3", "c4")
+	splitComb := &Combined{
+		Wake:       wakeSrc,
+		ACP:        acpSrc,
+		CLI:        cliSrc,
+		LegacyWake: map[string]bool{"antigravity:legacy1": true},
+	}
+	fID, after, ok, err = splitComb.AroundStart(ctx, "antigravity:legacy1", 8, 1)
+	if err != nil || !ok || fID != 6 || after != 6 {
+		t.Fatalf("split AroundStart legacy = (%d, %d, %v, %v), want (6, 6, true, nil)", fID, after, ok, err)
+	}
+	fID, after, ok, err = splitComb.AroundStart(ctx, "antigravity:cli1", 4, 1)
+	if err != nil || !ok || fID != 1 || after != 2 {
+		t.Fatalf("split AroundStart cli = (%d, %d, %v, %v), want (1, 2, true, nil)", fID, after, ok, err)
+	}
+	// Missing CLI key must NOT fall back to Wake's duplicate.
+	cliSrc.remove("antigravity:cli1")
+	if fID, after, ok, err := splitComb.AroundStart(ctx, "antigravity:cli1", 1, 1); err != nil || ok || fID != 0 || after != 0 {
+		t.Fatalf("deleted CLI AroundStart fell back to Wake: (%d, %d, %v, %v)", fID, after, ok, err)
+	}
 }

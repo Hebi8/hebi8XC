@@ -422,6 +422,60 @@ func (s *Store) HasLocalFeed(ctx context.Context, self string) (bool, error) {
 	return exists, err
 }
 
+// FreezeLegacyWakeAntigravity snapshots node self's existing non-ACP
+// antigravity:* session keys (including deleted tombstones) once into
+// meta['legacy_wake_antigravity'] so pre-upgrade Wake sessions retain their
+// Wake ownership and message IDs while all other antigravity:* keys route
+// permanently to the native Antigravity CLI reader.
+func (s *Store) FreezeLegacyWakeAntigravity(ctx context.Context, self string) (map[string]bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'legacy_wake_antigravity'`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		rows, err := tx.QueryContext(ctx,
+			`SELECT key FROM sessions WHERE node = ? AND key GLOB 'antigravity:*' AND (deleted = 1 OR reader <> 'acp') ORDER BY key`,
+			self)
+		if err != nil {
+			return nil, err
+		}
+		var keys []string
+		for rows.Next() {
+			var k string
+			if err := rows.Scan(&k); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			keys = append(keys, k)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+		raw = strings.Join(keys, "\n")
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meta(k, v) VALUES ('legacy_wake_antigravity', ?)`, raw); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		if line != "" {
+			out[line] = true
+		}
+	}
+	return out, nil
+}
+
 func upsert(ctx context.Context, tx *sql.Tx, node string, sess Session, rev int64, p string) error {
 	tokens, _ := json.Marshal(sess.Tokens)
 	files, _ := json.Marshal(sess.Files)

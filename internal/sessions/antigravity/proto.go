@@ -22,16 +22,15 @@ type field struct {
 	data  proto
 }
 
-func (p proto) find(number uint64) (field, error) {
-	var found field
+func (p proto) each(number uint64, fn func(field) (stop bool, err error)) error {
 	for pos := int64(0); pos < p.size; {
 		b, err := p.read(p.offset+pos, min(20, p.size-pos))
 		if err != nil {
-			return field{}, err
+			return err
 		}
 		tag, n := binary.Uvarint(b)
 		if n <= 0 || tag>>3 == 0 || tag>>3 > (1<<29)-1 {
-			return field{}, errProto
+			return errProto
 		}
 		pos += int64(n)
 		f := field{wire: tag & 7}
@@ -40,7 +39,7 @@ func (p proto) find(number uint64) (field, error) {
 		case 0, 2:
 			v, m := binary.Uvarint(b[n:])
 			if m <= 0 {
-				return field{}, errProto
+				return errProto
 			}
 			pos += int64(m)
 			if f.wire == 0 {
@@ -53,18 +52,30 @@ func (p proto) find(number uint64) (field, error) {
 		case 5:
 			length = 4
 		default:
-			return field{}, errProto
+			return errProto
 		}
 		if length > uint64(p.size-pos) {
-			return field{}, errProto
+			return errProto
 		}
 		f.data = proto{read: p.read, offset: p.offset + pos, size: int64(length)}
 		pos += int64(length)
 		if tag>>3 == number {
-			found = f
+			stop, err := fn(f)
+			if err != nil || stop {
+				return err
+			}
 		}
 	}
-	return found, nil
+	return nil
+}
+
+func (p proto) find(number uint64) (field, error) {
+	var found field
+	err := p.each(number, func(f field) (bool, error) {
+		found = f
+		return false, nil
+	})
+	return found, err
 }
 
 func (p proto) child(number uint64) (proto, error) {

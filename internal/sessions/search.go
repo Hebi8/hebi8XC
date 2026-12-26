@@ -678,7 +678,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 	hasPublishedForSource := func(srcIdx int) bool {
 		if q.LocalSessions != nil {
 			for _, sess := range q.LocalSessions {
-				if sourceIndex(sess.Key) != srcIdx {
+				if c.sourceIndex(sess.Key) != srcIdx {
 					continue
 				}
 				if !q.SessionMatch(sess) {
@@ -695,7 +695,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			return false
 		}
 		for key := range q.AllowedKeys {
-			if sourceIndex(key) == srcIdx {
+			if c.sourceIndex(key) == srcIdx {
 				return true
 			}
 		}
@@ -726,10 +726,19 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			if q.LocalSessions != nil {
 				sourceQuery.LocalSessions = []Session{}
 				for _, sess := range q.LocalSessions {
-					if sourceIndex(sess.Key) == i {
+					if c.sourceIndex(sess.Key) == i {
 						sourceQuery.LocalSessions = append(sourceQuery.LocalSessions, sess)
 					}
 				}
+			}
+			if q.AllowedKeys != nil {
+				allowed := make(map[string]int64)
+				for key, rev := range q.AllowedKeys {
+					if c.sourceIndex(key) == i {
+						allowed[key] = rev
+					}
+				}
+				sourceQuery.AllowedKeys = allowed
 			}
 			sc, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
@@ -762,8 +771,16 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 		if v.r.Partial && v.r.ScannedSince == 0 {
 			unknownCoverage = true
 		}
-		out.Hits = append(out.Hits, v.r.Hits...)
-		out.Sessions = append(out.Sessions, v.r.Sessions...)
+		for _, h := range v.r.Hits {
+			if c.sourceIndex(h.Key) == v.i {
+				out.Hits = append(out.Hits, h)
+			}
+		}
+		for _, g := range v.r.Sessions {
+			if c.sourceIndex(g.Key) == v.i {
+				out.Sessions = append(out.Sessions, g)
+			}
+		}
 		out.Partial = out.Partial || v.r.Partial
 		out.More = out.More || v.r.More
 		out.ScannedSince = max(out.ScannedSince, v.r.ScannedSince)
