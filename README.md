@@ -193,7 +193,7 @@ Things to know:
 - Without network, a node keeps using the keys it fetched last and says in its log how old they are.
 - State lives in the data directory (`--data-dir`, default `hebi8xc` under the OS config directory, e.g. `~/.config/hebi8xc`). The node name defaults to the host name; `h8c name` shows and changes it.
 
-More in [docs/design.md](docs/design.md). What was checked about GitHub is in [docs/github-roster.md](docs/github-roster.md).
+More in [docs/design/README.md](docs/design/README.md). What was checked about GitHub is in [docs/github-roster.md](docs/github-roster.md).
 
 ### Search sessions and read around a hit
 
@@ -204,7 +204,7 @@ h8c search --file store.go --op any --failed --json
 h8c show desk/codex:example --around 41 --rev 7 --before 8 --after 2 --json
 ```
 
-Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
+Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design/03-archive-and-search.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
 
 ## License
 

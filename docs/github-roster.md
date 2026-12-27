@@ -1,6 +1,6 @@
 # GitHub as the roster: verified facts
 
-The roster of a logged-in node is the list of SSH signing keys on the user's GitHub account: `h8c login` registers the node's public key there once, and every node reads the account's signing keys. How `h8c` does this is in [design.md](design.md#github-roster). This file records what was checked about GitHub and where it is documented.
+The roster of a logged-in node is the list of SSH signing keys on the user's GitHub account: `h8c login` registers the node's public key there once, and every node reads the account's signing keys. How `h8c` does this is in [design/01-mesh-and-trust.md](design/01-mesh-and-trust.md#github-roster). This file records what was checked about GitHub and where it is documented.
 
 Everything below was checked on 2026-10-11 against the linked GitHub documentation. "Tested" means the call was also made that day against github.com. The tests that write, registering and deleting a signing key, were done with the project's GitHub App on its owner's account, with a key made for the test.
 
