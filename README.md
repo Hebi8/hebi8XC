@@ -206,6 +206,14 @@ h8c show desk/codex:example --around 41 --rev 7 --before 8 --after 2 --json
 
 Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design/03-archive-and-search.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
 
+## Ecosystem & Companion Layers
+
+`hebi8XC` is the standalone raw session archive layer in a decoupled three-repository stack:
+
+- **[`Hebi8/hebi8XC`](https://github.com/Hebi8/hebi8XC) (`h8c`)** — Zero-server multi-node raw session archive and search mesh. Indexes local CLI agent sessions (Wake, Antigravity CLI/ACP) and accepts local `POST /v1/sessions/webchat` ingestion over `control.sock`.
+- **[`Hebi8/h8c-webchat`](https://github.com/Hebi8/h8c-webchat) (`h8c-webchat`)** — Optional standalone browser WebChat capture sidecar (Chrome/Safari extension + loopback bridge on `127.0.0.1:17890`) that feeds ChatGPT, Claude, and Gemini web conversations directly into `h8c`'s `control.sock`.
+- **[`Hebi8/hebi8-spine`](https://github.com/Hebi8/hebi8-spine) (`h8s` & `Spine.app`)** — Upper universal subject and continuity layer (`h8s` CLI/MCP) and unified macOS `Spine.app` desktop workbench (`Spine.dmg`). Reads raw transcripts exclusively from `h8c` and can install and manage both `h8c` and `h8c-webchat` via GitHub Releases.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
