@@ -3,6 +3,7 @@ package update
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/Hebi8/hebi8XC/internal/buildinfo"
 )
@@ -39,6 +41,7 @@ type Result struct {
 	CodeSignIdentity string   `json:"codesign_identity,omitempty"`
 	ServiceAction    string   `json:"service_action,omitempty"`
 	ServiceName      string   `json:"service_name,omitempty"`
+	SkillsRefreshed  []string `json:"skills_refreshed,omitempty"`
 	Notes            []string `json:"notes,omitempty"`
 	Warnings         []string `json:"warnings,omitempty"`
 }
@@ -63,16 +66,17 @@ type Updater struct {
 	GOOS           string
 	GOARCH         string
 
-	ExecPath     func() (string, error)
-	RunCmd       CmdRunner
-	CheckRunning func(ctx context.Context) (bool, error)
-	GetUID       func() int
-	GetPID       func() int
-	Rename       func(oldpath, newpath string) error
-	Remove       func(path string) error
-	EvalSymlinks func(path string) (string, error)
-	SyncDir      func(dir string) error
-	LookupEnv    func(key string) (string, bool)
+	ExecPath      func() (string, error)
+	RunCmd        CmdRunner
+	CheckRunning  func(ctx context.Context) (bool, error)
+	RefreshSkills func(ctx context.Context, execPath string) ([]string, error)
+	GetUID        func() int
+	GetPID        func() int
+	Rename        func(oldpath, newpath string) error
+	Remove        func(path string) error
+	EvalSymlinks  func(path string) (string, error)
+	SyncDir       func(dir string) error
+	LookupEnv     func(key string) (string, bool)
 
 	MaxChecksumsBytes int64
 	MaxArchiveBytes   int64
@@ -81,12 +85,39 @@ type Updater struct {
 
 // New returns an Updater configured with production defaults.
 func New(dataDir, controlSocket string) *Updater {
-	return &Updater{
+	u := &Updater{
 		Repo:          DefaultRepo,
 		APIBase:       DefaultAPIBase,
 		DataDir:       dataDir,
 		ControlSocket: controlSocket,
 	}
+	u.RefreshSkills = u.defaultRefreshSkills
+	return u
+}
+
+func (u *Updater) defaultRefreshSkills(ctx context.Context, execPath string) ([]string, error) {
+	refreshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	stdout, stderr, err := u.runCmd(refreshCtx, execPath, "setup", "--refresh", "--json")
+	if err != nil {
+		return nil, formatCmdError("running "+filepath.Base(execPath)+" setup --refresh --json", stderr, err)
+	}
+	var parsed struct {
+		Clients []struct {
+			Name    string `json:"name"`
+			Changed bool   `json:"changed"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+		return nil, fmt.Errorf("decoding skill refresh output: %w", err)
+	}
+	var refreshed []string
+	for _, c := range parsed.Clients {
+		if c.Changed && c.Name != "" {
+			refreshed = append(refreshed, c.Name)
+		}
+	}
+	return refreshed, nil
 }
 
 func (u *Updater) goos() string {
@@ -320,6 +351,15 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 	}
 	swapped = true
 	res.Updated = true
+
+	if u.RefreshSkills != nil {
+		refreshed, refreshErr := u.RefreshSkills(ctx, execPath)
+		if refreshErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("could not refresh installed agent skills: %v", refreshErr))
+		} else if len(refreshed) > 0 {
+			res.SkillsRefreshed = refreshed
+		}
+	}
 
 	if err := u.maybeRestartService(ctx, execPath, oldExecPath, rel.TagName, opts.NoRestart, &res); err != nil {
 		return res, fmt.Errorf("updated %s to %s, but %w", execPath, rel.TagName, err)

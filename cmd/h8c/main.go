@@ -63,9 +63,19 @@ const usage = `usage: h8c [--data-dir DIR] <command>
   trust add <key>        trust a node's public key by hand (the "key" line of h8c id)
   trust list             list the keys trusted by hand
   trust remove <key|comment|fingerprint>
+  setup [claude|codex|antigravity|all] [--uninstall] [--refresh] [--dry-run] [--json]
+                         install, refresh, or remove the embedded h8c SKILL.md for coding agents
+  enable [claude|codex|antigravity|all] [--dry-run] [--json]
+                         install or update the embedded h8c SKILL.md for coding agents
+  disable [claude|codex|antigravity|all] [--dry-run] [--json]
+                         remove installed h8c SKILL.md files from coding agents
+  service <install|uninstall|start|stop|status> [flags] [--json]
+                         manage the OS background service for h8c
+  uninstall [--purge] [--keep-configs] [--yes] [--dry-run] [--bin PATH] [--json]
+                         remove the h8c service, agent skills, binary, and optionally data directory
   update [--check] [--version TAG] [--force] [--no-restart] [--codesign IDENTITY] [--json]
                          update h8c from GitHub Releases
-  version                show the version, commit and protocol of this h8c
+  version [--json]       show the version, commit and protocol of this h8c
 `
 
 func main() {
@@ -82,7 +92,17 @@ func run(args []string, out io.Writer) error {
 	if err := global.Parse(args); err != nil {
 		return err
 	}
-	if *dataDir == "" {
+	explicitDataDir := false
+	global.Visit(func(f *flag.Flag) {
+		if f.Name == "data-dir" {
+			explicitDataDir = true
+		}
+	})
+	if explicitDataDir {
+		if strings.TrimSpace(*dataDir) == "" {
+			return errors.New("--data-dir cannot be empty")
+		}
+	} else {
 		base, err := os.UserConfigDir()
 		if err != nil {
 			return err
@@ -98,7 +118,7 @@ func run(args []string, out io.Writer) error {
 	case "peers":
 		return listPeers(*dataDir, args[1:], out)
 	case "version":
-		return showVersion(out)
+		return showVersion(args[1:], out)
 	case "web":
 		return webLink(*dataDir, out)
 	case "search":
@@ -115,6 +135,16 @@ func run(args []string, out io.Writer) error {
 		return runMCP(*dataDir, args[1:], out)
 	case "update":
 		return runUpdate(*dataDir, args[1:], out)
+	case "setup":
+		return runSetup(args[1:], out)
+	case "enable":
+		return runEnable(args[1:], out)
+	case "disable":
+		return runDisable(args[1:], out)
+	case "service":
+		return runService(*dataDir, explicitDataDir, args[1:], out)
+	case "uninstall":
+		return runUninstall(*dataDir, explicitDataDir, args[1:], out)
 	case "up", "id", "name", "trust", "login", "roster":
 	default:
 		return fmt.Errorf("unknown command %q\n%s", args[0], usage)
@@ -377,10 +407,30 @@ func webLink(dir string, out io.Writer) error {
 }
 
 // showVersion prints which build this is and which protocol it speaks.
-func showVersion(out io.Writer) error {
+func showVersion(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("h8c version", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("want: h8c version [--json]")
+	}
 	commit := buildinfo.Commit()
 	if commit == "" {
 		commit = "unknown"
+	}
+	if *asJSON {
+		return printJSON(out, struct {
+			Version  string `json:"version"`
+			Commit   string `json:"commit"`
+			Protocol int    `json:"protocol"`
+		}{
+			Version:  buildinfo.Version(),
+			Commit:   commit,
+			Protocol: node.Protocol,
+		})
 	}
 	fmt.Fprintf(out, "h8c %s\ncommit %s\nprotocol %d\n", buildinfo.Version(), commit, node.Protocol)
 	return nil

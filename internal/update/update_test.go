@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -394,6 +395,93 @@ func TestWindowsZipSwapFallbackRollbackAndRestart(t *testing.T) {
 		}
 		if res, err := u.Run(context.Background(), Options{}); err != nil || res.ServiceAction != "skipped" || len(*cmds) != 1 || len(res.Warnings) == 0 {
 			t.Fatalf("expected skipped with warning and no restart call; res=%+v cmds=%v err=%v", res, *cmds, err)
+		}
+	})
+}
+
+func TestUpdateSkillRefreshHook(t *testing.T) {
+	srv := newFakeReleaseServer(t)
+	newBin := []byte("#!/bin/sh\necho h8c v0.3.0\n")
+	srv.addRelease("v0.3.0", "linux", "amd64", makeTarGz(t, []tarEntry{{name: "h8c", body: newBin, mode: 0o755}}), nil, false, false)
+
+	newWiredUpdater := func(t *testing.T, curVer string, runCmd CmdRunner) (*Updater, string) {
+		t.Helper()
+		dir := t.TempDir()
+		execPath := writeFakeBinary(t, dir, "h8c", "old-bin")
+		u := New(filepath.Join(dir, "data"), filepath.Join(dir, "data", "control.sock"))
+		u.APIBase = srv.server.URL
+		u.HTTPClient = srv.server.Client()
+		u.DownloadClient = srv.server.Client()
+		u.AllowLoopbackHTTP = true
+		u.CurrentVersion = curVer
+		u.GOOS = "linux"
+		u.GOARCH = "amd64"
+		u.ExecPath = func() (string, error) { return execPath, nil }
+		u.CheckRunning = func(context.Context) (bool, error) { return false, nil }
+		u.SyncDir = func(string) error { return nil }
+		u.RunCmd = runCmd
+		return u, execPath
+	}
+
+	t.Run("New wires default RefreshSkills invoking swapped executable", func(t *testing.T) {
+		var calls []recordedCmd
+		var execPath string
+		u, ep := newWiredUpdater(t, "v0.2.0", func(_ context.Context, name string, args ...string) (string, string, error) {
+			calls = append(calls, recordedCmd{name: name, args: append([]string(nil), args...)})
+			if name == execPath {
+				return `{"changed":true,"dry_run":false,"clients":[{"name":"claude","changed":true,"installed":true},{"name":"codex","changed":false,"installed":false},{"name":"antigravity","changed":true,"installed":true}]}`, "", nil
+			}
+			return "ActiveState=inactive\n", "", nil
+		})
+		execPath = ep
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatalf("update failed: %v", err)
+		}
+		if !res.Updated || len(res.Warnings) != 0 {
+			t.Fatalf("unexpected res: %+v", res)
+		}
+		if strings.Join(res.SkillsRefreshed, ",") != "claude,antigravity" {
+			t.Errorf("SkillsRefreshed = %v, want [claude antigravity]", res.SkillsRefreshed)
+		}
+		if len(calls) != 1 || calls[0].name != execPath || strings.Join(calls[0].args, " ") != "setup --refresh --json" {
+			t.Errorf("unexpected skill refresh command: %v", calls)
+		}
+	})
+
+	t.Run("downgrade binary lacking setup produces non-fatal warning", func(t *testing.T) {
+		var execPath string
+		u, ep := newWiredUpdater(t, "v0.2.0", func(_ context.Context, name string, _ ...string) (string, string, error) {
+			if name == execPath {
+				return "", `h8c: unknown command "setup"`, errors.New("exit status 1")
+			}
+			return "ActiveState=inactive\n", "", nil
+		})
+		execPath = ep
+		res, err := u.Run(context.Background(), Options{NoRestart: true})
+		if err != nil {
+			t.Fatalf("update should succeed despite skill refresh failure: %v", err)
+		}
+		if !res.Updated || len(res.SkillsRefreshed) != 0 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "unknown command") {
+			t.Fatalf("expected non-fatal warning, got res=%+v", res)
+		}
+	})
+
+	t.Run("check mode and already-up-to-date skip RefreshSkills", func(t *testing.T) {
+		called := 0
+		u, _ := newWiredUpdater(t, "v0.2.0", func(context.Context, string, ...string) (string, string, error) {
+			called++
+			return "", "", nil
+		})
+		if _, err := u.Run(context.Background(), Options{Check: true}); err != nil {
+			t.Fatal(err)
+		}
+		u.CurrentVersion = "v0.3.0"
+		if _, err := u.Run(context.Background(), Options{}); err != nil {
+			t.Fatal(err)
+		}
+		if called != 0 {
+			t.Errorf("RefreshSkills invoked %d times when no binary was replaced", called)
 		}
 	})
 }

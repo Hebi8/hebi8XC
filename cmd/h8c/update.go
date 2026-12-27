@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"github.com/Hebi8/hebi8XC/internal/node"
@@ -68,6 +69,9 @@ func writeUpdateSummary(out io.Writer, res update.Result) {
 		fmt.Fprintf(out, "updated h8c %s -> %s (%s)\n", res.CurrentVersion, res.TargetVersion, res.Executable)
 		if res.CodeSigned {
 			fmt.Fprintf(out, "signed with %q\n", res.CodeSignIdentity)
+		}
+		if len(res.SkillsRefreshed) > 0 {
+			fmt.Fprintf(out, "refreshed agent skills: %s\n", strings.Join(res.SkillsRefreshed, ", "))
 		}
 		if res.ServiceAction == "restarted" && res.ServiceName != "" {
 			fmt.Fprintf(out, "restarted %s\n", res.ServiceName)

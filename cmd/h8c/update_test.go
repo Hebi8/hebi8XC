@@ -136,4 +136,17 @@ func TestUpdateCLI(t *testing.T) {
 	if err := run([]string{"--data-dir", missingDataDir, "update", "extra"}, &errOut); err == nil {
 		t.Error("h8c update with unexpected positional arg succeeded")
 	}
+
+	// Summary includes refreshed agent skills when populated.
+	var sumBuf bytes.Buffer
+	writeUpdateSummary(&sumBuf, update.Result{
+		CurrentVersion:  "v0.1.0",
+		TargetVersion:   "v0.2.0",
+		Updated:         true,
+		Executable:      execPath,
+		SkillsRefreshed: []string{"claude", "codex"},
+	})
+	if !strings.Contains(sumBuf.String(), "refreshed agent skills: claude, codex") {
+		t.Errorf("summary missing refreshed agent skills line:\n%s", sumBuf.String())
+	}
 }

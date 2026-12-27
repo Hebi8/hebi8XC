@@ -1,6 +1,37 @@
 # Running a node all the time
 
-`h8c up` runs in the foreground. To have a node start with the machine, give it to the system's own service manager. The three setups below are the ones in use on real machines since 2026-10-13. `h8c` has no command that installs them yet.
+`h8c up` runs in the foreground. To have a node start with the machine, give it to the system's own service manager with `h8c service install` (or write the equivalent unit files by hand below). The three service definitions match the setups in use on real machines since 2026-10-13.
+
+## Quick setup with `h8c service`
+
+After placing `h8c` somewhere stable (and optional `wake-cli` next to it or on `PATH`), running `h8c name <name>` if desired, and completing `h8c login`:
+
+```sh
+h8c service install                                     # install and start the OS service
+h8c service install --archive --web none                # headless archive node without the web page
+h8c service install --peer desk --listen :4892          # add static peers or custom listen address
+h8c service install --bin /path/to/h8c --no-start       # write the unit without starting it
+h8c service install --dry-run --json                    # preview planned service configuration
+h8c service status [--json]                             # check installed, loaded, and control.sock status
+h8c service start|stop [--json]                         # start or stop the installed service
+h8c service uninstall [--dry-run] [--json]              # stop and remove the service definition
+```
+
+- When `--wake-cli` is omitted, `h8c service install` checks `<dir-of-h8c>/wake-cli` (`wake-cli.exe` on Windows) first and then `PATH`; if neither exists, `--wake-cli` is omitted.
+- When global `h8c --data-dir DIR service install` is passed, `--data-dir <abs-dir>` is written before `up` in the service command line so both `h8c` and `h8c update` match it.
+- `--web` is validated at install time (`127.0.0.1`, `localhost`, `[::1]` with a port, or `none`) so invalid addresses fail immediately instead of crash-looping in the background.
+
+## Uninstalling `h8c`
+
+```sh
+h8c uninstall [--dry-run] [--json]                      # stop/remove service, agent skills, and binary; keeps data dir
+h8c uninstall --keep-configs                            # keep installed agent SKILL.md files
+h8c uninstall --purge [--yes]                           # also delete data dir (node.key, sessions.db)
+```
+
+Without `--purge`, `h8c uninstall` preserves the data directory (`node.key` and `sessions.db`). If an installed OS service points to a different `h8c` binary path, `h8c uninstall` warns and leaves that other service intact. `--purge` refuses protected system/home directories, requires `--yes` when stdin is not a terminal, and refuses to delete a data directory while a local `h8c up` node is still running in it.
+
+## Prerequisites and manual service details
 
 On every platform, first:
 
@@ -121,7 +152,7 @@ h8c update --version v0.1.0     # install a specific release tag (including prer
 h8c update --no-restart         # replace the binary without restarting the running service
 ```
 
-`h8c update` verifies the archive against `checksums.txt` before unpacking, swaps the binary safely (using an atomic rename on POSIX and a `.old` rename with rollback on Windows while `h8c.exe` is running), and restarts only the matching OS service manager unit (`h8c.service`, `io.github.hebi8.h8c`, or `"hebi8XC node"`). It never spawns `h8c up` directly; if a Linux system unit or an unmanaged foreground node is running, it prints a reminder instead. On macOS, official release archives carry a consistent signature (`io.github.hebi8.h8c`): if the installed binary has a non-adhoc certificate signature, `h8c update` first verifies the staged binary against the installed binary's designated requirement (`codesign -d -r-` and `codesign --verify -R=...`), so updates from official releases keep Documents access intact without needing a local signing key on each Mac. If the staged binary does not satisfy that requirement (for example, when the installed binary uses a different local certificate or the downloaded archive is unsigned) or `--codesign "alice local signing"` is given, it falls back to local `codesign` before swapping, and aborts without touching the existing binary if signing fails.
+`h8c update` verifies the archive against `checksums.txt` before unpacking, swaps the binary safely (using an atomic rename on POSIX and a `.old` rename with rollback on Windows while `h8c.exe` is running), refreshes any already-installed agent `SKILL.md` files by invoking the newly installed binary (`<execPath> setup --refresh --json`, recording a non-fatal warning on older downgrade builds that lack `setup`), and restarts only the matching OS service manager unit (`h8c.service`, `io.github.hebi8.h8c`, or `"hebi8XC node"`). It never spawns `h8c up` directly; if a Linux system unit or an unmanaged foreground node is running, it prints a reminder instead. On macOS, official release archives carry a consistent signature (`io.github.hebi8.h8c`): if the installed binary has a non-adhoc certificate signature, `h8c update` first verifies the staged binary against the installed binary's designated requirement (`codesign -d -r-` and `codesign --verify -R=...`), so updates from official releases keep Documents access intact without needing a local signing key on each Mac. If the staged binary does not satisfy that requirement (for example, when the installed binary uses a different local certificate or the downloaded archive is unsigned) or `--codesign "alice local signing"` is given, it falls back to local `codesign` before swapping, and aborts without touching the existing binary if signing fails.
 
 To replace a binary by hand instead:
 

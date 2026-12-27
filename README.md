@@ -12,7 +12,7 @@ Prebuilt binaries for Linux, macOS and Windows (`amd64` and `arm64`) are publish
 
 ```sh
 h8c update --check   # check whether a newer release exists
-h8c update           # verify SHA-256, replace the binary, and restart the service
+h8c update           # verify SHA-256, replace the binary, refresh installed agent skills, and restart the service
 ```
 
 Or install from source (needs Go 1.27 or newer, no cgo):
@@ -66,14 +66,24 @@ A running node reads the account's node keys from GitHub at start and every hour
 h8c roster           # the trusted keys and where each comes from
 h8c roster refresh   # fetch the GitHub list now
 h8c id               # this node's id, name, key and account
-h8c version          # this build and the protocol it speaks
+h8c version [--json] # this build and the protocol it speaks
 ```
 
 Machines do not have to run the same build. Update them one at a time, in any order: builds that speak the same protocol version work together, and `h8c peers` shows what each machine runs: a release by its version, a build from a checkout by the first characters of its commit (`h8c peers --json` has the whole version). If two ever speak different protocol versions, they still see each other, and `h8c peers` and `h8c sessions` say so with both numbers instead of failing.
 
 ## Running it all the time
 
-`h8c up` stays in the foreground. To start a node with the machine, as a systemd user service, a macOS launch agent or a Windows task at logon, and to replace the binary later: [docs/running-as-a-service.md](docs/running-as-a-service.md).
+`h8c up` stays in the foreground. Install, control, and remove the OS background service (systemd user unit on Linux, LaunchAgent on macOS, or logon Scheduled Task on Windows) directly with `h8c service`:
+
+```sh
+h8c service install             # register and start the OS service (add --archive, --web none, --peer ..., --no-start)
+h8c service status              # check installed, loaded, and control.sock running state
+h8c service start|stop          # start or stop the installed service
+h8c service uninstall           # stop and remove the OS service definition
+h8c uninstall [--purge]         # remove the service, agent skills, binary (and data directory with --purge)
+```
+
+Full service options, manual unit definitions, macOS signing notes, and self-update details: [docs/running-as-a-service.md](docs/running-as-a-service.md).
 
 ## Agent sessions
 
@@ -105,11 +115,12 @@ Sessions of a machine that is off are still listed, as they were when it was las
 
 A machine without Wake still lists and reads the sessions of the others. The index is read-only to `h8c`, and it never leaves the machine as a whole: other nodes get the list of sessions, and the text of a session when someone reads it.
 
-### Archive nodes, forget and MCP
+### Archive nodes, forget, agent skills and MCP
 
 - **Archive nodes (`h8c up --archive`).** An archive node eagerly mirrors online peers' sessions (at 64 KiB call fidelity), accepts outbound push-to-archive over mTLS from machines behind one-way firewalls, keeps copies as `gone` across 30-day agent cleanups, and relays offline reads and searches to light nodes. Multiple archive nodes converge idempotently and back each other up.
 - **Forgetting a session (`h8c forget [NODE/]KEY`).** Purges a session locally and forwards the purge to its origin and known archive peers over mTLS, retrying unreachable peers automatically in later rounds. `forget` is available on the private control socket only, never on the web page or over MCP.
-- **MCP server (`h8c mcp`).** Runs a read-only Model Context Protocol server over stdio backed by the local control socket, exposing `sessions`, `search` and `show` for AI agents.
+- **Agent skill setup (`h8c setup` / `enable` / `disable`).** The canonical `SKILL.md` ([docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md)) is embedded in `h8c`. Run `h8c setup` (or `h8c enable [claude|codex|antigravity|all]`) to install or update `SKILL.md` for detected coding agents (`~/.claude/skills/h8c`, `~/.agents/skills/h8c` for Codex, and `~/.gemini/config/skills/h8c` for Antigravity) without modifying any MCP client configuration files. Use `h8c setup --refresh` to update only already-installed skills (run automatically by `h8c update`) and `h8c disable` to remove them.
+- **MCP server (`h8c mcp`).** Runs a read-only Model Context Protocol server over stdio backed by the local control socket, exposing `sessions`, `search` and `show` for MCP-only hosts.
 
 ## Web
 
@@ -204,7 +215,7 @@ h8c search --file store.go --op any --failed --json
 h8c show desk/codex:example --around 41 --rev 7 --before 8 --after 2 --json
 ```
 
-Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design/03-archive-and-search.md#search-and-anchors). The page has the same search. For agents, [docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md) is a skill to copy into an agent's skill directory.
+Search supports `--tool`, `--kind`, `--errors`, `--agent`, `--project`, `--node`, `--since`, `--until`, and `--limit` (up to 500). Terms are literal text. Every hit has a message id and revision; each node reports live, archive, copies or none. `partial` means the body or required structure was not searched completely; budget exhaustion retains already found hits. Pure Wake filters scan recent session batches; an unreadable Antigravity session is skipped with a counted note. `scanned_since` separately reports thinking/full-input coverage; a side-only row or time limit after indexed body completion does not make the query partial. `--errors --file` includes failed attempts, and date-only `--until` includes that entire day. `--by-session` counts hits before limiting groups. Old copies without a file-structure declaration make file/op queries partial, with affected-session counts in the note. `h8c show KEY` resolves a unique indexed key without a node name. Around compares the revision of the data actually read and exposes `has_before`; `show --all` includes meta messages. See [search semantics, limits and API fields](docs/design/03-archive-and-search.md#search-and-anchors). The page has the same search. For agents, install the embedded skill ([docs/skill/h8c/SKILL.md](docs/skill/h8c/SKILL.md)) with `h8c setup`.
 
 ## Ecosystem & Companion Layers
 
