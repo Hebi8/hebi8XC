@@ -23,10 +23,10 @@ func h8c(t *testing.T, dir string, args ...string) string {
 // The pairing flow from the README, minus the running node: the key line
 // printed by "id" on one machine is what "trust add" takes on the other.
 func TestIDAndTrustCommands(t *testing.T) {
-	devnuc, n100 := t.TempDir(), t.TempDir()
+	desk, laptop := t.TempDir(), t.TempDir()
 
-	id := h8c(t, devnuc, "id")
-	if id != h8c(t, devnuc, "id") {
+	id := h8c(t, desk, "id")
+	if id != h8c(t, desk, "id") {
 		t.Fatal("h8c id is not stable")
 	}
 	var key string
@@ -40,22 +40,22 @@ func TestIDAndTrustCommands(t *testing.T) {
 	}
 
 	// Unquoted, the key line arrives as several arguments.
-	h8c(t, n100, append([]string{"trust", "add"}, strings.Fields(key)...)...)
-	if got := h8c(t, n100, "trust", "add", key); got != "already trusted\n" {
+	h8c(t, laptop, append([]string{"trust", "add"}, strings.Fields(key)...)...)
+	if got := h8c(t, laptop, "trust", "add", key); got != "already trusted\n" {
 		t.Errorf("second add printed %q", got)
 	}
-	if got := h8c(t, n100, "trust", "list"); got != key+"\n" {
+	if got := h8c(t, laptop, "trust", "list"); got != key+"\n" {
 		t.Errorf("trust list = %q, want %q", got, key+"\n")
 	}
 
 	comment := strings.Fields(key)[2]
-	h8c(t, n100, "trust", "remove", comment)
-	if got := h8c(t, n100, "trust", "list"); got != "" {
+	h8c(t, laptop, "trust", "remove", comment)
+	if got := h8c(t, laptop, "trust", "list"); got != "" {
 		t.Errorf("trust list after remove = %q", got)
 	}
 
 	var out bytes.Buffer
-	if err := run([]string{"--data-dir", n100, "trust", "remove", comment}, &out); err == nil {
+	if err := run([]string{"--data-dir", laptop, "trust", "remove", comment}, &out); err == nil {
 		t.Error("removing a key that is not there succeeded")
 	}
 }

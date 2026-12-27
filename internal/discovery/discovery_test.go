@@ -25,11 +25,11 @@ func TestNetworkTag(t *testing.T) {
 }
 
 func TestStaticSource(t *testing.T) {
-	got, err := StaticSource([]string{"n100:4892"}).Candidates(context.Background())
+	got, err := StaticSource([]string{"laptop:4892"}).Candidates(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Candidate{{Addr: "n100:4892", Source: Static}}
+	want := []Candidate{{Addr: "laptop:4892", Source: Static}}
 	if !slices.Equal(got, want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -39,7 +39,7 @@ const tailscaleStatusJSON = `{
   "BackendState": "Running",
   "Self": {"TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"], "Online": true},
   "Peer": {
-    "nodekey:aa": {"HostName": "n100", "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "Online": true},
+    "nodekey:aa": {"HostName": "laptop", "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "Online": true},
     "nodekey:bb": {"HostName": "phone", "TailscaleIPs": ["100.64.0.9"], "Online": false},
     "nodekey:cc": {"HostName": "v6only", "TailscaleIPs": ["fd7a:115c:a1e0::3"], "Online": true}
   }

@@ -28,8 +28,8 @@ func newTable(t *testing.T) (*Table, *clock, string) {
 	return table, c, path
 }
 
-func n100(addr string, sources ...string) Contact {
-	return Contact{ID: "n100-id", Name: "n100", Key: "ssh-ed25519 AAAA", Addr: addr, Sources: sources}
+func laptop(addr string, sources ...string) Contact {
+	return Contact{ID: "laptop-id", Name: "laptop", Key: "ssh-ed25519 AAAA", Addr: addr, Sources: sources}
 }
 
 func only(t *testing.T, table *Table) Peer {
@@ -43,14 +43,14 @@ func only(t *testing.T, table *Table) Peer {
 
 func TestSameNodeFromSeveralSourcesIsOnePeer(t *testing.T) {
 	table, _, _ := newTable(t)
-	if !table.Observe(n100("192.168.1.20:4892", "mdns")) {
+	if !table.Observe(laptop("192.168.1.20:4892", "mdns")) {
 		t.Error("first contact did not bring the peer online")
 	}
-	if table.Observe(n100("100.64.0.2:4892", "tailscale")) {
+	if table.Observe(laptop("100.64.0.2:4892", "tailscale")) {
 		t.Error("second contact reported the peer coming online again")
 	}
-	table.Observe(n100("192.168.1.20:4892", "static"))
-	table.Observe(n100("", "inbound"))
+	table.Observe(laptop("192.168.1.20:4892", "static"))
+	table.Observe(laptop("", "inbound"))
 
 	p := only(t, table)
 	if want := []string{"inbound", "mdns", "static", "tailscale"}; !slices.Equal(p.Sources, want) {
@@ -66,7 +66,7 @@ func TestSameNodeFromSeveralSourcesIsOnePeer(t *testing.T) {
 
 func TestSilentPeerGoesOfflineAndComesBack(t *testing.T) {
 	table, c, _ := newTable(t)
-	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	table.Observe(laptop("192.168.1.20:4892", "mdns"))
 	seen := c.now()
 
 	c.advance(offlineAfter)
@@ -75,8 +75,8 @@ func TestSilentPeerGoesOfflineAndComesBack(t *testing.T) {
 	}
 	c.advance(time.Second)
 	gone := table.Sweep()
-	if len(gone) != 1 || gone[0].ID != "n100-id" {
-		t.Fatalf("Sweep = %+v, want n100", gone)
+	if len(gone) != 1 || gone[0].ID != "laptop-id" {
+		t.Fatalf("Sweep = %+v, want laptop", gone)
 	}
 	if again := table.Sweep(); len(again) != 0 {
 		t.Error("an offline peer was reported offline twice")
@@ -88,7 +88,7 @@ func TestSilentPeerGoesOfflineAndComesBack(t *testing.T) {
 	}
 
 	c.advance(time.Hour)
-	if !table.Observe(n100("192.168.1.20:4892", "mdns")) {
+	if !table.Observe(laptop("192.168.1.20:4892", "mdns")) {
 		t.Error("returning peer did not come online")
 	}
 	if p := only(t, table); !p.Online || !p.LastSeen.Equal(c.now()) {
@@ -98,7 +98,7 @@ func TestSilentPeerGoesOfflineAndComesBack(t *testing.T) {
 
 func TestTableSurvivesRestart(t *testing.T) {
 	table, c, path := newTable(t)
-	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	table.Observe(laptop("192.168.1.20:4892", "mdns"))
 	if err := table.Save(false); err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestTableSurvivesRestart(t *testing.T) {
 
 func TestSaveThrottlesLastSeenOnlyUpdates(t *testing.T) {
 	table, c, path := newTable(t)
-	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	table.Observe(laptop("192.168.1.20:4892", "mdns"))
 	if err := table.Save(false); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestSaveThrottlesLastSeenOnlyUpdates(t *testing.T) {
 	first := onDisk()
 
 	c.advance(10 * time.Second)
-	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	table.Observe(laptop("192.168.1.20:4892", "mdns"))
 	if err := table.Save(false); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestSaveThrottlesLastSeenOnlyUpdates(t *testing.T) {
 	}
 
 	c.advance(saveEvery)
-	table.Observe(n100("192.168.1.20:4892", "mdns"))
+	table.Observe(laptop("192.168.1.20:4892", "mdns"))
 	if err := table.Save(false); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestSaveThrottlesLastSeenOnlyUpdates(t *testing.T) {
 func TestOldestAddressesAreDropped(t *testing.T) {
 	table, c, _ := newTable(t)
 	for i := range maxAddrs + 2 {
-		table.Observe(n100(fmt.Sprintf("10.0.0.%d:4892", i), "static"))
+		table.Observe(laptop(fmt.Sprintf("10.0.0.%d:4892", i), "static"))
 		c.advance(time.Second)
 	}
 	p := only(t, table)
@@ -174,7 +174,7 @@ func TestOldestAddressesAreDropped(t *testing.T) {
 
 func TestArchiveRolePersistsAcrossRestart(t *testing.T) {
 	table, c, path := newTable(t)
-	contact := n100("192.168.1.20:4892", "mdns")
+	contact := laptop("192.168.1.20:4892", "mdns")
 	contact.Archive = true
 	table.Observe(contact)
 	if err := table.Save(false); err != nil {
@@ -213,7 +213,7 @@ func TestReachableAddrRequiresRuntimeOutboundVerification(t *testing.T) {
 		}
 	}
 
-	table.Observe(n100(lan, "mdns"))
+	table.Observe(laptop(lan, "mdns"))
 	wantReachable(table, true, lan, "outbound probe")
 	if err := table.Save(true); err != nil {
 		t.Fatal(err)
@@ -227,40 +227,40 @@ func TestReachableAddrRequiresRuntimeOutboundVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reloaded.Observe(n100("", "inbound"))
+	reloaded.Observe(laptop("", "inbound"))
 	wantReachable(reloaded, true, "", "reload + inbound")
 	if !slices.Equal(reloaded.Addrs(), []string{lan}) {
 		t.Fatalf("historical addrs lost: %v", reloaded.Addrs())
 	}
 
 	// Outbound probe + bidirectional inbound keeps addr; fresher addr wins; exact offlineAfter inclusive.
-	reloaded.Observe(n100(lan, "mdns"))
+	reloaded.Observe(laptop(lan, "mdns"))
 	c.advance(5 * time.Second)
-	reloaded.Observe(n100("", "inbound"))
+	reloaded.Observe(laptop("", "inbound"))
 	wantReachable(reloaded, true, lan, "bidirectional")
 
 	c.advance(5 * time.Second)
-	reloaded.Observe(n100(ts, "tailscale"))
+	reloaded.Observe(laptop(ts, "tailscale"))
 	wantReachable(reloaded, true, ts, "fresher outbound")
 
 	c.advance(offlineAfter)
-	reloaded.Observe(n100("", "inbound"))
+	reloaded.Observe(laptop("", "inbound"))
 	wantReachable(reloaded, true, ts, "exact offlineAfter boundary")
 	c.advance(time.Second)
-	reloaded.Observe(n100("", "inbound"))
+	reloaded.Observe(laptop("", "inbound"))
 	wantReachable(reloaded, true, "", "past offlineAfter")
 
 	// Sweep and key rotation both clear Reachable until re-verified outbound.
-	reloaded.Observe(n100(ts, "tailscale"))
+	reloaded.Observe(laptop(ts, "tailscale"))
 	c.advance(offlineAfter + time.Second)
 	if gone := reloaded.Sweep(); len(gone) != 1 || gone[0].ReachableAddr != "" {
 		t.Fatalf("Sweep = %+v", gone)
 	}
-	reloaded.Observe(n100("", "inbound"))
+	reloaded.Observe(laptop("", "inbound"))
 	wantReachable(reloaded, true, "", "after sweep + inbound")
 
-	reloaded.Observe(n100(ts, "tailscale"))
-	rotated := n100("", "inbound")
+	reloaded.Observe(laptop(ts, "tailscale"))
+	rotated := laptop("", "inbound")
 	rotated.Key = "ssh-ed25519 BBBB"
 	reloaded.Observe(rotated)
 	wantReachable(reloaded, true, "", "key rotation via inbound")

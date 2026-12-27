@@ -21,19 +21,92 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Privacy and test health gates
+        run: |
+          set -euo pipefail
+          sh ./scripts/check-privacy.sh
+          sh ./scripts/check-test-health.sh
+
+      - name: Detect docs-only changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_FORCED: ${{ github.event.forced }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          def set_docs_only(val: bool):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"docs_only={'true' if val else 'false'}\n")
+              print(f"docs_only={'true' if val else 'false'}")
+
+          event = os.environ.get("EVENT_NAME", "")
+          if event == "pull_request":
+              base = os.environ.get("PR_BASE", "")
+              head = os.environ.get("PR_HEAD", "")
+          elif event == "push":
+              if os.environ.get("PUSH_FORCED", "").lower() == "true":
+                  set_docs_only(False)
+                  raise SystemExit(0)
+              base = os.environ.get("PUSH_BEFORE", "")
+              head = os.environ.get("HEAD_SHA", "")
+          else:
+              set_docs_only(False)
+              raise SystemExit(0)
+
+          if not base or not head or set(base) == {"0"}:
+              set_docs_only(False)
+              raise SystemExit(0)
+
+          force_re = re.compile(r"\[(ci|test|verify)\]", re.IGNORECASE)
+          if event == "pull_request" and force_re.search(os.environ.get("PR_TITLE", "")):
+              set_docs_only(False)
+              raise SystemExit(0)
+
+          msgs = subprocess.check_output(
+              ["git", "log", "--format=%B", f"{base}..{head}"],
+              text=True,
+              errors="replace",
+          )
+          if force_re.search(msgs):
+              set_docs_only(False)
+              raise SystemExit(0)
+
+          diff_args = [f"{base}...{head}"] if event == "pull_request" else [base, head]
+          diff_out = subprocess.check_output(
+              ["git", "diff", "--name-only", "--no-renames", "-z", *diff_args]
+          )
+          files = [p for p in diff_out.decode("utf-8", "surrogateescape").split("\0") if p]
+          if not files:
+              set_docs_only(False)
+              raise SystemExit(0)
+
+          docs_re = re.compile(r"^(?:docs/|[^/]+\.md$|.+/(?:AGENTS|CLAUDE)\.md$)")
+          set_docs_only(all(docs_re.match(f) for f in files))
+          PY
 
       - name: Set up Go
+        if: steps.changes.outputs.docs_only != 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Format, vet & cross-OS build check
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           set -euo pipefail
           test -z "$(gofmt -l .)"
           go vet ./...
-          sh ./scripts/check-test-health.sh
           pids=()
           (CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...) & pids+=($!)
           (CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build ./...) & pids+=($!)
@@ -47,4 +120,5 @@ jobs:
           fi
 
       - name: Run race tests
+        if: steps.changes.outputs.docs_only != 'true'
         run: go test -race -count=1 ./...

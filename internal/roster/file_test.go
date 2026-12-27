@@ -35,7 +35,7 @@ func TestFileAddListRemove(t *testing.T) {
 		key     ed25519.PublicKey
 		comment string
 		want    bool
-	}{{a, "devnuc", true}, {b, "n100", true}, {a, "again", false}} {
+	}{{a, "desk", true}, {b, "laptop", true}, {a, "again", false}} {
 		added, err := f.Add(add.key, add.comment)
 		if err != nil {
 			t.Fatal(err)
@@ -54,11 +54,11 @@ func TestFileAddListRemove(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := reopened.Entries()
-	if len(entries) != 2 || entries[0].Comment != "devnuc" || entries[1].Comment != "n100" {
+	if len(entries) != 2 || entries[0].Comment != "desk" || entries[1].Comment != "laptop" {
 		t.Fatalf("entries = %+v", entries)
 	}
 
-	for _, match := range []string{"devnuc", sshkey.Fingerprint(b)} {
+	for _, match := range []string{"desk", sshkey.Fingerprint(b)} {
 		n, err := f.Remove(match)
 		if err != nil {
 			t.Fatal(err)
