@@ -4,15 +4,18 @@ ifeq ($(shell uname -s),Darwin)
 export TMPDIR := /private/tmp
 endif
 
-.PHONY: check check-privacy check-test-health fmt-check vet build cross-build test-fast test smoke demo
+.PHONY: check check-privacy check-test-health check-attribution fmt-check vet build cross-build test-fast test smoke demo
 
-check: check-privacy check-test-health fmt-check vet build cross-build test
+check: check-privacy check-test-health check-attribution fmt-check vet build cross-build test
 
 check-privacy:
 	sh ./scripts/check-privacy.sh
 
 check-test-health:
 	sh ./scripts/check-test-health.sh
+
+check-attribution:
+	python3 ./scripts/check-attribution.py
 
 fmt-check:
 	test -z "$$(gofmt -l .)"

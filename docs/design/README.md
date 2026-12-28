@@ -28,7 +28,7 @@ flowchart TB
     subgraph L2["Layer 2: Sources & Store"]
         WAKE["Wake index (read-only + Format 1/2)"]
         AGY["Antigravity CLI & legacy ACP (SQLite + transcripts)"]
-        WCH["Local webchat (POST /v1/sessions/webchat)"]
+        WCH["Local webchat (POST /v1/sessions/webchat from h8c-webchat)"]
         COMB["sessions.Combined (ownership split & feed diff)"]
         DB["sessions.db (Schema 3 WAL: message_chunks, chunk_fts, search_files, export_log)"]
         WAKE --> COMB
@@ -74,6 +74,15 @@ flowchart TB
 | [../roadmap.md](../roadmap.md) | Current capabilities, real-fleet measurements, open items, and future directions |
 | [../skill/h8c/SKILL.md](../skill/h8c/SKILL.md) | Agent usage guide for `h8c` MCP tools, CLI search/show, and provenance anchor jumps |
 | [../archive/structured-sessions.md](../archive/structured-sessions.md) | Historical 2026-11-02 structured-sessions proposal (preserved for provenance only) |
+
+## Companion ecosystem boundaries
+
+`hebi8XC` stays a self-contained transcript archive substrate. Companion repositories integrate exclusively through documented local wire contracts—never by importing internal packages or sharing SQLite files:
+
+| Companion | Role | Local Wire Seam |
+| --- | --- | --- |
+| `Hebi8/h8c-webchat` (`127.0.0.1:17890`) | Standalone zero-UI browser-capture sidecar | Writes `webchat:*` snapshots and explicit purges to `h8c` `control.sock` via `POST /v1/sessions/webchat` and `POST /v1/sessions/forget` |
+| `Hebi8/hebi8-spine` (`h8s` & `Spine.app` `127.0.0.1:17880`) | Downstream continuity ledger and desktop workbench | Reads `h8c` `control.sock` via `GET /v1/sessions`, `GET /v1/sessions/messages`, and `GET /v1/sessions/purged`, and resolves `h8c://<node>/<session_key>[@r<rev>]#id<msg_id>` provenance anchors |
 
 ## Data directory
 

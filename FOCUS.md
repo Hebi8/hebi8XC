@@ -1,18 +1,18 @@
 # FOCUS
 
-`hebi8XC` (`github.com/Hebi8/hebi8XC`, single binary `h8c`, pure Go `CGO_ENABLED=0`, Apache-2.0) is a decentralized, peer-to-peer raw session and immutable transcript archive substrate for one user's machines. It serves CLI users, a read-only local browser UI, AI agents (`h8c mcp`), and upstream continuity layers (such as `hebi8-spine` over `control.sock`) with zero central server, zero LLM calls, and zero subjective summarization.
+`hebi8XC` (`github.com/Hebi8/hebi8XC`, single binary `h8c`, pure Go `CGO_ENABLED=0`, Apache-2.0) is a decentralized, peer-to-peer raw session and immutable transcript archive substrate for one user's machines. It serves CLI users, a read-only local browser UI, AI agents (`h8c mcp`), standalone capture sidecars (such as `Hebi8/h8c-webchat` over `control.sock`), and downstream continuity consumers (such as `Hebi8/hebi8-spine` over `control.sock` and `h8c://` anchors) with zero central server, zero LLM calls, and zero subjective summarization.
 
 ## Now — Immutable Transcript & Cross-Node Archive Substrate
 
-- **High-fidelity multi-source local ingestion**: Wake (+ fork Format 1/2 side tables with incremental snapshot caching), native Antigravity CLI and legacy Antigravity ACP SQLite + transcript readers, and `control.sock` `webchat:*` snapshots unified into Schema 3 compressed `message_chunks` + 3-byte UTF-8 gram `chunk_fts`.
+- **High-fidelity multi-source local ingestion**: Wake (+ fork Format 1/2 side tables with incremental snapshot caching), native Antigravity CLI and legacy Antigravity ACP SQLite + transcript readers, and `control.sock` `webchat:*` snapshots (fed by standalone `Hebi8/h8c-webchat`) unified into Schema 3 compressed `message_chunks` + 3-byte UTF-8 gram `chunk_fts`.
 - **Resilient peer & archive mesh**: `--archive` 64 KiB eager mirroring, one-way firewall outbound append-delta push over mTLS, dual-archive one-hop idempotent convergence, and 30-day `gone` retention kept strictly separate from explicit `h8c forget` `purged` tombstones.
-- **Fast, honest bounded search & anchor jumps**: Federated `search` across live peers, archive relays, and LRU cached copies with explicit `partial` vs `scanned_since` coverage accounting, paired with bounded `Around` anchor window jumps.
+- **Fast, honest bounded search & anchor jumps**: Federated `search` across live peers, archive relays, and LRU cached copies with explicit `partial` vs `scanned_since` coverage accounting, paired with bounded `Around` anchor window jumps (`h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`).
 
 ## Keep — Hard Invariants (Maintain, Never Regress)
 
 - **Rolling-upgrade Protocol 1 wire compatibility**: Nodes update one at a time; never edit `internal/node/testdata/protocol-v1*`. Within a protocol version, only additive optional fields and optional routes with graceful fallback are allowed.
 - **Strict trust & secret isolation**: Discovery (`mdns`, `tailscale`, `remembered`, `static`, `inbound`) carries zero trust; every peer call requires per-request mutual TLS 1.3 roster verification (`roster.GitHub` keyless polling or `roster.File`). GitHub login/refresh tokens are never persisted to disk or logged, and no secret (GitHub token, local mode-600 `node.key`, or local mode-600 `web.token`) is ever logged, put in a discovery announcement, or transmitted to a peer.
-- **Stable local contracts & single-user resource budgets**: Keep `control.sock` read, `webchat`, `purged`, and local export contracts stable, deterministic, and bounded; never block local reads on network stalls.
+- **Stable local contracts & single-user resource budgets**: Keep `control.sock` read (`GET /v1/sessions`, `/v1/sessions/messages`, `/v1/sessions/purged`), `webchat` (`POST /v1/sessions/webchat`, `POST /v1/sessions/forget`), and local export contracts stable, deterministic, and bounded; never block local reads on network stalls.
 
 ## Parked — Explicit Non-Goals / Frozen Directions
 
