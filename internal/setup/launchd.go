@@ -133,7 +133,9 @@ func ParseDarwinPlistProgram(data []byte) string {
 	}
 }
 
-func parseLaunchctlProgram(stdout string) string {
+// ParseLaunchctlPrint parses the `program = ...` line from
+// `launchctl print gui/<uid>/io.github.hebi8.h8c`.
+func ParseLaunchctlPrint(stdout string) string {
 	for _, raw := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(raw)
 		k, v, ok := strings.Cut(line, "=")
@@ -310,7 +312,7 @@ func (m *ServiceManager) statusDarwin(ctx context.Context) (ServiceResult, error
 	loaded := printErr == nil
 	loadedExe := ""
 	if loaded {
-		loadedExe = parseLaunchctlProgram(stdout)
+		loadedExe = ParseLaunchctlPrint(stdout)
 	}
 	unitExe := ""
 	if installed {

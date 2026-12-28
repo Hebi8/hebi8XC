@@ -407,3 +407,156 @@ func TestServiceWindowsLifecycleAndValidation(t *testing.T) {
 		t.Errorf("windows uninstall cmds = %v", *cmds)
 	}
 }
+
+func TestServiceParsers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ParseSystemdShow", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			stdout    string
+			wantState string
+			wantExec  string
+		}{
+			{
+				name:      "structured ExecStart",
+				stdout:    "ActiveState=active\nExecStart={ path=/opt/alice/bin/h8c ; argv[]=/opt/alice/bin/h8c up ; ignore_errors=no }\n",
+				wantState: "active",
+				wantExec:  "/opt/alice/bin/h8c",
+			},
+			{
+				name:      "plain quoted ExecStart with escaped quotes backslashes and percent",
+				stdout:    "ActiveState=active\nExecStart=\"/opt/alice's 100%% \\\"bin\\\"/h8c\" up\n",
+				wantState: "active",
+				wantExec:  `/opt/alice's 100% "bin"/h8c`,
+			},
+			{
+				name:      "plain ExecStart with leading modifier",
+				stdout:    "ActiveState=active\nExecStart=-@/opt/alice/h8c up\n",
+				wantState: "active",
+				wantExec:  "/opt/alice/h8c",
+			},
+			{
+				name:      "plain quoted ExecStart with escaped backslash",
+				stdout:    "ActiveState=inactive\nExecStart=\"/opt/alice\\\\bin/h8c\" up\n",
+				wantState: "inactive",
+				wantExec:  `/opt/alice\bin/h8c`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				state, execPath := ParseSystemdShow(tc.stdout)
+				if state != tc.wantState || execPath != tc.wantExec {
+					t.Errorf("ParseSystemdShow() = (%q, %q), want (%q, %q)", state, execPath, tc.wantState, tc.wantExec)
+				}
+			})
+		}
+	})
+
+	t.Run("ParseLaunchctlPrint", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			stdout string
+			want   string
+		}{
+			{
+				name:   "unquoted program",
+				stdout: "gui/501/io.github.hebi8.h8c = {\n\tstate = running\n\tprogram = /Users/alice/bin/h8c\n}\n",
+				want:   "/Users/alice/bin/h8c",
+			},
+			{
+				name:   "quoted program",
+				stdout: "\tprogram = \"/Users/alice/my bin/h8c\"\n",
+				want:   "/Users/alice/my bin/h8c",
+			},
+			{
+				name:   "missing program",
+				stdout: "gui/501/io.github.hebi8.h8c = {\n\tstate = waiting\n}\n",
+				want:   "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := ParseLaunchctlPrint(tc.stdout); got != tc.want {
+					t.Errorf("ParseLaunchctlPrint() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("ParseWindowsTaskInfo and InspectWindowsActions", func(t *testing.T) {
+		state, actions := ParseWindowsTaskInfo("State=Running\nAction=conhost.exe --headless \"C:\\Users\\alice\\Alice's Bin\\h8c.exe\" up\nAction=\n")
+		if state != "Running" || len(actions) != 1 {
+			t.Fatalf("ParseWindowsTaskInfo() = (%q, %v)", state, actions)
+		}
+		env := map[string]string{
+			"USERPROFILE":  `C:\Users\alice\`,
+			"APPDATA":      `C:\Users\alice\AppData\Roaming`,
+			"PROGRAMFILES": `C:\Program Files`,
+		}
+		lookup := func(k string) (string, bool) {
+			v, ok := env[strings.ToUpper(k)]
+			return v, ok
+		}
+		cases := []struct {
+			name      string
+			actions   []string
+			execPath  string
+			lookup    func(string) (string, bool)
+			wantMatch bool
+			wantOther string
+		}{
+			{
+				name:      "case-insensitive match",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""c:\users\alice\bin\h8c.exe" up --wake-cli "C:\Users\alice\bin\wake-cli.exe""`},
+				execPath:  `C:\Users\alice\bin\h8c.exe`,
+				wantMatch: true,
+			},
+			{
+				name:      "apostrophe inside double-quoted path matches execPath",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""C:\Users\alice\Alice's Bin\h8c.exe" up"`},
+				execPath:  `C:\Users\alice\Alice's Bin\h8c.exe`,
+				wantMatch: true,
+			},
+			{
+				name:      "apostrophe inside double-quoted foreign path preserves full path",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""C:\Users\alice\Alice's Bin\h8c.exe" up"`},
+				execPath:  `C:\Users\alice\bin\h8c.exe`,
+				wantOther: `C:\Users\alice\Alice's Bin\h8c.exe`,
+			},
+			{
+				name:      "other concrete path",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""D:\Program Files\hebi8xc\h8c.exe" up"`},
+				execPath:  `C:\Users\alice\bin\h8c.exe`,
+				wantOther: `D:\Program Files\hebi8xc\h8c.exe`,
+			},
+			{
+				name:     "unresolved env var action is neutral",
+				actions:  []string{`conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`},
+				execPath: `C:\Users\alice\bin\h8c.exe`,
+			},
+			{
+				name:      "trailing-slash USERPROFILE expansion matches",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`},
+				execPath:  `C:\Users\alice\bin\h8c.exe`,
+				lookup:    lookup,
+				wantMatch: true,
+			},
+			{
+				name:      "ProgramFiles expansion reports foreign path",
+				actions:   []string{`conhost.exe --headless cmd.exe /d /c ""%ProgramFiles%\hebi8xc\h8c.exe" up"`},
+				execPath:  `C:\Users\alice\bin\h8c.exe`,
+				lookup:    lookup,
+				wantOther: `C:\Program Files\hebi8xc\h8c.exe`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotMatch, gotOther := InspectWindowsActions(tc.actions, tc.execPath, tc.lookup)
+				if gotMatch != tc.wantMatch || gotOther != tc.wantOther {
+					t.Errorf("InspectWindowsActions() = (%v, %q), want (%v, %q)", gotMatch, gotOther, tc.wantMatch, tc.wantOther)
+				}
+			})
+		}
+	})
+}

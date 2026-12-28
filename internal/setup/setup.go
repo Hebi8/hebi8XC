@@ -241,27 +241,19 @@ func installClient(spec clientSpec, wantBytes []byte, isAll, dryRun bool) (Clien
 	}
 
 	var files []FileChange
+	var action, unlinkPath string
+	needMkdir := false
 	dirInfo, dirErr := os.Lstat(spec.skillDir)
 	switch {
 	case dirErr == nil:
 		if dirInfo.Mode()&os.ModeSymlink != 0 {
 			// Replace legacy symlink directory without writing through its target.
-			action := "create"
+			action = "create"
 			if pathExistsStat(spec.skillFile) {
 				action = "update"
 			}
-			if !dryRun {
-				if err := os.Remove(spec.skillDir); err != nil {
-					return ClientResult{}, fmt.Errorf("unlinking symlink %s: %w", spec.skillDir, err)
-				}
-				if err := os.MkdirAll(spec.skillDir, 0o755); err != nil {
-					return ClientResult{}, err
-				}
-				if err := datadir.WriteFile(spec.skillFile, wantBytes, 0o644); err != nil {
-					return ClientResult{}, err
-				}
-			}
-			files = append(files, FileChange{Path: spec.skillFile, Action: action})
+			unlinkPath = spec.skillDir
+			needMkdir = true
 		} else if !dirInfo.IsDir() {
 			return ClientResult{}, fmt.Errorf("%s exists and is not a directory", spec.skillDir)
 		} else {
@@ -270,15 +262,8 @@ func installClient(spec clientSpec, wantBytes []byte, isAll, dryRun bool) (Clien
 			case fileErr == nil:
 				if fileInfo.Mode()&os.ModeSymlink != 0 {
 					// Unlink symlinked SKILL.md and replace with a real file.
-					if !dryRun {
-						if err := os.Remove(spec.skillFile); err != nil {
-							return ClientResult{}, fmt.Errorf("unlinking symlink %s: %w", spec.skillFile, err)
-						}
-						if err := datadir.WriteFile(spec.skillFile, wantBytes, 0o644); err != nil {
-							return ClientResult{}, err
-						}
-					}
-					files = append(files, FileChange{Path: spec.skillFile, Action: "update"})
+					unlinkPath = spec.skillFile
+					action = "update"
 				} else if fileInfo.IsDir() {
 					return ClientResult{}, fmt.Errorf("%s exists and is a directory", spec.skillFile)
 				} else {
@@ -287,39 +272,39 @@ func installClient(spec clientSpec, wantBytes []byte, isAll, dryRun bool) (Clien
 						return ClientResult{}, err
 					}
 					if !bytes.Equal(cur, wantBytes) {
-						if !dryRun {
-							if err := datadir.WriteFile(spec.skillFile, wantBytes, 0o644); err != nil {
-								return ClientResult{}, err
-							}
-						}
-						files = append(files, FileChange{Path: spec.skillFile, Action: "update"})
+						action = "update"
 					}
 				}
 			case errors.Is(fileErr, os.ErrNotExist):
-				if !dryRun {
-					if err := datadir.WriteFile(spec.skillFile, wantBytes, 0o644); err != nil {
-						return ClientResult{}, err
-					}
-				}
-				files = append(files, FileChange{Path: spec.skillFile, Action: "create"})
+				action = "create"
 			default:
 				return ClientResult{}, fileErr
 			}
 		}
-
 	case errors.Is(dirErr, os.ErrNotExist):
+		action = "create"
+		needMkdir = true
+	default:
+		return ClientResult{}, dirErr
+	}
+
+	if action != "" {
 		if !dryRun {
-			if err := os.MkdirAll(spec.skillDir, 0o755); err != nil {
-				return ClientResult{}, err
+			if unlinkPath != "" {
+				if err := os.Remove(unlinkPath); err != nil {
+					return ClientResult{}, fmt.Errorf("unlinking symlink %s: %w", unlinkPath, err)
+				}
+			}
+			if needMkdir {
+				if err := os.MkdirAll(spec.skillDir, 0o755); err != nil {
+					return ClientResult{}, err
+				}
 			}
 			if err := datadir.WriteFile(spec.skillFile, wantBytes, 0o644); err != nil {
 				return ClientResult{}, err
 			}
 		}
-		files = append(files, FileChange{Path: spec.skillFile, Action: "create"})
-
-	default:
-		return ClientResult{}, dirErr
+		files = append(files, FileChange{Path: spec.skillFile, Action: action})
 	}
 
 	// Re-check parent identity after MkdirAll in case ~/.codex/skills was a

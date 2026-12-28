@@ -77,6 +77,13 @@ func QuoteSystemdArg(s string) string {
 	return b.String()
 }
 
+// ParseSystemdShow parses the output of
+// `systemctl [--user] show --property=ActiveState,ExecStart h8c.service`.
+func ParseSystemdShow(stdout string) (activeState, execPath string) {
+	activeState, _, execPath = parseSystemdShowFull(stdout)
+	return activeState, execPath
+}
+
 func parseSystemdShowFull(stdout string) (activeState, unitFileState, execPath string) {
 	for _, raw := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(raw)

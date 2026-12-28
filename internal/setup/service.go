@@ -157,16 +157,15 @@ func (m *ServiceManager) statFile(path string) (os.FileInfo, error) {
 	return os.Stat(path)
 }
 
-func (m *ServiceManager) isNodeRunning(ctx context.Context) (bool, error) {
-	if m != nil && m.CheckRunning != nil {
-		return m.CheckRunning(ctx)
+// ProbeNodeRunning checks whether a local node is answering on control.sock.
+// If override is non-nil, it is called instead of dialing the socket.
+func ProbeNodeRunning(ctx context.Context, controlSocket, dataDir string, override func(context.Context) (bool, error)) (bool, error) {
+	if override != nil {
+		return override(ctx)
 	}
-	sock := ""
-	if m != nil {
-		sock = m.ControlSocket
-		if sock == "" && m.DataDir != "" {
-			sock = filepath.Join(m.DataDir, node.ControlSocket)
-		}
+	sock := controlSocket
+	if sock == "" && dataDir != "" {
+		sock = filepath.Join(dataDir, node.ControlSocket)
 	}
 	if sock == "" {
 		return false, nil
@@ -182,6 +181,13 @@ func (m *ServiceManager) isNodeRunning(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+func (m *ServiceManager) isNodeRunning(ctx context.Context) (bool, error) {
+	if m == nil {
+		return false, nil
+	}
+	return ProbeNodeRunning(ctx, m.ControlSocket, m.DataDir, m.CheckRunning)
 }
 
 // Install writes and optionally starts the OS background service for h8c.

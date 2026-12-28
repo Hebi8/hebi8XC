@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8XC/internal/control"
+	"github.com/Hebi8/hebi8XC/internal/setup"
 )
 
 func TestServiceRestartMatrix(t *testing.T) {
@@ -176,8 +177,8 @@ func TestControlSocketRunningDetection(t *testing.T) {
 	sock := filepath.Join(dir, "control.sock")
 	u := New(dir, sock)
 
-	if running, err := u.isNodeRunning(context.Background()); err != nil || running {
-		t.Fatalf("without socket: isNodeRunning = (%v, %v), want (false, nil)", running, err)
+	if running, err := setup.ProbeNodeRunning(context.Background(), u.ControlSocket, u.DataDir, u.CheckRunning); err != nil || running {
+		t.Fatalf("without socket: ProbeNodeRunning = (%v, %v), want (false, nil)", running, err)
 	}
 
 	ln, err := control.Listen(sock)
@@ -197,25 +198,12 @@ func TestControlSocketRunningDetection(t *testing.T) {
 		ln.Close()
 	})
 
-	if running, err := u.isNodeRunning(context.Background()); err != nil || !running {
-		t.Fatalf("with listening socket: isNodeRunning = (%v, %v), want (true, nil)", running, err)
+	if running, err := setup.ProbeNodeRunning(context.Background(), u.ControlSocket, u.DataDir, u.CheckRunning); err != nil || !running {
+		t.Fatalf("with listening socket: ProbeNodeRunning = (%v, %v), want (true, nil)", running, err)
 	}
 }
 
-func TestInspectWindowsActionsAndSymlinkAndUnsignedDarwin(t *testing.T) {
-	t.Run("windows action path matching", func(t *testing.T) {
-		execPath := `C:\Users\alice\bin\h8c.exe`
-		if ok, other := inspectWindowsActions([]string{`conhost.exe --headless cmd.exe /d /c ""c:\users\alice\bin\h8c.exe" up --wake-cli "C:\Users\alice\bin\wake-cli.exe""`}, execPath); !ok || other != "" {
-			t.Errorf("expected match, got ok=%v other=%q", ok, other)
-		}
-		if ok, other := inspectWindowsActions([]string{`conhost.exe --headless cmd.exe /d /c ""D:\Program Files\hebi8xc\h8c.exe" up"`}, execPath); ok || other != `D:\Program Files\hebi8xc\h8c.exe` {
-			t.Errorf("expected other path, got ok=%v other=%q", ok, other)
-		}
-		if ok, other := inspectWindowsActions([]string{`conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`}, execPath); ok || other != "" {
-			t.Errorf("expected neutral env-var action, got ok=%v other=%q", ok, other)
-		}
-	})
-
+func TestSymlinkAndUnsignedDarwinAndSizeLimits(t *testing.T) {
 	t.Run("symlink executable resolves target and preserves symlink", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlinks require elevated privileges on Windows")
@@ -324,7 +312,7 @@ func TestWindowsScheduledTaskEnvExpansionAndNoBlindRestart(t *testing.T) {
 			envVal:      `C:\Users\alice`,
 			action:      `State=Running` + "\n" + `Action=conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"` + "\n",
 			wantAction:  "skipped",
-			wantService: windowsTaskName,
+			wantService: setup.WindowsTaskName,
 			wantCmds:    1,
 			wantWarn:    `C:\Users\alice\bin\h8c.exe`,
 		},
@@ -335,7 +323,7 @@ func TestWindowsScheduledTaskEnvExpansionAndNoBlindRestart(t *testing.T) {
 			envVal:      "$DIR",
 			action:      `State=Running` + "\n" + `Action=conhost.exe --headless cmd.exe /d /c ""%LocalAppData%\bin\h8c.exe" up"` + "\n",
 			wantAction:  "restarted",
-			wantService: windowsTaskName,
+			wantService: setup.WindowsTaskName,
 			wantCmds:    2,
 		},
 	}
@@ -376,6 +364,15 @@ func TestWindowsScheduledTaskEnvExpansionAndNoBlindRestart(t *testing.T) {
 			if res.ServiceAction != tc.wantAction || (tc.wantService != "" && res.ServiceName != tc.wantService) || len(*cmds) != tc.wantCmds {
 				t.Fatalf("unexpected res=%+v cmds=%v", res, *cmds)
 			}
+			if tc.wantAction == "restarted" {
+				restartScript := (*cmds)[len(*cmds)-1].args[len((*cmds)[len(*cmds)-1].args)-1]
+				if strings.Contains(restartScript, "-not $_.ExecutablePath") {
+					t.Errorf("restart script must not kill processes with empty ExecutablePath:\n%s", restartScript)
+				}
+				if !strings.Contains(restartScript, "(($_.ExecutablePath -ieq $exe) -or ($_.ExecutablePath -ieq $old))") {
+					t.Errorf("restart script missing strict ExecutablePath match:\n%s", restartScript)
+				}
+			}
 			if tc.wantWarn != "" && (len(res.Warnings) == 0 || !strings.Contains(res.Warnings[0], tc.wantWarn)) {
 				t.Fatalf("warnings = %v, want %q", res.Warnings, tc.wantWarn)
 			}
@@ -384,28 +381,4 @@ func TestWindowsScheduledTaskEnvExpansionAndNoBlindRestart(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("inspectWindowsActionsWithEnv expands common Windows env vars and strips trailing slash", func(t *testing.T) {
-		env := map[string]string{
-			"USERPROFILE":  `C:\Users\alice\`,
-			"APPDATA":      `C:\Users\alice\AppData\Roaming`,
-			"PROGRAMFILES": `C:\Program Files`,
-		}
-		lookup := func(k string) (string, bool) {
-			v, ok := env[strings.ToUpper(k)]
-			return v, ok
-		}
-		if ok, other := inspectWindowsActionsWithEnv(
-			[]string{`conhost.exe --headless cmd.exe /d /c ""%USERPROFILE%\bin\h8c.exe" up"`},
-			`C:\Users\alice\bin\h8c.exe`, lookup,
-		); !ok || other != "" {
-			t.Fatalf("trailing-slash USERPROFILE match failed: ok=%v other=%q", ok, other)
-		}
-		if ok, other := inspectWindowsActionsWithEnv(
-			[]string{`conhost.exe --headless cmd.exe /d /c ""%ProgramFiles%\hebi8xc\h8c.exe" up"`},
-			`C:\Users\alice\bin\h8c.exe`, lookup,
-		); ok || other != `C:\Program Files\hebi8xc\h8c.exe` {
-			t.Fatalf("ProgramFiles mismatch = ok=%v other=%q", ok, other)
-		}
-	})
 }

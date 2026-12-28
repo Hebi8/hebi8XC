@@ -267,12 +267,9 @@ func showSession(dir string, args []string, out io.Writer) error {
 	if len(rest) != 1 {
 		return errors.New("want: h8c show [NODE/]KEY; omit NODE only when the key is unique")
 	}
-	nodeName, key, ok := strings.Cut(rest[0], "/")
-	if !ok {
-		nodeName, key = "", rest[0]
-	}
-	if key == "" {
-		return fmt.Errorf("%q is not NODE/KEY", rest[0])
+	nodeName, key, err := parseSessionTarget(rest[0])
+	if err != nil {
+		return err
 	}
 	q := url.Values{"node": {nodeName}, "key": {key},
 		"after": {strconv.FormatInt(*after, 10)}, "limit": {strconv.Itoa(*limit)}}
@@ -485,12 +482,9 @@ func forgetSession(dir string, args []string, out io.Writer) error {
 	if len(rest) != 1 {
 		return errors.New("want: h8c forget [NODE/]KEY; omit NODE only when the key is unique")
 	}
-	nodeName, key, ok := strings.Cut(rest[0], "/")
-	if !ok {
-		nodeName, key = "", rest[0]
-	}
-	if key == "" {
-		return fmt.Errorf("%q is not NODE/KEY", rest[0])
+	nodeName, key, err := parseSessionTarget(rest[0])
+	if err != nil {
+		return err
 	}
 	q := url.Values{"key": {key}}
 	if nodeName != "" {
@@ -511,4 +505,15 @@ func forgetSession(dir string, args []string, out io.Writer) error {
 		fmt.Fprintf(out, "note: queued to retry when reachable: %s\n", strings.Join(res.Pending, ", "))
 	}
 	return nil
+}
+
+func parseSessionTarget(arg string) (nodeName, key string, err error) {
+	nodeName, key, ok := strings.Cut(arg, "/")
+	if !ok {
+		nodeName, key = "", arg
+	}
+	if key == "" {
+		return "", "", fmt.Errorf("%q is not NODE/KEY", arg)
+	}
+	return nodeName, key, nil
 }

@@ -65,8 +65,38 @@ var psSingleQuoteReplacer = strings.NewReplacer(
 	"\u201b", "\u201b\u201b",
 )
 
-func psSingleQuote(s string) string {
+// PSSingleQuote quotes a string as a PowerShell single-quoted literal,
+// doubling ASCII and Unicode single-quote characters that PowerShell treats
+// as closing delimiters.
+func PSSingleQuote(s string) string {
 	return "'" + psSingleQuoteReplacer.Replace(s) + "'"
+}
+
+// BuildWindowsInspectTaskScript returns the PowerShell script that emits
+// State=... and Action=... lines for the named Scheduled Task.
+func BuildWindowsInspectTaskScript(taskName string) string {
+	return fmt.Sprintf(
+		"$t = Get-ScheduledTask -TaskName %s -ErrorAction Stop; "+
+			"Write-Output ('State=' + $t.State); "+
+			"foreach ($a in $t.Actions) { Write-Output ('Action=' + $a.Execute + ' ' + $a.Arguments) }",
+		PSSingleQuote(taskName),
+	)
+}
+
+// ParseWindowsTaskInfo parses output lines emitted by BuildWindowsInspectTaskScript
+// (`State=...` and `Action=...`).
+func ParseWindowsTaskInfo(stdout string) (state string, actions []string) {
+	for _, raw := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(raw)
+		if val, ok := strings.CutPrefix(line, "State="); ok {
+			state = strings.TrimSpace(val)
+		} else if val, ok := strings.CutPrefix(line, "Action="); ok {
+			if v := strings.TrimSpace(val); v != "" {
+				actions = append(actions, v)
+			}
+		}
+	}
+	return state, actions
 }
 
 // buildWindowsRegisterScript registers the Scheduled Task without creating the
@@ -81,7 +111,7 @@ func buildWindowsRegisterScript(taskName, conhostArg string) string {
 			"-ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) "+
 			"-MultipleInstances IgnoreNew; "+
 			"Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null",
-		psSingleQuote(conhostArg), psSingleQuote(taskName),
+		PSSingleQuote(conhostArg), PSSingleQuote(taskName),
 	)
 }
 
@@ -93,7 +123,7 @@ func buildWindowsStopMatchingScript(taskName, execPath string, selfPID int, star
 	if execPath == "" {
 		var parts []string
 		parts = append(parts, "$ErrorActionPreference = 'Stop'")
-		parts = append(parts, fmt.Sprintf("$taskName = %s", psSingleQuote(taskName)))
+		parts = append(parts, fmt.Sprintf("$taskName = %s", PSSingleQuote(taskName)))
 		parts = append(parts, "Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue")
 		parts = append(parts, "$deadline = (Get-Date).AddSeconds(5)")
 		parts = append(parts, "while ((Get-Date) -lt $deadline) { $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue; if (-not $t -or $t.State -ne 'Running') { break }; Start-Sleep -Milliseconds 200 }")
@@ -127,7 +157,7 @@ func buildWindowsStopMatchingScript(taskName, execPath string, selfPID int, star
 			"if ($procs.Count -gt 0) { $procs | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } }; "+
 			"$deadline = (Get-Date).AddSeconds(5); "+
 			"while ((Get-Date) -lt $deadline) { $t = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue; if ((Get-H8cUp).Count -eq 0 -and (-not $t -or $t.State -ne 'Running')) { break }; Start-Sleep -Milliseconds 200 }",
-		psSingleQuote(taskName), psSingleQuote(execPath), selfPID,
+		PSSingleQuote(taskName), PSSingleQuote(execPath), selfPID,
 	)
 	if tail != "" {
 		script += "; " + tail
@@ -136,26 +166,12 @@ func buildWindowsStopMatchingScript(taskName, execPath string, selfPID int, star
 }
 
 func (m *ServiceManager) inspectWindowsTask(ctx context.Context) (exists bool, state string, actions []string) {
-	inspectScript := fmt.Sprintf(
-		"$t = Get-ScheduledTask -TaskName %s -ErrorAction Stop; "+
-			"Write-Output ('State=' + $t.State); "+
-			"foreach ($a in $t.Actions) { Write-Output ('Action=' + $a.Execute + ' ' + $a.Arguments) }",
-		psSingleQuote(WindowsTaskName),
-	)
+	inspectScript := BuildWindowsInspectTaskScript(WindowsTaskName)
 	stdout, _, err := m.runCmd(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", inspectScript)
 	if err != nil {
 		return false, "", nil
 	}
-	for _, raw := range strings.Split(stdout, "\n") {
-		line := strings.TrimSpace(raw)
-		if val, ok := strings.CutPrefix(line, "State="); ok {
-			state = strings.TrimSpace(val)
-		} else if val, ok := strings.CutPrefix(line, "Action="); ok {
-			if v := strings.TrimSpace(val); v != "" {
-				actions = append(actions, v)
-			}
-		}
-	}
+	state, actions = ParseWindowsTaskInfo(stdout)
 	return true, state, actions
 }
 
@@ -228,7 +244,7 @@ func (m *ServiceManager) startWindows(ctx context.Context) (ServiceResult, error
 	if !exists {
 		return ServiceResult{}, fmt.Errorf("scheduled task %q is not installed; run \"h8c service install\" first", WindowsTaskName)
 	}
-	startScript := fmt.Sprintf("$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName %s", psSingleQuote(WindowsTaskName))
+	startScript := fmt.Sprintf("$ErrorActionPreference = 'Stop'; Start-ScheduledTask -TaskName %s", PSSingleQuote(WindowsTaskName))
 	if _, stderr, err := m.runCmd(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", startScript); err != nil {
 		return ServiceResult{}, formatCmdError(fmt.Sprintf("starting scheduled task %q", WindowsTaskName), stderr, err)
 	}
@@ -437,10 +453,55 @@ func isConcreteWindowsAbsPath(p string) bool {
 	return strings.HasPrefix(p, `\\`)
 }
 
+// normalizeWindowsPath normalizes slashes, collapses duplicate internal
+// backslashes, trims surrounding whitespace, and lowercases a Windows path for
+// case-insensitive comparison.
 func normalizeWindowsPath(p string) string {
+	p = strings.TrimSpace(p)
 	p = strings.ReplaceAll(p, "/", `\`)
 	for strings.Contains(p, `\\`) && !strings.HasPrefix(p, `\\`) {
 		p = strings.ReplaceAll(p, `\\`, `\`)
 	}
 	return strings.ToLower(p)
+}
+
+// InspectWindowsActions checks whether any Scheduled Task action string
+// references execPath (after expanding known Windows env vars via lookup) and
+// otherwise returns the first concrete foreign h8c.exe path found.
+func InspectWindowsActions(actions []string, execPath string, lookup func(string) (string, bool)) (mentionsExec bool, otherPath string) {
+	normExec := normalizeWindowsPath(execPath)
+	for _, raw := range actions {
+		a := expandWindowsEnv(raw, lookup)
+		if windowsActionMentionsPath(a, normExec) {
+			return true, ""
+		}
+		if otherPath == "" {
+			if p := findConcreteWindowsH8cPath(a); p != "" && normalizeWindowsPath(p) != normExec {
+				otherPath = p
+			}
+		}
+	}
+	return false, otherPath
+}
+
+func windowsActionMentionsPath(action, normExec string) bool {
+	if normExec == "" {
+		return false
+	}
+	normAction := strings.ToLower(strings.ReplaceAll(action, "/", `\`))
+	start := 0
+	for {
+		idx := strings.Index(normAction[start:], normExec)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(normExec)
+		leftOK := pos == 0 || isWindowsPathBoundary(normAction[pos-1])
+		rightOK := end == len(normAction) || isWindowsPathBoundary(normAction[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
 }
