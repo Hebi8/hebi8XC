@@ -400,15 +400,8 @@ func (s *Store) NewAppendCopy(ctx context.Context, node, key string, baseGen int
 		return 0, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen < 0)`,
-		node, key); err != nil {
+	if err := deleteCopyWhereInTx(ctx, tx, node, key, "gen < 0"); err != nil {
 		return 0, err
-	}
-	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen < 0`, node, key); err != nil {
-			return 0, err
-		}
 	}
 	return -baseGen, tx.Commit()
 }
@@ -442,14 +435,7 @@ func (s *Store) BumpCopyFidelity(ctx context.Context, node, key, epoch string, b
 	return s.BumpCopyRev(ctx, node, key, epoch, baseGen, rev, format, level, copyFidelityArchive, baseHash)
 }
 
-// BumpCopyRev updates a copy's revision after a metadata-only revision bump
-// with zero chunk writes, verifying baseGen and baseHash atomically.
-func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGen, rev int64, format int, level *int, fidelity int, baseHash string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func verifyAppendBaseInTx(ctx context.Context, tx *sql.Tx, node, key, epoch string, baseGen int64, baseHash string) error {
 	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
 	if err != nil {
 		return err
@@ -463,7 +449,18 @@ func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGe
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
 		return ErrFeedChanged
 	}
+	return err
+}
+
+// BumpCopyRev updates a copy's revision after a metadata-only revision bump
+// with zero chunk writes, verifying baseGen and baseHash atomically.
+func (s *Store) BumpCopyRev(ctx context.Context, node, key, epoch string, baseGen, rev int64, format int, level *int, fidelity int, baseHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := verifyAppendBaseInTx(ctx, tx, node, key, epoch, baseGen, baseHash); err != nil {
 		return err
 	}
 	if err := finalizeCopyInTx(ctx, tx, copyFinalizeParams{
@@ -500,20 +497,7 @@ func (s *Store) appendEncodedToCopy(ctx context.Context, node, key, epoch string
 		return err
 	}
 	defer tx.Rollback()
-	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
-	if err != nil {
-		return err
-	}
-	if !live {
-		return ErrFeedChanged
-	}
-	var curGen int64
-	var curHash string
-	err = tx.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&curGen, &curHash)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
-		return ErrFeedChanged
-	}
-	if err != nil {
+	if err := verifyAppendBaseInTx(ctx, tx, node, key, epoch, baseGen, baseHash); err != nil {
 		return err
 	}
 	if err := addEncodedToCopyInTx(ctx, tx, node, key, baseGen, items); err != nil {
@@ -548,20 +532,7 @@ func (s *Store) CommitAppendCopy(ctx context.Context, node, key, epoch string, b
 		return err
 	}
 	defer tx.Rollback()
-	live, err := liveInEpochTx(ctx, tx, node, key, epoch)
-	if err != nil {
-		return err
-	}
-	if !live {
-		return ErrFeedChanged
-	}
-	var curGen int64
-	var curHash string
-	err = tx.QueryRowContext(ctx, `SELECT gen, prefix_hash FROM content WHERE node = ? AND key = ?`, node, key).Scan(&curGen, &curHash)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (curGen != baseGen || curHash != baseHash)) {
-		return ErrFeedChanged
-	}
-	if err != nil {
+	if err := verifyAppendBaseInTx(ctx, tx, node, key, epoch, baseGen, baseHash); err != nil {
 		return err
 	}
 

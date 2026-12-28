@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -17,10 +18,18 @@ import (
 type Combined struct {
 	Wake, ACP, Web, CLI Source
 	LegacyWake          map[string]bool
+	Log                 *slog.Logger
 	mu                  sync.Mutex
 	last                map[int][]Session
 	covered             [4]bool
 	stale               error
+}
+
+func (c *Combined) logger() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
 }
 
 func (c *Combined) sources() [4]Source { return [4]Source{c.Wake, c.ACP, c.Web, c.CLI} }

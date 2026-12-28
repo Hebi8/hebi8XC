@@ -62,6 +62,7 @@ func openSessions(dir string, o upOptions, ident *identity.Identity, log *slog.L
 	combined := &sessions.Combined{
 		Web:        sessions.NewWebIndex(store, ident.ID),
 		LegacyWake: legacyWake,
+		Log:        log,
 	}
 	svc.Source = combined
 	acpDir := o.acpDir

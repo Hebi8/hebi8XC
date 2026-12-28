@@ -14,17 +14,6 @@ import (
 	"time"
 )
 
-// captureDefaultSlog redirects slog.Default() into a buffer for serial tests
-// covering code paths that log via slog.WarnContext.
-func captureDefaultSlog(t *testing.T) *bytes.Buffer {
-	t.Helper()
-	var logs bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	return &logs
-}
-
 func TestSearchCopies404AndTimeout(t *testing.T) {
 	desk, laptop, net := pair(t)
 	desk.src.putText("codex:example", "Example", 1000, "reason before change", "edited parser", "after")
@@ -328,12 +317,13 @@ func TestSearchCopiesCallOutputNULBytes(t *testing.T) {
 }
 
 func TestUnreadableSessionDoesNotDiscardSourceOrLeak(t *testing.T) {
-	logs := captureDefaultSlog(t)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
 	src := newSource()
 	src.put("codex:bad", "Bad", 2000, "needle")
 	src.put("codex:good", "Good", 1000, "needle")
 	wrapped := &failSetSource{Source: src, fail: map[string]error{"codex:bad": errors.New("private-path-marker")}}
-	r, e := ScanSearch(ctx, wrapped, SearchQuery{Terms: []string{"needle"}, Limit: 50})
+	r, e := scanSearch(ctx, wrapped, SearchQuery{Terms: []string{"needle"}, Limit: 50}, log)
 	if e != nil || len(r.Hits) != 1 || r.Hits[0].Key != "codex:good" || !r.Partial || !strings.Contains(r.Note, "session unreadable in 1 matching session(s), newest ") || strings.Contains(r.Note, "private-path-marker") || !strings.Contains(logs.String(), "private-path-marker") {
 		t.Fatal(r, e, logs.String())
 	}
@@ -346,8 +336,10 @@ func (s failingSearch) Search(context.Context, SearchQuery) (LocalSearchResult, 
 }
 
 func TestSourceErrorsStayInLocalLogs(t *testing.T) {
-	logs := captureDefaultSlog(t)
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
 	desk, _, _ := pair(t)
+	desk.Log = log
 	desk.src.put("codex:example", "Example", 1000, "text")
 	desk.SyncLocal(ctx)
 	desk.Source = failingSearch{desk.Source}
@@ -364,7 +356,7 @@ func TestSourceErrorsStayInLocalLogs(t *testing.T) {
 			t.Fatal(w.Code, w.Body.String())
 		}
 	}
-	combined := Combined{Wake: desk.Source}
+	combined := Combined{Wake: desk.Source, Log: log}
 	r, e := combined.Search(ctx, SearchQuery{Limit: 50})
 	if e != nil || strings.Contains(r.Note, "private-source-marker") || !strings.Contains(logs.String(), "private-source-marker") {
 		t.Fatal(r, e)
@@ -435,8 +427,9 @@ func TestBusySearchStillReportsCopies(t *testing.T) {
 }
 
 func TestNoIndexKeepsItsNote(t *testing.T) {
-	logs := captureDefaultSlog(t)
+	var logs bytes.Buffer
 	desk, _, _ := pair(t)
+	desk.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	desk.Source = nil
 	mux := http.NewServeMux()
 	desk.ReadRoutes(mux)

@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -20,7 +18,7 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 			} else if errors.Is(err, ErrNoIndex) {
 				err = ErrNoIndex
 			} else {
-				slog.WarnContext(ctx, "local search failed", "err", err)
+				s.logger().WarnContext(ctx, "local search failed", "err", err)
 				out.Partial = true
 				out.Note = JoinNote(out.Note, searchSourceUnavailableNote)
 				err = nil
@@ -61,7 +59,7 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	r, err := searchSource(ctx, s.Source, q)
+	r, err := searchSource(ctx, s.Source, q, s.logger())
 	if err != nil {
 		if SearchInterrupted(ctx, err) {
 			r.Bound(0, true)
@@ -81,7 +79,7 @@ func (s *Service) LocalSearch(ctx context.Context, q SearchQuery) (out LocalSear
 			}
 			return r, ErrNoIndex
 		} else {
-			slog.WarnContext(ctx, "local search source failed", "err", err)
+			s.logger().WarnContext(ctx, "local search source failed", "err", err)
 			r.Partial = true
 			r.Note = JoinNote(r.Note, searchSourceUnavailableNote)
 			err = nil
@@ -116,7 +114,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 			r.Bound(0, true)
 			return SearchResult{Hits: []SearchHit{}, Nodes: []SearchNode{{ID: s.Self.ID, Name: s.Self.Name, Searched: "none", Partial: true, Note: "could not read the node list; " + r.Note}}}, nil
 		}
-		slog.WarnContext(ctx, "search node list failed", "err", err)
+		s.logger().WarnContext(ctx, "search node list failed", "err", err)
 		return SearchResult{Hits: []SearchHit{}, Nodes: []SearchNode{{ID: s.Self.ID, Name: s.Self.Name, Searched: "none", Partial: true, Note: searchSourceUnavailableNote}}}, nil
 	}
 
@@ -243,7 +241,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 					a.node.Note = JoinNote(a.node.Note, ErrNoIndex.Error())
 				} else {
 					a.node.Partial = true
-					slog.WarnContext(ctx, "search source failed", "err", e)
+					s.logger().WarnContext(ctx, "search source failed", "err", e)
 					a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
 				}
 			} else {
@@ -334,7 +332,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 								}
 								if e != nil {
 									a.node.Partial = true
-									slog.WarnContext(ctx, "search source failed", "err", e)
+									s.logger().WarnContext(ctx, "search source failed", "err", e)
 									a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
 									if SearchInterrupted(ctx, e) {
 										a.r.Bound(0, true)
@@ -345,7 +343,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 							a.r = r
 							a.node.Searched = "archive"
 							a.node.Partial = true
-							slog.WarnContext(ctx, "search source failed", "err", e)
+							s.logger().WarnContext(ctx, "search source failed", "err", e)
 							a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
 							if SearchInterrupted(ctx, e) {
 								a.r.Bound(0, true)
@@ -376,7 +374,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (SearchResult, erro
 						}
 						if e != nil {
 							a.node.Partial = true
-							slog.WarnContext(ctx, "search source failed", "err", e)
+							s.logger().WarnContext(ctx, "search source failed", "err", e)
 							a.node.Note = JoinNote(a.node.Note, searchSourceUnavailableNote)
 							if SearchInterrupted(ctx, e) {
 								a.r.Bound(0, true)
@@ -472,15 +470,7 @@ func (s *Service) Around(ctx context.Context, node, key string, id int64, before
 			return Reading{}, fmt.Errorf("%w: key %q", ErrNotFound, key)
 		}
 		if len(ids) > 1 {
-			refs := make([]string, 0, len(ids))
-			for _, id := range ids {
-				n := nodes[id]
-				if n == nil {
-					n = &Node{ID: id}
-				}
-				refs = append(refs, ref(n, nodes, key))
-			}
-			return Reading{}, fmt.Errorf("several nodes have this key; use one of: %s", strings.Join(refs, ", "))
+			return Reading{}, ambiguousKeyError(nodes, key, ids)
 		}
 		node = ids[0]
 	}

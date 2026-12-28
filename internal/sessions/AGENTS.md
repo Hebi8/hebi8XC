@@ -7,10 +7,10 @@ Engineering reference for `internal/sessions`, `internal/sessions/wake`, and `in
 | Subdomain | Files |
 | --- | --- |
 | **Sources & ingestion** | `combined.go` (`meta['legacy_wake_antigravity']` ownership split), `wake/` (`wake.go`, `structure.go`, `search.go`), `antigravity/` (`antigravity.go`, `proto.go`, `transcript.go`), `webchat_{types,validate,merge,store,summarize,http}.go`, `tool_files.go` |
-| **Feed & Schema 3 store** | `sessions.go`, `store.go`, `chunks.go`, `migrate_v3.go`, `copy_structure.go`, `copy_reconcile.go`, `copy_evict.go` |
-| **Peer sync & HTTP** | `service.go`, `http.go` |
+| **Feed & Schema 3 store** | `sessions.go`, `store.go`, `store_feed.go`, `store_copies.go`, `chunks.go`, `migrate_v3.go`, `copy_structure.go`, `copy_reconcile.go`, `copy_evict.go` |
+| **Peer sync & HTTP** | `service.go`, `service_feed.go`, `service_read.go`, `http.go` |
 | **Search & `Around`** | `search.go`, `search_store.go`, `search_service.go` |
-| **Archive mesh & `forget`** | `archive_store.go`, `archive_forget_store.go`, `archive_push_store.go`, `archive_service.go`, `archive_push_accept.go`, `archive_push_client.go` |
+| **Archive mesh & `forget`** | `archive_store.go`, `archive_relay_store.go`, `archive_lookup_store.go`, `archive_forget_store.go`, `archive_push_store.go`, `archive_service.go`, `archive_push_accept.go`, `archive_push_client.go` |
 | **Local export** | `export.go` |
 
 ## Schema 3 Generation (`gen`) Partitioning

@@ -740,15 +740,7 @@ func (s *Service) Forget(ctx context.Context, nodeName, key string) (ForgetResul
 			return ForgetResult{}, fmt.Errorf("%w: key %q", ErrNotFound, key)
 		}
 		if len(ids) > 1 {
-			refs := make([]string, 0, len(ids))
-			for _, id := range ids {
-				n := nodes[id]
-				if n == nil {
-					n = &Node{ID: id}
-				}
-				refs = append(refs, ref(n, nodes, key))
-			}
-			return ForgetResult{}, fmt.Errorf("several nodes have this key; use one of: %s", strings.Join(refs, ", "))
+			return ForgetResult{}, ambiguousKeyError(nodes, key, ids)
 		}
 		nodeName = ids[0]
 	}

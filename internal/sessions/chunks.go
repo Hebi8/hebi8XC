@@ -623,46 +623,33 @@ func finalizeCopyInTx(ctx context.Context, tx *sql.Tx, p copyFinalizeParams) err
 	return nil
 }
 
-func deleteCopyAllGensInTx(ctx context.Context, tx *sql.Tx, node, key string) error {
+func deleteCopyWhereInTx(ctx context.Context, tx *sql.Tx, node, key, genPred string, extraArgs ...any) error {
+	args := make([]any, 0, 2+len(extraArgs))
+	args = append(args, node, key)
+	args = append(args, extraArgs...)
 	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen <> 0)`,
-		node, key); err != nil {
+		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND `+genPred+`)`,
+		args...); err != nil {
 		return err
 	}
 	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen <> 0`, node, key); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND `+genPred, args...); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func deleteCopyAllGensInTx(ctx context.Context, tx *sql.Tx, node, key string) error {
+	return deleteCopyWhereInTx(ctx, tx, node, key, "gen <> 0")
 }
 
 func deleteCopyGenInTx(ctx context.Context, tx *sql.Tx, node, key string, gen int64) error {
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen = ?)`,
-		node, key, gen); err != nil {
-		return err
-	}
-	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen = ?`, node, key, gen); err != nil {
-			return err
-		}
-	}
-	return nil
+	return deleteCopyWhereInTx(ctx, tx, node, key, "gen = ?", gen)
 }
 
 func deleteCopyOtherGensInTx(ctx context.Context, tx *sql.Tx, node, key string, keepGen int64) error {
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM chunk_fts WHERE rowid IN (SELECT chunk_id FROM chunk_index WHERE node = ? AND key = ? AND gen <> ? AND gen <> 0)`,
-		node, key, keepGen); err != nil {
-		return err
-	}
-	for _, table := range []string{"search_files", "chunk_index", "message_chunks"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE node = ? AND key = ? AND gen <> ? AND gen <> 0`, node, key, keepGen); err != nil {
-			return err
-		}
-	}
-	return nil
+	return deleteCopyWhereInTx(ctx, tx, node, key, "gen <> ? AND gen <> 0", keepGen)
 }
 
 func deleteNodeOrphanedCopiesInTx(ctx context.Context, tx *sql.Tx, node string) error {

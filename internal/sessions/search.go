@@ -575,6 +575,13 @@ func FinishSearch(r LocalSearchResult, q SearchQuery) LocalSearchResult {
 
 // ScanSearch scans recent ACP sessions without storing local message rows.
 func ScanSearch(ctx context.Context, source Source, q SearchQuery) (out LocalSearchResult, err error) {
+	return scanSearch(ctx, source, q, slog.Default())
+}
+
+func scanSearch(ctx context.Context, source Source, q SearchQuery, log *slog.Logger) (out LocalSearchResult, err error) {
+	if log == nil {
+		log = slog.Default()
+	}
 	var through int64
 	missing := map[string]int64{}
 	unreadable := map[string]int64{}
@@ -653,7 +660,7 @@ func ScanSearch(ctx context.Context, source Source, q SearchQuery) (out LocalSea
 				if SearchInterrupted(ctx, err) {
 					return out, err
 				}
-				slog.WarnContext(ctx, "session search read failed", "err", err)
+				log.WarnContext(ctx, "session search read failed", "err", err)
 				unreadable[s.Key] = s.UpdatedAt
 				delete(missing, s.Key)
 				err = nil
@@ -667,11 +674,14 @@ func ScanSearch(ctx context.Context, source Source, q SearchQuery) (out LocalSea
 	return out, nil
 }
 
-func searchSource(ctx context.Context, src Source, q SearchQuery) (LocalSearchResult, error) {
+func searchSource(ctx context.Context, src Source, q SearchQuery, log *slog.Logger) (LocalSearchResult, error) {
+	if log == nil {
+		log = slog.Default()
+	}
 	if x, ok := src.(SearchSource); ok {
 		return x.Search(ctx, q)
 	}
-	return ScanSearch(ctx, src, q)
+	return scanSearch(ctx, src, q, log)
 }
 
 func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult, error) {
@@ -742,7 +752,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			}
 			sc, cancel := context.WithTimeout(ctx, 8*time.Second)
 			defer cancel()
-			r, e := searchSource(sc, src, sourceQuery)
+			r, e := searchSource(sc, src, sourceQuery, c.logger())
 			ch <- result{i: i, r: r, e: e}
 		}(i, src)
 	}
@@ -764,7 +774,7 @@ func (c *Combined) Search(ctx context.Context, q SearchQuery) (LocalSearchResult
 			} else {
 				v.r.Partial = true
 				v.r.ScannedSince = 0
-				slog.WarnContext(ctx, "local search source failed", "err", v.e)
+				c.logger().WarnContext(ctx, "local search source failed", "err", v.e)
 				v.r.Note = JoinNote(v.r.Note, searchSourceUnavailableNote)
 			}
 		}
