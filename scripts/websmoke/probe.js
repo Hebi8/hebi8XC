@@ -8,6 +8,7 @@
 (() => {
   const real = window.fetch.bind(window);
   const t = window.__t = { log: [], held: [], hold: false, edit: null, fail: false };
+  t.ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 
   window.fetch = (input, init) => {
     const entry = { url: String(input) };

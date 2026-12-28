@@ -16,9 +16,10 @@ import (
 // DevTools protocol: JSON messages that end in a zero byte, written to its
 // file 3 and read from its file 4. That needs no library and no port.
 type chrome struct {
-	cmd *exec.Cmd
-	dir string
-	to  *os.File
+	cmd  *exec.Cmd
+	dir  string
+	to   *os.File
+	from *os.File
 
 	mu      sync.Mutex
 	last    int
@@ -56,13 +57,17 @@ func startChrome(bin string) (*chrome, error) {
 	}
 	toR, toW, err := os.Pipe()
 	if err != nil {
+		os.RemoveAll(dir)
 		return nil, err
 	}
 	fromR, fromW, err := os.Pipe()
 	if err != nil {
+		toR.Close()
+		toW.Close()
+		os.RemoveAll(dir)
 		return nil, err
 	}
-	c := &chrome{dir: dir, to: toW, waiting: map[int]chan reply{}}
+	c := &chrome{dir: dir, to: toW, from: fromR, waiting: map[int]chan reply{}}
 	// --password-store=basic: without it Chrome asks the keyring of the
 	// desktop for the key of its cookie store, and where that does not
 	// answer every page that sets a cookie hangs.
@@ -76,6 +81,10 @@ func startChrome(bin string) (*chrome, error) {
 	c.cmd = exec.Command(bin, args...)
 	c.cmd.ExtraFiles = []*os.File{toR, fromW}
 	if err := c.cmd.Start(); err != nil {
+		toR.Close()
+		toW.Close()
+		fromR.Close()
+		fromW.Close()
 		os.RemoveAll(dir)
 		return nil, err
 	}
@@ -151,7 +160,8 @@ func (c *chrome) call(method string, params, out any) error {
 func (c *chrome) send(session, method string, params, out any) error {
 	c.mu.Lock()
 	c.last++
-	msg := map[string]any{"id": c.last, "method": method}
+	id := c.last
+	msg := map[string]any{"id": id, "method": method}
 	if params != nil {
 		msg["params"] = params
 	}
@@ -159,9 +169,12 @@ func (c *chrome) send(session, method string, params, out any) error {
 		msg["sessionId"] = session
 	}
 	ch := make(chan reply, 1)
-	c.waiting[c.last] = ch
+	c.waiting[id] = ch
 	raw, _ := json.Marshal(msg)
 	_, err := c.to.Write(append(raw, 0))
+	if err != nil {
+		delete(c.waiting, id)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -176,6 +189,9 @@ func (c *chrome) send(session, method string, params, out any) error {
 		}
 		return nil
 	case <-time.After(30 * time.Second):
+		c.mu.Lock()
+		delete(c.waiting, id)
+		c.mu.Unlock()
 		return fmt.Errorf("%s: no answer from Chrome in 30 s", method)
 	}
 }
@@ -274,5 +290,8 @@ func (c *chrome) close() {
 		<-done
 	}
 	c.to.Close()
+	if c.from != nil {
+		c.from.Close()
+	}
 	os.RemoveAll(c.dir)
 }

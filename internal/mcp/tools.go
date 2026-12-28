@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -116,15 +117,11 @@ func parseStrictBool(name string, raw json.RawMessage) (bool, error) {
 }
 
 func parseStrictInt(name string, raw json.RawMessage) (int, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+	n, err := parseStrictInt64(name, raw)
+	if err != nil || n < math.MinInt || n > math.MaxInt {
 		return 0, fmt.Errorf("%s must be an integer", name)
 	}
-	var n int
-	if err := json.Unmarshal(trimmed, &n); err != nil {
-		return 0, fmt.Errorf("%s must be an integer", name)
-	}
-	return n, nil
+	return int(n), nil
 }
 
 func parseStrictInt64(name string, raw json.RawMessage) (int64, error) {
@@ -159,6 +156,88 @@ func parseStrictStringSlice(name string, raw json.RawMessage) ([]string, error) 
 	return out, nil
 }
 
+type fieldDecoder map[string]func(string, json.RawMessage) error
+
+func (d fieldDecoder) decode(raw []byte) error {
+	fields, err := decodeStrictFields(raw)
+	if err != nil {
+		return err
+	}
+	for k, v := range fields {
+		fn, ok := d[k]
+		if !ok {
+			return fmt.Errorf("unknown parameter %q", k)
+		}
+		if err := fn(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func bindStr(dst *string) func(string, json.RawMessage) error {
+	return func(k string, v json.RawMessage) error {
+		s, err := parseStrictString(k, v)
+		if err == nil {
+			*dst = s
+		}
+		return err
+	}
+}
+
+func bindBool(dst *bool) func(string, json.RawMessage) error {
+	return func(k string, v json.RawMessage) error {
+		b, err := parseStrictBool(k, v)
+		if err == nil {
+			*dst = b
+		}
+		return err
+	}
+}
+
+func bindStrSlice(dst *[]string) func(string, json.RawMessage) error {
+	return func(k string, v json.RawMessage) error {
+		s, err := parseStrictStringSlice(k, v)
+		if err == nil {
+			*dst = s
+		}
+		return err
+	}
+}
+
+func bindOptInt(dst **int) func(string, json.RawMessage) error {
+	return func(k string, v json.RawMessage) error {
+		n, err := parseStrictInt(k, v)
+		if err == nil {
+			*dst = &n
+		}
+		return err
+	}
+}
+
+func bindOptInt64(dst **int64) func(string, json.RawMessage) error {
+	return func(k string, v json.RawMessage) error {
+		n, err := parseStrictInt64(k, v)
+		if err == nil {
+			*dst = &n
+		}
+		return err
+	}
+}
+
+func resolveLimit(p *int, def int) (int, error) {
+	if p == nil {
+		return def, nil
+	}
+	if *p < 0 {
+		return 0, errors.New("limit must be >= 0")
+	}
+	if *p == 0 {
+		return def, nil
+	}
+	return min(*p, sessions.MaxPage), nil
+}
+
 type sessionsArgs struct {
 	Node    string
 	Agent   string
@@ -170,48 +249,17 @@ type sessionsArgs struct {
 }
 
 func decodeSessionsArgs(raw []byte) (sessionsArgs, error) {
-	fields, err := decodeStrictFields(raw)
-	if err != nil {
-		return sessionsArgs{}, err
-	}
 	var args sessionsArgs
-	for k, v := range fields {
-		switch k {
-		case "node":
-			if args.Node, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "agent":
-			if args.Agent, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "project":
-			if args.Project, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "since":
-			if args.Since, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "text":
-			if args.Text, err = parseStrictStringSlice(k, v); err != nil {
-				return args, err
-			}
-		case "limit":
-			n, err := parseStrictInt(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Limit = &n
-		case "after":
-			if args.After, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		default:
-			return args, fmt.Errorf("unknown parameter %q", k)
-		}
-	}
-	return args, nil
+	err := fieldDecoder{
+		"node":    bindStr(&args.Node),
+		"agent":   bindStr(&args.Agent),
+		"project": bindStr(&args.Project),
+		"since":   bindStr(&args.Since),
+		"text":    bindStrSlice(&args.Text),
+		"limit":   bindOptInt(&args.Limit),
+		"after":   bindStr(&args.After),
+	}.decode(raw)
+	return args, err
 }
 
 func (s *Server) callSessions(ctx context.Context, argsRaw []byte) (CallToolResult, error) {
@@ -222,14 +270,9 @@ func (s *Server) callSessions(ctx context.Context, argsRaw []byte) (CallToolResu
 	if err != nil {
 		return toolError(err), nil
 	}
-	limit := 30
-	if args.Limit != nil {
-		if *args.Limit < 0 {
-			return toolError(errors.New("limit must be >= 0")), nil
-		}
-		if *args.Limit > 0 {
-			limit = min(*args.Limit, sessions.MaxPage)
-		}
+	limit, err := resolveLimit(args.Limit, 30)
+	if err != nil {
+		return toolError(err), nil
 	}
 	q := url.Values{"limit": {strconv.Itoa(limit)}}
 	if len(args.Text) > 0 {
@@ -286,76 +329,24 @@ type searchArgs struct {
 }
 
 func decodeSearchArgs(raw []byte) (searchArgs, error) {
-	fields, err := decodeStrictFields(raw)
-	if err != nil {
-		return searchArgs{}, err
-	}
 	var args searchArgs
-	for k, v := range fields {
-		switch k {
-		case "terms":
-			if args.Terms, err = parseStrictStringSlice(k, v); err != nil {
-				return args, err
-			}
-		case "file":
-			if args.File, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "op":
-			if args.Op, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "failed":
-			if args.Failed, err = parseStrictBool(k, v); err != nil {
-				return args, err
-			}
-		case "tool":
-			if args.Tool, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "kind":
-			if args.Kind, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "errors":
-			if args.Errors, err = parseStrictBool(k, v); err != nil {
-				return args, err
-			}
-		case "agent":
-			if args.Agent, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "project":
-			if args.Project, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "node":
-			if args.Node, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "since":
-			if args.Since, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "until":
-			if args.Until, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "limit":
-			n, err := parseStrictInt(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Limit = &n
-		case "by_session":
-			if args.BySession, err = parseStrictBool(k, v); err != nil {
-				return args, err
-			}
-		default:
-			return args, fmt.Errorf("unknown parameter %q", k)
-		}
-	}
-	return args, nil
+	err := fieldDecoder{
+		"terms":      bindStrSlice(&args.Terms),
+		"file":       bindStr(&args.File),
+		"op":         bindStr(&args.Op),
+		"failed":     bindBool(&args.Failed),
+		"tool":       bindStr(&args.Tool),
+		"kind":       bindStr(&args.Kind),
+		"errors":     bindBool(&args.Errors),
+		"agent":      bindStr(&args.Agent),
+		"project":    bindStr(&args.Project),
+		"node":       bindStr(&args.Node),
+		"since":      bindStr(&args.Since),
+		"until":      bindStr(&args.Until),
+		"limit":      bindOptInt(&args.Limit),
+		"by_session": bindBool(&args.BySession),
+	}.decode(raw)
+	return args, err
 }
 
 func (s *Server) callSearch(ctx context.Context, argsRaw []byte) (CallToolResult, error) {
@@ -367,14 +358,9 @@ func (s *Server) callSearch(ctx context.Context, argsRaw []byte) (CallToolResult
 		return toolError(err), nil
 	}
 
-	limit := 50
-	if args.Limit != nil {
-		if *args.Limit < 0 {
-			return toolError(errors.New("limit must be >= 0")), nil
-		}
-		if *args.Limit > 0 {
-			limit = min(*args.Limit, sessions.MaxPage)
-		}
+	limit, err := resolveLimit(args.Limit, 50)
+	if err != nil {
+		return toolError(err), nil
 	}
 
 	q := sessions.SearchQuery{
@@ -442,62 +428,18 @@ type showArgs struct {
 }
 
 func decodeShowArgs(raw []byte) (showArgs, error) {
-	fields, err := decodeStrictFields(raw)
-	if err != nil {
-		return showArgs{}, err
-	}
 	var args showArgs
-	for k, v := range fields {
-		switch k {
-		case "ref":
-			if args.Ref, err = parseStrictString(k, v); err != nil {
-				return args, err
-			}
-		case "around":
-			n, err := parseStrictInt64(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Around = &n
-		case "before":
-			n, err := parseStrictInt(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Before = &n
-		case "following":
-			n, err := parseStrictInt(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Following = &n
-		case "rev":
-			n, err := parseStrictInt64(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Rev = &n
-		case "after":
-			n, err := parseStrictInt64(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.After = &n
-		case "limit":
-			n, err := parseStrictInt(k, v)
-			if err != nil {
-				return args, err
-			}
-			args.Limit = &n
-		case "all":
-			if args.All, err = parseStrictBool(k, v); err != nil {
-				return args, err
-			}
-		default:
-			return args, fmt.Errorf("unknown parameter %q", k)
-		}
-	}
-	return args, nil
+	err := fieldDecoder{
+		"ref":       bindStr(&args.Ref),
+		"around":    bindOptInt64(&args.Around),
+		"before":    bindOptInt(&args.Before),
+		"following": bindOptInt(&args.Following),
+		"rev":       bindOptInt64(&args.Rev),
+		"after":     bindOptInt64(&args.After),
+		"limit":     bindOptInt(&args.Limit),
+		"all":       bindBool(&args.All),
+	}.decode(raw)
+	return args, err
 }
 
 func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, error) {
@@ -518,8 +460,9 @@ func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, 
 		return toolError(fmt.Errorf("%q is not NODE/KEY", args.Ref)), nil
 	}
 
-	if args.Limit != nil && *args.Limit < 0 {
-		return toolError(errors.New("limit must be >= 0")), nil
+	limit, err := resolveLimit(args.Limit, 50)
+	if err != nil {
+		return toolError(err), nil
 	}
 
 	q := url.Values{"key": {key}}
@@ -575,10 +518,6 @@ func (s *Server) callShow(ctx context.Context, argsRaw []byte) (CallToolResult, 
 				return toolError(errors.New("after must be >= 0")), nil
 			}
 			after = *args.After
-		}
-		limit := 50
-		if args.Limit != nil && *args.Limit > 0 {
-			limit = min(*args.Limit, sessions.MaxPage)
 		}
 		q.Set("after", strconv.FormatInt(after, 10))
 		q.Set("limit", strconv.Itoa(limit))

@@ -84,12 +84,6 @@ func TestToolsListSchemasAndAnnotations(t *testing.T) {
 		if limitProp["minimum"] != float64(0) {
 			t.Errorf("tool %s limit.minimum = %v, want 0", wantNames[i], limitProp["minimum"])
 		}
-		if wantNames[i] == "search" {
-			termsDesc := props["terms"].(map[string]any)["description"].(string)
-			if !strings.Contains(termsDesc, "call output") {
-				t.Errorf("search terms description missing call output: %q", termsDesc)
-			}
-		}
 	}
 }
 

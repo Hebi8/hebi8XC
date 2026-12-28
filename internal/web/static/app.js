@@ -382,13 +382,16 @@
     }
   }
 
+  const itemShell = s => {
+    const li = el('li');
+    li.dataset.node = s.node_id; li.dataset.key = s.key; li.tabIndex = 0;
+    li.append(el('div', 't', s.title || s.key));
+    return li;
+  };
+
   function row(s) {
     listed.set(`${s.node_id}/${s.key}`, s);
-    const li = el('li');
-    li.dataset.node = s.node_id;
-    li.dataset.key = s.key;
-    li.tabIndex = 0;
-    li.append(el('div', 't', s.title || s.key));
+    const li = itemShell(s);
     const m = el('div', 'm');
     const flags = [];
     if (!s.online) flags.push(T.offline);
@@ -635,14 +638,10 @@
   function place(s, at, call) {
     found.set(`${s.node_id}/${s.key}`, { node_id: s.node_id, node: s.node, key: s.key, title: s.title,
       agent: s.agent || agentOf(s.key), project: s.project, project_path: s.project_path, updated_at: s.updated_at });
-    const li = el('li');
-    li.dataset.node = s.node_id;
-    li.dataset.key = s.key;
+    const li = itemShell(s);
     li.dataset.at = at;
     li.dataset.rev = s.rev;
     if (call !== undefined) li.dataset.call = call;
-    li.tabIndex = 0;
-    li.append(el('div', 't', s.title || s.key));
     return li;
   }
   // facts is the line under a title: machine, agent and project, time.
@@ -756,22 +755,28 @@
     return d;
   }
 
+  function foldedList(cls, items, attr, itemCls, summary, bodyFn, dropped, droppedText) {
+    const ul = el('ul', cls);
+    (items || []).forEach((item, i) => {
+      const li = el('li', itemCls ? itemCls(item) : '');
+      li.dataset[attr] = i;
+      li.append(fold('', summary(item), () => bodyFn(item)));
+      ul.append(li);
+    });
+    if (dropped) ul.append(el('li', 'dropped', droppedText(dropped)));
+    return ul;
+  }
+
   // calls lists the calls a message made: each with its tool, whether it
   // failed and the files it was given, its input and output folded away.
   function calls(m, base) {
-    const ul = el('ul', 'calls');
-    (m.calls || []).forEach((c, i) => {
-      const li = el('li', c.error ? 'failed' : '');
-      li.dataset.call = i;
+    return foldedList('calls', m.calls, 'call', c => c.error ? 'failed' : '', c => {
       const s = el('summary');
       s.append(el('span', 'tool', c.tool || '?'));
       if (c.error) s.append(el('span', 'bad', T.callFailed));
       for (const f of c.files || []) s.append(file(f, base));
-      li.append(fold('', s, () => io(c)));
-      ul.append(li);
-    });
-    if (m.calls_dropped) ul.append(el('li', 'dropped', T.dropped(m.calls_dropped)));
-    return ul;
+      return s;
+    }, io, m.calls_dropped, T.dropped);
   }
   // io is what a call was given and what it gave back.
   function io(c) {
@@ -787,19 +792,13 @@
   // artifacts lists the structured artifacts attached to a message: each with
   // its kind and title, its content folded away as plain text until opened.
   function artifacts(m) {
-    const ul = el('ul', 'artifacts');
-    (m.artifacts || []).forEach((a, i) => {
-      const li = el('li');
-      li.dataset.artifact = i;
+    return foldedList('artifacts', m.artifacts, 'artifact', null, a => {
       const s = el('summary');
       s.append(el('span', 'kind', a.kind || T.artifact));
       if (a.title) s.append(el('span', 'title', a.title));
       if (a.truncated) s.append(el('span', 'cut', T.truncatedTag));
-      li.append(fold('', s, () => artifactBody(a)));
-      ul.append(li);
-    });
-    if (m.artifacts_dropped) ul.append(el('li', 'dropped', T.artifactsDropped(m.artifacts_dropped)));
-    return ul;
+      return s;
+    }, artifactBody, m.artifacts_dropped, T.artifactsDropped);
   }
   function artifactBody(a) {
     const out = [];
