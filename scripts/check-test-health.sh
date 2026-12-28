@@ -9,18 +9,12 @@ import sys
 
 MAX_FILE_LINES = 850
 MAX_FUNC_LINES = 220
-MAX_SLOG_SET_DEFAULT = 2
+MAX_SLOG_SET_DEFAULT = 0
 MAX_PROD_FILE_LINES = 1200
 
 # Non-increasing line ceilings for legacy production files currently above or
 # near MAX_PROD_FILE_LINES. Shrink these ceilings as files are split; never raise.
-LEGACY_PROD_FILE_CEILINGS = {
-    "internal/sessions/store.go": 1580,
-    "internal/sessions/service.go": 1540,
-    "scripts/websmoke/main.go": 1440,
-    "internal/sessions/archive_store.go": 1400,
-    "internal/web/static/app.js": 1220,
-}
+LEGACY_PROD_FILE_CEILINGS = {}
 
 BANNED_FILE_PATTERNS = (
     "*_final_test.go",
