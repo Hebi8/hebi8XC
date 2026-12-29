@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -68,6 +69,7 @@ func TestServiceDarwinLifecycle(t *testing.T) {
 	plistStr := string(plistRaw)
 	for _, want := range []string{
 		"<key>Label</key><string>io.github.hebi8.h8c</string>",
+		"<key>AssociatedBundleIdentifiers</key>\n  <array>\n    <string>com.hebi8.spine-client</string>\n  </array>",
 		"<string>--data-dir</string>",
 		"<string>up</string>",
 		"<string>--wake-cli</string>",
@@ -88,6 +90,11 @@ func TestServiceDarwinLifecycle(t *testing.T) {
 	}
 	if gotProg := ParseDarwinPlistProgram(plistRaw); gotProg != binPath {
 		t.Errorf("ParseDarwinPlistProgram = %q, want %q", gotProg, binPath)
+	}
+	if plutil, err := exec.LookPath("plutil"); err == nil {
+		if out, err := exec.Command(plutil, "-lint", plistPath).CombinedOutput(); err != nil {
+			t.Errorf("plutil -lint failed: %v: %s", err, strings.TrimSpace(string(out)))
+		}
 	}
 	wantCmds := []recordedCmd{
 		{name: "launchctl", args: []string{"bootout", "gui/501/io.github.hebi8.h8c"}},
